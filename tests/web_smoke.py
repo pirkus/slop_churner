@@ -149,6 +149,8 @@ def main() -> int:
         "/plan", "/approve", "/reject", 'name === "planned"',
         # per-task discuss button + panel (POST /tasks/{id}/discuss)
         "Discuss this task", "discuss", "/discuss",
+        # discussion reply renders server-side markdown (d.reply_html)
+        "reply_html", "dresp.innerHTML",
         # acceptance gate UI
         "awaiting_acceptance", "diffReview", "Accept", "/diff",
         'doAction("accept")', 'doAction("discard")', "Reject",
