@@ -49,7 +49,7 @@ try:
 except ImportError:  # h2 not installed -> HTTP/1.1 only
     _H2 = False
 
-from . import __version__, engine, events, forge, gitutil, planner
+from . import __version__, engine, events, forge, gitutil, md, planner
 from .config import Config
 from .errors import SlopChurnerError
 from .state import State
@@ -702,11 +702,17 @@ class Handler(BaseHTTPRequestHandler):
             detail = (result.error or result.output or "agent failed").strip()
             self._json(500, {"error": detail})
             return
+        # Render the reply as markdown server-side (safe-by-construction;
+        # see the md module) so the UI can drop it in as HTML. The raw
+        # text stays available for backwards compatibility.
+        reply_html = md.render(result.output)
         # Tell open UIs the discussion is done (and carry the reply).
         self.ctx.hub.publish(run_id, {"name": "discuss", "data": {
             "task_id": task_id, "message": message, "reply": result.output,
+            "reply_html": reply_html,
         }})
-        self._json(200, {"ok": True, "reply": result.output})
+        self._json(200, {"ok": True, "reply": result.output,
+                         "reply_html": reply_html})
 
     def _retry(self, run_id: int, task_id: int) -> None:
         row = self.ctx.store.get_run(run_id)
