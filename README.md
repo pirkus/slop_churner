@@ -307,4 +307,5 @@ buttons) handle the staging branch exactly as before.
 ```bash
 python3 tests/smoke.py        # offline end-to-end test (agent is stubbed)
 python3 tests/web_smoke.py    # web API + store end-to-end test (agent stubbed)
+python3 tests/retry_test.py   # offline retry/failure-handling test (dirty base, auto-stash, retry-failed reset)
 ```
