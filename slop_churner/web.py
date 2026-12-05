@@ -595,8 +595,10 @@ class Handler(BaseHTTPRequestHandler):
                               test_cmd=None, run_branch=cfg.run_branch)
             else:
                 state.run_branch = cfg.run_branch
-            engine.accept_run(cfg, state)
-        except (SlopChurnerError, OSError) as exc:
+            engine.accept_run(cfg, state,
+                              sink=WebSink(self.ctx.store, self.ctx.hub, run_id))
+        except (SlopChurnerError, gitutil.GitError, OSError) as exc:
+            self.ctx.release_repo(repo, run_id)
             self._json(409, {"error": f"accept failed: {exc}"})
             return
         self.ctx.store.finish_run(run_id, "accepted", None)
@@ -630,7 +632,8 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 state.run_branch = cfg.run_branch
             engine.reject_run(cfg, state)
-        except (SlopChurnerError, OSError) as exc:
+        except (SlopChurnerError, gitutil.GitError, OSError) as exc:
+            self.ctx.release_repo(repo, run_id)
             self._json(409, {"error": f"discard failed: {exc}"})
             return
         self.ctx.store.finish_run(run_id, "rejected", None)

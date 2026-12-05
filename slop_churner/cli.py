@@ -257,7 +257,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--yes", action="store_true",
                     help="auto-accept the staged changes at the end (no prompt)")
     sp.add_argument("--pr", action="store_true", default=False,
-                    help="open a PR/MR on the forge when the run finishes")
+                    help="push the staging branch and open a PR/MR after acceptance")
     common(sp)
     sp.set_defaults(func=cmd_run)
 
