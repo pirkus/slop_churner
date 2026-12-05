@@ -128,6 +128,29 @@ def cmd_retry(args: argparse.Namespace) -> int:
     return 0 if report.all_done else 1
 
 
+def cmd_retry_failed(args: argparse.Namespace) -> int:
+    cfg = _cfg(args)
+    state = State.load(cfg.state_path)
+    if state is None:
+        print("no state found; nothing to retry")
+        return 1
+    failed = state.failed()
+    if not failed:
+        print("no failed tasks to retry")
+        return 0
+    print(f"retrying {len(failed)} failed task(s): "
+          + ", ".join(str(t.id) for t in failed))
+    for task in failed:
+        task.status = Status.PENDING
+        task.iterations = 0
+        task.last_error = None
+    state.save(cfg.state_path)
+    report = engine.run(cfg, state.prompt, dry_run=args.dry_run)
+    still_failed = len(report.failed)
+    print(f"retry-failed complete: {len(failed)} retried, {still_failed} still failing")
+    return 0 if still_failed == 0 else 1
+
+
 def _simple_cfg(args: argparse.Namespace) -> Config:
     """Minimal config for accept/reject: only repo + base matter."""
     return Config(repo=Path(args.repo), base_branch=args.base)
@@ -262,6 +285,10 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("task", type=int, help="task id to retry")
     common(sp)
     sp.set_defaults(func=cmd_retry)
+
+    sp = sub.add_parser("retry-failed", help="re-run all failed tasks")
+    common(sp)
+    sp.set_defaults(func=cmd_retry_failed)
 
     sp = sub.add_parser("clean", help="remove leftover worktrees (keeps state)")
     common(sp)

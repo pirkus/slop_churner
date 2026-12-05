@@ -103,6 +103,7 @@ slop-churner run "PROMPT" --force-plan
 slop-churner status                  # show state, per-task progress, last errors
 slop-churner tasks                   # print full task descriptions + last error
 slop-churner retry 3                 # reset and re-run task #3
+slop-churner retry-failed            # reset and re-run all failed tasks
 slop-churner clean                   # remove leftover worktrees (keeps state)
 slop-churner web                     # serve the web dashboard + API (see below)
 
