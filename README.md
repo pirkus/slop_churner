@@ -194,6 +194,8 @@ are shared), enforced by the server.
 | `--test-cmd` | planner's | override the test command |
 | `--agent-timeout` | `1800` | seconds per agent call |
 | `--test-timeout` | `900` | seconds per test run |
+| `--auto-stash` | on | stash dirty working tree before run, pop after |
+| `--no-auto-stash` | off | fail on dirty base repo instead of auto-stashing |
 | `--dry-run` | off | plan + print only |
 
 You can also set `SLOP_CHURNER_AGENT` instead of passing `--agent`.
