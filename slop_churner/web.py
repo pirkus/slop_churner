@@ -49,7 +49,7 @@ try:
 except ImportError:  # h2 not installed -> HTTP/1.1 only
     _H2 = False
 
-from . import __version__, engine, events, forge, gitutil, md, planner
+from . import __version__, agent, engine, events, forge, gitutil, md, planner
 from .config import Config
 from .errors import SlopChurnerError
 from .state import State
@@ -325,6 +325,13 @@ class Handler(BaseHTTPRequestHandler):
                      "authenticated": i.authenticated, "detail": i.detail}
                     for i in forge.check_forge()
                 ]})
+            elif path == "/api/models":
+                # Enumerate models for the agent command (default "pi", overridable
+                # via ?agent=). agent.list_models never raises: on any failure it
+                # returns [] so the UI can fall back to free-text model entry.
+                q = parse_qs(urlparse(self.path).query)
+                agent_cmd = (q.get("agent", [""])[0] or "pi").strip()
+                self._json(200, {"models": agent.list_models(agent_cmd)})
             elif path == "/api/runs":
                 q = parse_qs(urlparse(self.path).query)
                 include_archived = (q.get("include_archived", [""])[0]
