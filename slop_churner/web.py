@@ -564,9 +564,14 @@ class Handler(BaseHTTPRequestHandler):
             self._json(404, {"error": f"staging branch {branch} not found "
                                      "(run may not have staged any work)"})
             return
-        d = gitutil.diff_overview(cfg.repo, cfg.base_branch, branch)
+        # Reviewing from the staging checkout must still compare with the
+        # original base, including older runs whose params omit --base.
+        state = State.load(cfg.state_path)
+        base = (state.base_branch if state and state.run_branch == branch
+                else cfg.base_branch)
+        d = gitutil.diff_overview(cfg.repo, base, branch)
         d["run_branch"] = branch
-        d["base_branch"] = cfg.base_branch
+        d["base_branch"] = base
         d["tasks"] = self.ctx.store.get_tasks(run_id)
         self._json(200, d)
 

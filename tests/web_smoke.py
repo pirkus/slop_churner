@@ -172,7 +172,6 @@ def main() -> int:
     r1 = api_call("POST", f"{base}/api/runs", {
         "prompt": "add a subtract function",
         "repo": str(repo),
-        "base": "main",
         "test_cmd": "true",
         "max_iterations": 3,
     })
@@ -311,6 +310,13 @@ def main() -> int:
     assert subprocess.check_output(
         ["git", "--git-dir", str(remote), "rev-parse", "main"], text=True).strip() == initial_remote
 
+    # A staging checkout must not turn a default-base review into an empty diff.
+    sh(repo, "git", "checkout", f"slop-churner/run-{rid}")
+    staging_diff = api_call("GET", f"{base}/api/runs/{rid}/diff")
+    assert staging_diff["base_branch"] == "main", staging_diff
+    assert staging_diff["files"], staging_diff
+    sh(repo, "git", "checkout", "main")
+
     # Failed acceptance must report the Git error, preserve both sets of work,
     # release the repo claim and leave the staged run available for retry.
     dirty_text = "# local change that must survive a failed acceptance\n"
@@ -333,7 +339,8 @@ def main() -> int:
     ctx.release_repo(str(repo), 9999)
     sh(repo, "git", "restore", "app.py")
 
-    # -- accept: work lands in base, staging branch cleaned up ----------------
+    # -- accept from the clean staging checkout: work lands in base ----------
+    sh(repo, "git", "checkout", f"slop-churner/run-{rid}")
     api_call("POST", f"{base}/api/runs/{rid}/accept")
     run = wait_for(f"{base}/api/runs/{rid}", "status", {"accepted", "error"})
     assert run["status"] == "accepted", run
