@@ -21,6 +21,7 @@ class Config:
     self_review: bool = True         # enable the per-task self-review agent stage
     agent_timeout: int = 1800        # seconds per agent call
     test_timeout: int = 900          # seconds per test run
+    auto_stash: bool = True           # auto-stash dirty tree instead of hard-failing
 
     def __post_init__(self) -> None:
         self.repo = Path(self.repo).resolve()

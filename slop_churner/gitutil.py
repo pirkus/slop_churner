@@ -200,3 +200,22 @@ def push(repo: Path, branch: str) -> str | None:
 
 def checkout_branch(cwd: Path, branch: str) -> None:
     _run(cwd, "checkout", branch)
+
+
+def stash_push(cwd: Path) -> str | None:
+    """Stash all changes (including untracked). Returns stash ref or None if nothing to stash."""
+    proc = _run(cwd, "stash", "--include-untracked", "--message", "slop-churner-auto-stash",
+                 check=False)
+    if proc.returncode != 0:
+        # Nothing to stash (clean tree or already clean after include-untracked)
+        return None
+    # Get the stash ref (e.g. stash@{0})
+    ref_proc = _run(cwd, "stash", "list", "--format=%gd", check=False)
+    if ref_proc.returncode != 0 or not ref_proc.stdout.strip():
+        return None
+    return ref_proc.stdout.strip().splitlines()[0]
+
+
+def stash_pop(cwd: Path) -> None:
+    """Pop the most recent stash entry."""
+    _run(cwd, "stash", "pop")
