@@ -255,7 +255,22 @@ def _open_pr(cfg: Config, state: State, emit: events.Sink) -> None:
 
 def _run_one(cfg: Config, state: State, task: Task, *, dry_run: bool, emit: events.Sink) -> None:
     print(f"\n  task {task.id}: {task.title}")
-    runner.run_task(cfg, state, task, dry_run=dry_run, sink=emit)
+    try:
+        runner.run_task(cfg, state, task, dry_run=dry_run, sink=emit)
+    except (SlopChurnerError, gitutil.GitError) as exc:
+        # Base-prep / checkout failures are per-task: fail this task with a
+        # remediation hint, keep the state saved, and let the run continue.
+        task.status = Status.FAILED
+        task.last_error = (
+            f"base preparation failed: {exc}\n"
+            f"remediation: commit or stash the changes in {cfg.repo} "
+            f"(or rerun with --auto-stash), then retry with "
+            f"`slop-churner retry {task.id}`"
+        )
+        state.save(cfg.state_path)
+        emit("task_updated", task.to_dict())
+        print(f"    ✗ failed — {task.last_error.splitlines()[-1]}", flush=True)
+        return
     icon = {"done": "✓", "failed": "✗"}.get(task.status.value, "·")
     suffix = "  (see .slop-churner/logs)" if task.status == Status.FAILED else ""
     print(f"    {icon} {task.status.value}{suffix}")

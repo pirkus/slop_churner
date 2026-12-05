@@ -580,8 +580,9 @@ def main_auto_stash() -> int:
 
 
 def main_no_auto_stash() -> int:
-    """auto_stash=False: dirty repo still raises."""
-    from slop_churner.errors import SlopChurnerError as _Err
+    """auto_stash=False: dirty repo fails per-task (no traceback), run completes."""
+    from slop_churner.state import State as _State
+    from slop_churner.state import Status as _Status
 
     tmp = Path(tempfile.mkdtemp(prefix="slop-churner-smoke-nostash-"))
     repo = tmp / "proj"
@@ -599,13 +600,20 @@ def main_no_auto_stash() -> int:
     runner.run_tests = stub_tests
     stub_tests.n = 1
 
-    # The run should raise because the repo is dirty and auto_stash is off.
-    try:
-        run(cfg, "add a subtract function")
-        # If we get here without error, the test fails
-        assert False, "expected SlopChurnerError for dirty repo with auto_stash=False"
-    except _Err as e:
-        assert "not clean" in str(e).lower() or "stash" in str(e).lower(), str(e)
+    # The run must NOT raise (no traceback): the dirty base makes the affected
+    # task(s) fail per-task with a remediation hint, and the run completes.
+    report = run(cfg, "add a subtract function")
+    assert len(report.failed) == 1, f"expected the task to fail: {report.failed}"
+    failed = report.failed[0]
+    assert failed.status == _Status.FAILED
+    err = failed.last_error or ""
+    assert "not clean" in err.lower() or "base preparation failed" in err.lower(), err
+    assert "commit" in err and "stash" in err and "--auto-stash" in err, err
+
+    # State is saved so `slop-churner status` reports the failure.
+    state = _State.load(cfg.state_path)
+    assert state is not None and state.tasks[0].status == _Status.FAILED
+    assert state.tasks[0].last_error
 
     print("\nSMOKE TEST (no-auto-stash) PASSED")
     return 0

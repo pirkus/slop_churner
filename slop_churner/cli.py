@@ -224,7 +224,7 @@ def build_parser() -> argparse.ArgumentParser:
         sp.add_argument("--agent-timeout", type=int, default=1800, help="seconds per agent call")
         sp.add_argument("--test-timeout", type=int, default=900, help="seconds per test run")
         sp.add_argument("--no-auto-stash", action="store_true", default=False,
-                        help="hard-fail on dirty base repo instead of auto-stashing")
+                        help="fail affected tasks on a dirty base repo instead of auto-stashing")
         sp.add_argument("--dry-run", action="store_true", help="plan and print, do not run agents/git")
 
     sp = sub.add_parser("run", help="plan tasks and execute them")
