@@ -3,6 +3,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import re
 import subprocess
 import threading
 import time
@@ -11,6 +12,74 @@ from typing import Callable
 from pathlib import Path
 
 from .config import Config
+
+
+def _models_from_catalog() -> list[str]:
+    """Read model IDs from pi's models catalog file, if present and valid.
+
+    Layout: ``{"providers": {"<name>": {"models": [{"id": "..."}, ...]}}}``
+    under ``$PI_CODING_AGENT_DIR/models.json`` (default ``~/.pi/agent``).
+    """
+    base = os.environ.get("PI_CODING_AGENT_DIR")
+    catalog = Path(base) / "models.json" if base else Path.home() / ".pi" / "agent" / "models.json"
+    try:
+        data = json.loads(catalog.read_text())
+        providers = data.get("providers") if isinstance(data, dict) else None
+        if not isinstance(providers, dict):
+            return []
+        ids: list[str] = []
+        for prov in providers.values():
+            models = prov.get("models") if isinstance(prov, dict) else None
+            for m in models or []:
+                mid = m.get("id") if isinstance(m, dict) else None
+                if isinstance(mid, str) and mid and mid not in ids:
+                    ids.append(mid)
+        return ids
+    except Exception:
+        return []
+
+
+def _models_from_cli(agent_cmd: str, timeout: int = 10) -> list[str]:
+    """Fallback: run ``<agent_cmd> models`` and scrape back-tick-quoted IDs."""
+    try:
+        proc = subprocess.run(
+            [agent_cmd, "models"],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            env=_env(),
+        )
+    except Exception:
+        return []
+    if proc.returncode != 0:
+        return []
+    ids: list[str] = []
+    for mid in re.findall(r"`([^`\s]+)`", proc.stdout):
+        if mid not in ids:
+            ids.append(mid)
+    return ids
+
+
+def list_models(agent_cmd: str = "pi") -> list[str]:
+    """Enumerate the model IDs available to the configured agent command.
+
+    For the default ``pi`` agent two strategies are tried, in order:
+
+    1. Read the models catalog file directly (``$PI_CODING_AGENT_DIR/models.json``,
+       defaulting to ``~/.pi/agent/models.json``). This is the more robust
+       option: it needs no subprocess, cannot block on a TTY prompt, and
+       reflects exactly what pi itself would offer.
+    2. Fall back to running ``<agent_cmd> models`` and scraping the
+       back-tick-quoted IDs from its output (some pi builds treat a bare
+       ``models`` argument as a prompt rather than a command).
+
+    Any other agent command, or any failure (missing binary, non-zero exit,
+    parse error), yields an empty list so callers can degrade gracefully.
+    This function never raises.
+    """
+    if os.path.basename(agent_cmd) != "pi":
+        return []
+    return _models_from_catalog() or _models_from_cli(agent_cmd)
 
 
 @dataclass
