@@ -125,25 +125,6 @@ def delete_branch(repo: Path, branch: str) -> None:
     _run(repo, "branch", "-D", branch, check=False)
 
 
-def accept_run(repo: Path, run_branch: str, base: str, message: str, *,
-               keep_branch: bool = False) -> None:
-    """Accept a finished run: merge the staging branch into base, then clean up."""
-    if not _branch_exists(repo, run_branch):
-        raise GitError(f"staging branch {run_branch} does not exist")
-    if current_branch(repo) == run_branch:
-        _run(repo, "checkout", base)
-    proc = _run(repo, "merge", "--no-ff", run_branch, "-m", message, check=False)
-    if proc.returncode != 0 and "Already up to date" not in proc.stdout:
-        _run(repo, "merge", "--abort", check=False)
-        raise GitError(
-            f"merge of {run_branch} into {base} failed: "
-            f"{proc.stderr.strip() or proc.stdout.strip()}"
-        )
-    if not keep_branch:
-        _run(repo, "branch", "-D", run_branch, check=False)
-    worktree_prune(repo)
-
-
 def reject_run(repo: Path, run_branch: str, base: str) -> None:
     """Reject a finished run: discard the staging branch and its worktrees."""
     if current_branch(repo) == run_branch:

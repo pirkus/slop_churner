@@ -135,7 +135,7 @@ def _build_cfg(params: dict[str, Any]) -> Config:
         max_tasks=_int("max_tasks", 8),
         budget=_int("budget", None),
         test_cmd=params.get("test_cmd") or None,
-        pr_enabled=bool(params.get("pr_enabled") or False),
+        pr_enabled=params.get("pr_enabled") is not False,
         agent_timeout=_int("agent_timeout", 1800),
         test_timeout=_int("test_timeout", 900),
         auto_stash=bool(params.get("auto_stash", True)),
@@ -194,7 +194,7 @@ def _worker(ctx: "ServerContext", run_id: int, params: dict[str, Any],
         ctx.store.set_run_status(run_id, "running")
         cfg = _build_cfg(params)
         # This run's work is staged on its own branch; the base branch is
-        # only touched when the user accepts the finished run.
+        # left unchanged when acceptance publishes the reviewed branch.
         cfg.run_branch = gitutil.run_branch_name(run_id)
         plan = None
         if only_task is None:
@@ -567,7 +567,7 @@ class Handler(BaseHTTPRequestHandler):
         # Reviewing from the staging checkout must still compare with the
         # original base, including older runs whose params omit --base.
         state = State.load(cfg.state_path)
-        base = (state.base_branch if state and state.run_branch == branch
+        base = (state.base_branch if state and branch in (state.run_branch, state.accepted_branch)
                 else cfg.base_branch)
         d = gitutil.diff_overview(cfg.repo, base, branch)
         d["run_branch"] = branch
@@ -597,11 +597,12 @@ class Handler(BaseHTTPRequestHandler):
             state = State.load(cfg.state_path)
             if state is None or not state.run_branch:
                 state = State(prompt=row["prompt"], base_branch=cfg.base_branch,
-                              test_cmd=None, run_branch=cfg.run_branch)
+                              test_cmd=None, run_branch=cfg.run_branch,
+                              pr_enabled=cfg.pr_enabled)
             else:
                 state.run_branch = cfg.run_branch
-            engine.accept_run(cfg, state,
-                              sink=WebSink(self.ctx.store, self.ctx.hub, run_id))
+            pr_url = engine.accept_run(cfg, state,
+                                       sink=WebSink(self.ctx.store, self.ctx.hub, run_id))
         except (SlopChurnerError, gitutil.GitError, OSError) as exc:
             self.ctx.release_repo(repo, run_id)
             self._json(409, {"error": f"accept failed: {exc}"})
@@ -609,7 +610,7 @@ class Handler(BaseHTTPRequestHandler):
         self.ctx.store.finish_run(run_id, "accepted", None)
         self.ctx.release_repo(repo, run_id)
         self.ctx.hub.publish(run_id, {"name": "closed", "data": {"status": "accepted", "error": None}})
-        self._json(200, {"ok": True, "status": "accepted"})
+        self._json(200, {"ok": True, "status": "accepted", "pr_url": pr_url})
 
     def _discard_run(self, run_id: int) -> None:
         """Reject the finished run: discard its staging branch + worktrees."""

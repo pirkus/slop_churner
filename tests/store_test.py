@@ -54,6 +54,8 @@ def main() -> None:
     s = Store(old_db)
     cols = {r[1] for r in s._conn.execute("PRAGMA table_info(runs)")}
     check("migrated db has archived column", "archived" in cols)
+    check("migrated db has pr_url column", "pr_url" in cols)
+    check("legacy runs retain empty PR metadata", s.get_run(1)["pr_url"] is None)
     check("migrated db keeps old rows", len(s.list_runs()) == 2)
 
     # list_runs() omits archived runs by default.
@@ -70,6 +72,12 @@ def main() -> None:
     # Un-archiving puts the run back in the default listing.
     s.set_run_archived(1, False)
     check("un-archiving restores the run", sorted(r["id"] for r in s.list_runs()) == [1, 2])
+    s.apply_event(1, "pr_created", {"ok": True, "url": "https://example.com/pr/1"})
+    s.close()
+    s = Store(old_db)
+    check("PR URL survives reopen", s.get_run(1)["pr_url"] == "https://example.com/pr/1")
+    s.apply_event(1, "pr_created", {"ok": False, "url": "", "error": "failed"})
+    check("failed PR event preserves prior URL", s.get_run(1)["pr_url"] == "https://example.com/pr/1")
     s.close()
 
     # A freshly created database gets the column from _SCHEMA.

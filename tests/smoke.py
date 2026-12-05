@@ -116,35 +116,37 @@ def main() -> int:
     assert "def subtract" not in (repo / "app.py").read_text(), \
         "main must stay clean until the run is accepted"
 
-    # Accept the run: work lands in main, staging + task branches cleaned up.
+    # Accept the run: the review branch stays available and main is unchanged.
     from slop_churner import engine
     from slop_churner.state import State
     state = State.load(cfg.state_path)
     assert state is not None and state.run_branch == "slop-churner/run", \
         "state must record the staging branch"
     engine.accept_run(cfg, state)
-    assert "def subtract" in (repo / "app.py").read_text(), \
-        "subtract should be merged into main after accept"
+    assert "def subtract" not in (repo / "app.py").read_text(), \
+        "acceptance must not merge into main"
     sh(repo, "git", "log", "--oneline", "-5")
 
-    # No leftover worktrees or slop-churner branches.
+    # No leftover task worktrees; retain the accepted staging branch.
     wts = subprocess.run(["git", "worktree", "list"], cwd=str(repo),
                          capture_output=True, text=True).stdout
     assert wts.count("\n") <= 1, f"expected no extra worktrees, got:\n{wts}"
     branches = subprocess.run(["git", "branch"], cwd=str(repo),
                               capture_output=True, text=True).stdout
-    assert "slop-churner/" not in branches, f"branches should be cleaned up:\n{branches}"
+    assert "slop-churner/run" in branches, f"accepted branch must remain for review:\n{branches}"
     assert state.run_branch is None, "state must clear run_branch after accept"
 
-    # pr_enabled: default is False; CLI --pr sets it; web params thread it through.
-    assert cfg.pr_enabled is False, "pr_enabled must default to False"
+    # PR creation defaults to enabled; an explicit opt-out only pushes the branch.
+    assert cfg.pr_enabled is True, "pr_enabled must default to True"
     from slop_churner.cli import build_parser
     args = build_parser().parse_args(["run", "x"])
-    assert args.pr is False, "--pr must default to False"
+    assert args.pr is True, "PR creation must default to enabled"
     args = build_parser().parse_args(["run", "x", "--pr"])
     assert args.pr is True, "--pr must be a store_true flag"
     from slop_churner.web import _build_cfg
-    assert _build_cfg({"repo": repo, "base": "main"}).pr_enabled is False
+    assert _build_cfg({"repo": repo, "base": "main"}).pr_enabled is True
+    assert _build_cfg({"repo": repo, "base": "main", "pr_enabled": None}).pr_enabled is True
+    assert build_parser().parse_args(["run", "x", "--no-pr"]).pr is False
     assert _build_cfg({"repo": repo, "base": "main", "pr_enabled": True}).pr_enabled is True
 
     # Reject path on a fresh repo: staging work is discarded, base untouched.
@@ -254,24 +256,27 @@ def main_plan_supplied() -> int:
         "both supplied tasks should be staged on the run branch"
     sh(repo, "git", "checkout", "main")
     assert "def subtract" not in (repo / "app.py").read_text(), \
-        "main must stay clean until accept"
+        "main stays unchanged throughout acceptance"
 
-    # ...and accept lands both in main (task 2 built on task 1's work).
+    # Acceptance retains both staged tasks without merging them into main.
     from slop_churner import engine
     from slop_churner.state import State
     state = State.load(cfg.state_path)
     engine.accept_run(cfg, state)
     main_src = (repo / "app.py").read_text()
-    assert "def subtract" in main_src and "def multiply" in main_src, \
-        "both supplied tasks should be merged into main after accept"
+    assert "def subtract" not in main_src and "def multiply" not in main_src, \
+        "acceptance must keep the base unchanged"
+    staged_src = subprocess.check_output(
+        ["git", "show", "slop-churner/run:app.py"], cwd=str(repo), text=True)
+    assert "def subtract" in staged_src and "def multiply" in staged_src
 
-    # No leftover worktrees or branches.
+    # No leftover task worktrees; the accepted branch remains for review.
     wts = subprocess.run(["git", "worktree", "list"], cwd=str(repo),
                          capture_output=True, text=True).stdout
     assert wts.count("\n") <= 1, f"expected no extra worktrees, got:\n{wts}"
     branches = subprocess.run(["git", "branch"], cwd=str(repo),
                               capture_output=True, text=True).stdout
-    assert "slop-churner/" not in branches, f"branches should be cleaned up:\n{branches}"
+    assert "slop-churner/run" in branches, f"accepted branch must remain for review:\n{branches}"
 
     print("\nSMOKE TEST (pre-supplied plan) PASSED")
     return 0
@@ -386,7 +391,15 @@ def main_pr() -> int:
         from slop_churner import engine
         from slop_churner.state import State
         state = State.load(cfg.state_path)
-        engine.accept_run(cfg, state, sink=lambda ev, payload: seen.append((ev, payload)))
+        from slop_churner.errors import SlopChurnerError
+        try:
+            engine.accept_run(cfg, state, sink=lambda ev, payload: seen.append((ev, payload)))
+        except SlopChurnerError:
+            assert mode["next"] != "ok", "successful PR should accept"
+            assert State.load(cfg.state_path).run_branch is not None
+        else:
+            assert mode["next"] == "ok" or not expect_call
+            assert State.load(cfg.state_path).run_branch is None
         assert len(calls) == count_before + int(expect_call)
         pr_events = [p for n, p in seen if n == "pr_created"]
         if expect_call:
@@ -402,7 +415,7 @@ def main_pr() -> int:
             assert not pr_events, "no pr_created event when pr is disabled"
         return pr_events[0] if pr_events else None
 
-    # 0) pr disabled (--pr unset): forge is not called, no pr_created event.
+    # 0) Explicit PR opt-out: forge is not called.
     one_case(expect_call=False, expect_event=False)
 
     # 1) Success: URL reported in the event payload.
@@ -415,9 +428,9 @@ def main_pr() -> int:
     ev = one_case(expect_call=True, expect_event=True)
     assert ev == {"url": "", "ok": False, "error": "no gh/glab CLI found on PATH"}, ev
 
-    # 3) Unexpected exception: swallowed, run outcome unchanged, no event.
+    # 3) Unexpected exception: reported and left retryable.
     mode["next"] = "raise"
-    one_case(expect_call=True, expect_event=False)
+    one_case(expect_call=True, expect_event=True)
 
     print("\nSMOKE TEST (pr) PASSED")
     return 0

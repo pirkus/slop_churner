@@ -109,7 +109,7 @@ def _run_inner(
                   f"(first line below appears when it returns)", flush=True)
         state = _load_or_plan(cfg, request, force_plan=force_plan, sink=emit)
 
-    state.pr_enabled = state.pr_enabled or cfg.pr_enabled
+    state.pr_enabled = cfg.pr_enabled
 
     emit("run_started", {
         "repo": str(cfg.repo),
@@ -132,7 +132,7 @@ def _run_inner(
         pending = [target]
 
     # Ensure the run's staging branch exists; tasks merge into it, and only
-    # an explicit accept (see accept_run) lands the work in the base branch.
+    # acceptance (see accept_run) publishes it for PR review.
     if not dry_run:
         if not cfg.run_branch:
             cfg.run_branch = state.run_branch or gitutil.run_branch_name()
@@ -140,7 +140,7 @@ def _run_inner(
         if not gitutil.branch_exists(cfg.repo, cfg.run_branch):
             gitutil.ensure_run_branch(cfg.repo, cfg.run_branch, state.base_branch)
             print(f"slop-churner: staging branch {cfg.run_branch} created from "
-                  f"{state.base_branch} (base stays clean until you accept)")
+                  f"{state.base_branch} (base stays unchanged)")
         else:
             print(f"slop-churner: continuing existing staging branch {cfg.run_branch}")
         state.save(cfg.state_path)
@@ -206,33 +206,31 @@ def _run_inner(
     return report
 
 
-def accept_run(cfg: Config, state: State, *, sink: events.Sink | None = None) -> None:
-    """Accept locally, then publish the accepted work once if a remote exists."""
-    if not state.run_branch:
-        raise SlopChurnerError("no staged run found in state (nothing to accept)")
+def accept_run(cfg: Config, state: State, *, sink: events.Sink | None = None) -> str | None:
+    """Publish the reviewed branch and open its PR; never merge into base."""
     branch = state.run_branch
-    pr_enabled = state.pr_enabled or cfg.pr_enabled
-    gitutil.accept_run(cfg.repo, branch, state.base_branch,
-                       f"slop-churner: accept run ({state.prompt[:60]})",
-                       keep_branch=pr_enabled)
-    # Record local acceptance before network operations: a rejected push must
-    # not make the UI retry an already completed merge.
-    state.run_branch = None
-    state.save(cfg.state_path)
-    publish_branch = branch if pr_enabled else state.base_branch
+    if not branch:
+        raise SlopChurnerError("no staged run found in state (nothing to accept)")
+    if branch == state.base_branch:
+        raise SlopChurnerError("refusing to publish the base branch as a staged run")
+    if not gitutil.branch_exists(cfg.repo, branch):
+        raise SlopChurnerError(f"staging branch {branch} does not exist")
     try:
-        note = gitutil.push(cfg.repo, publish_branch)
+        note = gitutil.push(cfg.repo, branch)
     except (gitutil.GitError, OSError) as exc:
-        print(f"slop-churner: accepted locally, but push failed: {exc} — "
-              f"retry pushing '{publish_branch}' manually", flush=True)
-        return
+        raise SlopChurnerError(f"could not push {branch}: {exc}") from exc
     if note:
         print(f"slop-churner: {note}", flush=True)
-        if pr_enabled:
-            cfg.run_branch = branch
-            _open_pr(cfg, state, sink or events.noop)
-    if pr_enabled:
-        gitutil.delete_branch(cfg.repo, branch)
+        if state.pr_enabled:
+            state.pr_url = _open_pr(cfg, state, sink or events.noop)
+    else:
+        print(f"slop-churner: kept {branch} locally (no remote configured)", flush=True)
+    # A failed push or PR leaves run_branch intact, allowing acceptance retry.
+    # Keep the branch itself available for PR review and further updates.
+    state.accepted_branch = branch
+    state.run_branch = None
+    state.save(cfg.state_path)
+    return state.pr_url
 
 
 def reject_run(cfg: Config, state: State) -> None:
@@ -244,30 +242,25 @@ def reject_run(cfg: Config, state: State) -> None:
     state.save(cfg.state_path)
 
 
-def _open_pr(cfg: Config, state: State, emit: events.Sink) -> None:
-    """Open a PR/MR for the staged run (best effort; never changes the outcome)."""
+def _open_pr(cfg: Config, state: State, emit: events.Sink) -> str:
+    """Open a PR for the staged branch; report failures without accepting it."""
+    title = "slop-churner: " + state.prompt[:60]
+    body = "\n".join(f"{t.id}. {t.title} — {t.status.value}" for t in state.tasks)
     try:
-        title = "slop-churner: " + state.prompt[:60]
-        body = "\n".join(f"{t.id}. {t.title} — {t.status.value}" for t in state.tasks)
         result = forge.create_pr(
-            cfg.repo,
-            base=state.base_branch,
-            head=cfg.run_branch,
-            title=title,
-            body=body,
+            cfg.repo, base=state.base_branch, head=state.run_branch,
+            title=title, body=body,
         )
-        if result.ok:
-            print(f"slop-churner: opened {result.url}")
-        else:
-            print(f"slop-churner: PR creation failed: {result.error} — "
-                  f"accepted locally; retry PR creation from '{cfg.run_branch}' manually")
-        emit("pr_created", {
-            "url": result.url,
-            "ok": result.ok,
-            "error": result.error or None,
-        })
-    except Exception as e:  # PR creation must never alter the run outcome
-        print(f"slop-churner: warning: PR creation failed unexpectedly: {e}")
+    except Exception as exc:
+        result = forge.PRResult(False, "", "", str(exc))
+    emit("pr_created", {"url": result.url, "ok": result.ok, "error": result.error or None})
+    if not result.ok:
+        raise SlopChurnerError(
+            f"PR creation failed: {result.error}; branch {state.run_branch} "
+            "is pushed, but the run is still awaiting acceptance. Fix the error and retry."
+        )
+    print(f"slop-churner: opened {result.url}", flush=True)
+    return result.url
 
 
 def _run_one(cfg: Config, state: State, task: Task, *, dry_run: bool, emit: events.Sink) -> None:

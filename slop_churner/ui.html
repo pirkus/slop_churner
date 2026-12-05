@@ -236,7 +236,7 @@
           </div>
           <div>
             <label for="f-pr" class="checklabel">
-              <input type="checkbox" id="f-pr">
+              <input type="checkbox" id="f-pr" checked>
               open a PR/MR after accepting the changes
             </label>
             <div class="formhint" id="f-pr-hint"></div>
@@ -472,6 +472,12 @@ function renderRun(data) {
     meta.appendChild(s);
   }
   head.append(top, p, meta);
+  if (data.pr_url) {
+    const link = document.createElement("a");
+    link.href = data.pr_url; link.textContent = "Open pull request";
+    link.target = "_blank"; link.rel = "noopener noreferrer";
+    head.appendChild(link);
+  }
   if (data.error) {
     const e = document.createElement("div");
     e.className = "error"; esc(e, data.error);
@@ -490,12 +496,12 @@ function renderRun(data) {
   if (data.status === "awaiting_approval") {
     d.appendChild(planReview(data));
   } else {
-    if (data.status === "awaiting_acceptance") d.appendChild(diffReview(data.id));
+    if (data.status === "awaiting_acceptance") d.appendChild(diffReview(data.id, data));
     if (data.status === "accepted" || data.status === "rejected") {
       const e = document.createElement("div");
       e.className = "nodetail";
       e.textContent = data.status === "accepted"
-        ? "accepted — staged changes were merged into the base branch"
+        ? (data.pr_url ? "accepted — pull request ready for review" : "accepted")
         : "rejected — the staged changes were discarded";
       d.appendChild(e);
     }
@@ -562,7 +568,7 @@ function renderTranscript(steps, live) {
 
 // ---- diff review / accept / reject -----------------------------------------
 
-function diffReview(id) {
+function diffReview(id, data) {
   const wrap = document.createElement("div");
   wrap.className = "diffwrap";
 
@@ -586,7 +592,9 @@ function diffReview(id) {
   const row = document.createElement("div");
   row.className = "startrow";
   const accept = document.createElement("button");
-  accept.type = "button"; accept.textContent = "Accept — merge into base";
+  accept.type = "button";
+  const createsPR = (data.params || {}).pr_enabled !== false;
+  accept.textContent = createsPR ? "Accept — create PR" : "Accept — push run branch";
   const reject = document.createElement("button");
   reject.type = "button"; reject.className = "danger"; reject.textContent = "Reject — discard changes";
   row.append(accept, reject);
@@ -606,7 +614,9 @@ function diffReview(id) {
     }
   };
   accept.onclick = () => {
-    if (confirm("Merge the staged changes into the base branch?\n(This deletes the staging branch.)")) doAction("accept");
+    if (confirm(createsPR
+      ? "Push the reviewed run branch and open a PR? The base branch stays unchanged."
+      : "Publish the reviewed run branch? The base branch stays unchanged.")) doAction("accept");
   };
   reject.onclick = () => {
     if (confirm("Discard ALL staged changes from this run?\n(This cannot be undone.)")) doAction("discard");
@@ -1293,7 +1303,7 @@ async function loadForgeStatus() {
     box.disabled = true;
     box.checked = false;
     hint.className = "formhint";
-    hint.textContent = "no gh/glab on PATH — PR opening unavailable";
+    hint.textContent = "no gh/glab on PATH — acceptance will only push the run branch";
     return;
   }
   box.disabled = false;

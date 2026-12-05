@@ -20,7 +20,7 @@ def _cfg(args: argparse.Namespace) -> Config:
         max_tasks=args.max_tasks,
         budget=args.budget,
         test_cmd=args.test_cmd,
-        pr_enabled=getattr(args, "pr", False),
+        pr_enabled=getattr(args, "pr", True),
         auto_stash=not getattr(args, "no_auto_stash", False),
         agent_timeout=args.agent_timeout,
         test_timeout=args.test_timeout,
@@ -41,7 +41,7 @@ def _review_gate(cfg: Config, state: State, auto_yes: bool = False) -> str:
     if auto_yes:
         return "accept"
     try:
-        ans = input(f"accept changes into {state.base_branch}? "
+        ans = input(f"accept changes for publication? "
                     f"[a]ccept / [r]eject / [Enter] keep for later: ").strip().lower()
     except EOFError:
         ans = ""
@@ -80,7 +80,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         decision = _review_gate(cfg, state, auto_yes=args.yes)
         if decision == "accept":
             engine.accept_run(cfg, state)
-            print(f"accepted: staged changes merged into {state.base_branch}")
+            print(f"accepted: {state.accepted_branch} kept for PR review")
         elif decision == "reject":
             engine.reject_run(cfg, state)
             print(f"rejected: staging branch {cfg.run_branch} discarded")
@@ -164,7 +164,7 @@ def cmd_accept(args: argparse.Namespace) -> int:
         return 1
     branch = state.run_branch
     engine.accept_run(cfg, state)
-    print(f"accepted: {branch} merged into {state.base_branch}")
+    print(f"accepted: {branch} kept for PR review")
     return 0
 
 
@@ -256,12 +256,14 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--force-plan", action="store_true", help="re-plan even if state exists")
     sp.add_argument("--yes", action="store_true",
                     help="auto-accept the staged changes at the end (no prompt)")
-    sp.add_argument("--pr", action="store_true", default=False,
+    sp.add_argument("--pr", action="store_true", default=True,
                     help="push the staging branch and open a PR/MR after acceptance")
+    sp.add_argument("--no-pr", action="store_false", dest="pr",
+                    help="publish only the run branch after acceptance; skip PR creation")
     common(sp)
     sp.set_defaults(func=cmd_run)
 
-    sp = sub.add_parser("accept", help="merge the staged run into the base branch")
+    sp = sub.add_parser("accept", help="push the staged run and open a PR for review")
     sp.add_argument("--repo", default=".", help="target git repository (default: .)")
     sp.add_argument("--base", default=None,
                     help="base branch (default: repo's current branch)")

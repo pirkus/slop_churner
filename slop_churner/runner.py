@@ -54,7 +54,7 @@ def run_tests(cfg: Config, wt: Path, test_cmd: str | None) -> StageResult:
 def open_pr(cfg: Config, state: State, task: Task, wt: Path) -> StageResult:
     """Local PR: commit and merge into the run's staging branch.
 
-    The base branch is only touched later, when the user accepts the run.
+    Acceptance publishes the staging branch for PR review; base stays unchanged.
     """
     try:
         if not gitutil.commit_all(wt, f"{task.title} (slop-churner task {task.id})"):

@@ -82,8 +82,9 @@ code) and must answer `APPROVE` or `REJECT: <reason>`. It's an *advisory*
    - If test, self-review, or PR fails, the failure log is fed back into the **fix** step.
 3. **Review gate** — when the run finishes, slop-churner shows a per-file diff
    (`base...staging`) and asks you to decide:
-   - **accept** — the staging branch is merged into your base branch and all
-     slop-churner branches/worktrees are cleaned up (`slop-churner accept` / Accept button).
+   - **accept** — push the reviewed staging branch and open a PR/MR
+     (`slop-churner accept` / Accept button). The base branch stays unchanged;
+     merge the PR in the forge after review and CI.
    - **reject** — the staging branch and worktrees are discarded; your base
      branch is exactly as it was before (`slop-churner reject` / Reject button).
    - **later** — the staging branch stays around until you run
@@ -108,7 +109,7 @@ slop-churner clean                   # remove leftover worktrees (keeps state)
 slop-churner web                     # serve the web dashboard + API (see below)
 
 # after a run finishes, its work is staged on 'slop-churner/run' — decide:
-slop-churner accept                  # merge the staged run into the base branch
+slop-churner accept                  # push the staged branch and open a PR/MR
 slop-churner reject                  # discard the staged run (branch + worktrees)
 slop-churner run "PROMPT" --yes      # auto-accept at the end (no prompt)
 slop-churner run "PROMPT" --pr       # also open a real PR/MR when the run finishes
@@ -154,8 +155,8 @@ Features:
 - **Acceptance gate** — when a run finishes, it parks in
   `awaiting_acceptance`: a graphical diff of every changed file
   (per-file +/− stats, expandable patches, commit list) with **Accept**
-  (merge into the base branch) or **Reject** (discard the staging branch).
-  The base branch is never modified until you accept.
+  (publish the run branch and create a PR) or **Reject** (discard the staging branch).
+  The base branch stays unchanged; the PR is merged in the forge.
 
 History is kept in a local SQLite database (`$SLOP_CHURNER_DB`, else
 `~/.slop-churner/slop-churner.db`) with `runs`, `tasks` and `steps` tables, so old runs and
@@ -174,7 +175,7 @@ GET  /api/runs/<id>/diff              # staged diff: files, patches, commits
 GET  /api/runs/<id>/events            # SSE stream of live events
 POST /api/runs/<id>/cancel            # cancel an active run
 POST /api/runs/<id>/retry/<tid>       # re-run a failed task
-POST /api/runs/<id>/accept            # merge the staged run into the base branch
+POST /api/runs/<id>/accept            # publish the staged branch and create a PR
 POST /api/runs/<id>/discard           # discard the staged run (branch + worktrees)
 ```
 
@@ -186,7 +187,7 @@ are shared), enforced by the server.
 | flag | default | meaning |
 | --- | --- | --- |
 | `--repo` | `.` | target git repository |
-| `--base` | `main` | base branch to branch off / merge into |
+| `--base` | `main` | base branch to branch off / target with a PR |
 | `--agent` | `pi` | agent binary to invoke |
 | `--model` | — | model pattern/ID passed to the agent |
 | `--max-iterations` | `3` | implement→test→review→PR attempts per task |
@@ -214,69 +215,42 @@ Everything slop-churner writes lives in two places, both easy to delete:
 
 To start completely fresh: `slop-churner clean` then delete `.slop-churner/`.
 
-## The local "PR" and the acceptance gate
+## Staging and acceptance
 
-`slop-churner` is git-native and works fully offline — a plain `git init` repo is
-enough; no remote required. Two-level model:
+Tasks commit and merge only into the run's staging branch (`slop-churner/run`,
+or `slop-churner/run-<id>` in the web UI). Tasks and retries never push.
+The complete run is then shown as one reviewable diff against the base branch.
 
-1. **PR (per task)** — commit the worktree's changes, then
-   `git merge --no-ff <task-branch>`
-   into the run's **staging branch** (`slop-churner/run`, or `slop-churner/run-<id>` in the
-   web UI). Your base branch is not touched. See
-   `slop_churner/runner.py::open_pr`.
-2. **Accept (per run)** — after the run finishes, the whole staging branch is
-   one reviewable unit: `git diff base...staging` is what the UI/CLI shows.
-   **Accept** runs `git merge --no-ff <staging>` into base and cleans up;
-   **reject** deletes the staging branch and worktrees. Base is modified only
-   by an explicit accept. After the merge succeeds, the accepted base branch
-   is pushed once if a remote is configured. Tasks, retries and rejection never
-   push. A failed push is reported; the local acceptance is retained and you can
-   retry the push manually. Without a remote, acceptance stays local.
+**Accept** pushes the reviewed staging branch and opens a PR/MR by default.
+It never merges into or pushes the base branch. Merge the PR in GitHub/GitLab
+when review and CI are complete. The staging branch remains available for PR
+review and updates. **Reject** discards the staged work without publishing it.
 
-If you want a *real* PR, `--pr` opens one from the staging branch when the
-run is accepted (see below); for a CI gate (e.g. GitHub Actions), merge on green
-in the forge — the staging branch is exactly the PR branch.
+If a push or PR creation fails, the run stays in `awaiting_acceptance`, the
+error is shown, and acceptance can be retried after fixing authentication or
+the reported problem. A successful acceptance returns `pr_url`, saved per run
+and displayed as **Open pull request** in the web UI.
 
-## Opening a real PR/MR (`--pr`)
+Without a remote, acceptance keeps the staged branch locally. The base branch
+still stays unchanged; no PR can be opened until a remote is configured.
 
-By default a run ends at the local acceptance gate above. With `pr_enabled`
-set, acceptance merges the work locally, then pushes the reviewed staging
-branch (`slop-churner/run`) and opens a real pull request to the remote base branch.
-The remote base is left for the forge's merge/CI workflow. The PR uses the prompt as its title and lists each task's status in the body:
+## Opening a PR/MR
 
-- **CLI** — `slop-churner run "PROMPT" --pr`.
-- **Web UI** — the new-run form has an **"open a PR/MR after the run
-  is accepted"** checkbox, sent as `pr_enabled: true` in `POST /api/runs`.
+PR creation is enabled by default in the CLI and web UI. `--pr` remains
+available for compatibility; `--no-pr` (or unchecking **open a PR/MR after
+accepting the changes**) publishes only the run branch, never the base branch.
+The preference is saved for a later `slop-churner accept` invocation.
 
-The PR step is best-effort: a failure (e.g. an unauthenticated CLI) is
-logged but never undoes the local acceptance. No push or PR creation happens
-before acceptance, including when `--pr` is enabled. The PR preference is saved
-so a later `slop-churner accept` also honors it.
+Install and authenticate the GitHub CLI `gh` or GitLab CLI `glab` on the server.
+Use `gh auth login` / `glab auth login`, or set `GITHUB_TOKEN` / `GITLAB_TOKEN`
+for headless use. `gh` is preferred if both are available and authenticated.
+`GET /api/forge` reports availability and authentication status.
 
-**Requirements.** Install the GitHub CLI [`gh`](https://cli.github.com) or
-the GitLab CLI [`glab`](https://gitlab.com/gitlab-org/cli) on the server's
-PATH, then authenticate with `gh auth login` / `glab auth login` — or, for
-headless servers, set `GITHUB_TOKEN` / `GITLAB_TOKEN` in the environment.
-`gh` is preferred if both are present.
-
-**Status discovery.** `GET /api/forge` reports per-CLI availability and
-auth status, so the UI (and scripts) can check before enabling the flag:
-
-```bash
-curl -s http://127.0.0.1:8787/api/forge
-# {"forges": [{"name": "gh", "available": true, "authenticated": true, "detail": "ok"}, ...]}
-```
-
-The web form uses this on load: if no CLI is on PATH the checkbox is greyed
-out with a "PR opening unavailable" hint; if a CLI is present but not
-authenticated the checkbox stays usable but shows an amber warning with the
-fix (`<cli> auth login` or the matching `*_TOKEN`). The server mirrors this
-on `POST /api/runs`: `pr_enabled` with no CLI at all is rejected (400),
-while a present-but-unauthenticated CLI is accepted with a warning.
-
-**When disabled (the default)** the run parks in `awaiting_acceptance`.
-`slop-churner accept` (or the UI button) merges locally and pushes the base branch;
-`reject` discards the staged work without publishing it.
+The web form shows a warning when authentication is missing. If neither CLI
+is installed, the PR checkbox is disabled and acceptance publishes only the
+run branch. An explicit API request with `pr_enabled: true` and no CLI is
+rejected before creating the run. Missing credentials can be fixed before
+acceptance; they do not affect local task execution.
 
 ## Design notes
 

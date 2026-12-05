@@ -46,6 +46,7 @@ CREATE TABLE IF NOT EXISTS runs (
     archived    INTEGER NOT NULL DEFAULT 0,
     status      TEXT NOT NULL DEFAULT 'queued',
     error       TEXT,
+    pr_url      TEXT,
     created_at  TEXT NOT NULL,
     updated_at  TEXT NOT NULL,
     finished_at TEXT
@@ -110,6 +111,8 @@ class Store:
             cols = {r[1] for r in self._conn.execute("PRAGMA table_info(runs)")}
             if "plan_test_cmd" not in cols:
                 self._conn.execute("ALTER TABLE runs ADD COLUMN plan_test_cmd TEXT")
+            if "pr_url" not in cols:
+                self._conn.execute("ALTER TABLE runs ADD COLUMN pr_url TEXT")
             if "archived" not in cols:
                 self._conn.execute("ALTER TABLE runs ADD COLUMN archived INTEGER NOT NULL DEFAULT 0")
             self._conn.commit()
@@ -341,6 +344,12 @@ class Store:
 
     def apply_event(self, run_id: int, name: str, data: dict[str, Any]) -> None:
         """Fold one engine event into the database."""
+        if name == "pr_created" and data.get("ok"):
+            with self._lock:
+                self._conn.execute("UPDATE runs SET pr_url = ? WHERE id = ?",
+                                   (data.get("url"), run_id))
+                self._conn.commit()
+            return
         with self._lock:
             if name == "planned":
                 # Persist the approved plan: its test_cmd plus the task list.
