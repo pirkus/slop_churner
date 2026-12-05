@@ -59,7 +59,7 @@ class StubAgent:
         if "self-review stage" in prompt:
             return AgentResult(True, "APPROVE\n- looks complete", 0, 0.2)
         if "discuss stage" in prompt:
-            return AgentResult(True, "DISCUSS-REPLY", 0, 0.2)
+            return AgentResult(True, "**DISCUSS-REPLY**", 0, 0.2)
         app = cwd / "app.py"
         if "subtract" not in app.read_text():
             app.write_text(
@@ -149,6 +149,8 @@ def main() -> int:
         "/plan", "/approve", "/reject", 'name === "planned"',
         # per-task discuss button + panel (POST /tasks/{id}/discuss)
         "Discuss this task", "discuss", "/discuss",
+        # discussion reply renders server-side markdown (d.reply_html)
+        "reply_html", "dresp.innerHTML",
         # acceptance gate UI
         "awaiting_acceptance", "diffReview", "Accept", "/diff",
         'doAction("accept")', 'doAction("discard")', "Reject",
@@ -213,7 +215,9 @@ def main() -> int:
     # -- discuss a task while awaiting approval (POST /tasks/{id}/discuss) ----
     d = api_call("POST", f"{base}/api/runs/{rid}/tasks/1/discuss",
                  {"message": "why split this?"})
-    assert d["ok"] is True and d["reply"] == "DISCUSS-REPLY", d
+    assert d["ok"] is True and d["reply"] == "**DISCUSS-REPLY**", d
+    # Server-side markdown rendering: **bold** yields a <strong> tag in reply_html.
+    assert "<strong>DISCUSS-REPLY</strong>" in d["reply_html"], d
     # Validation: empty/missing message -> 400; unknown task -> 404.
     expect_error("POST", f"{base}/api/runs/{rid}/tasks/1/discuss", 400, {"message": ""})
     expect_error("POST", f"{base}/api/runs/{rid}/tasks/1/discuss", 400, {})

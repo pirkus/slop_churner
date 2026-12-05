@@ -62,6 +62,42 @@ def run(
     cancelled = is_cancelled or (lambda: False)
     t0 = time.time()
     gitutil.ensure_excluded(cfg.repo)
+
+    # Auto-stash dirty base repo before the run; pop in finally to restore.
+    _stashed = False
+    if cfg.auto_stash and not gitutil.is_clean(cfg.repo):
+        ref = gitutil.stash_push(cfg.repo)
+        if ref is not None:
+            _stashed = True
+            print(f"slop-churner: auto-stashed dirty working tree ({ref})")
+
+    try:
+        _run_report = _run_inner(cfg, request, force_plan=force_plan, dry_run=dry_run,
+                                 only=only, sink=emit, is_cancelled=is_cancelled, plan=plan)
+    finally:
+        if _stashed:
+            try:
+                gitutil.stash_pop(cfg.repo)
+                print("slop-churner: restored stashed changes")
+            except gitutil.GitError as e:
+                print(f"slop-churner: WARNING: could not pop stash: {e}", flush=True)
+    return _run_report
+
+
+def _run_inner(
+    cfg: Config,
+    request: str,
+    *,
+    force_plan: bool = False,
+    dry_run: bool = False,
+    only: int | None = None,
+    sink: events.Sink | None = None,
+    is_cancelled: Callable[[], bool] | None = None,
+    plan: planner.Plan | None = None,
+) -> RunReport:
+    emit = sink or events.noop
+    cancelled = is_cancelled or (lambda: False)
+    t0 = time.time()
     if plan is not None:
         # Pre-supplied plan: build the state directly, no planner agent.
         state = planner.build_state(cfg, request, plan)

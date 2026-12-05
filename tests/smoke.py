@@ -537,6 +537,81 @@ def main_state_review() -> int:
     return 0
 
 
+def main_auto_stash() -> int:
+    """Auto-stash: dirty repo is stashed before run, popped after."""
+    tmp = Path(tempfile.mkdtemp(prefix="slop-churner-smoke-stash-"))
+    repo = tmp / "proj"
+    repo.mkdir()
+    make_repo(repo)
+
+    # Make the repo dirty: modify a tracked file and add an untracked file.
+    (repo / "app.py").write_text("def add(a, b):\n    return a + b\n\n# local hack\n")
+    (repo / "untracked.txt").write_text("temporary work\n")
+
+    # Confirm it's dirty before we start.
+    import slop_churner.gitutil as gu
+    assert not gu.is_clean(repo), "repo should be dirty before run"
+
+    cfg = Config(repo=repo, base_branch="main", agent_cmd="pi",
+                 max_iterations=3, test_cmd="true", auto_stash=True)
+    stub = StubAgent()
+    planner.run_agent = stub
+    runner.run_agent = stub
+    runner.run_tests = stub_tests
+    stub_tests.n = 1  # start green
+
+    report = run(cfg, "add a subtract function")
+    assert report.all_done, f"run should succeed with auto_stash: {report.failed}"
+
+    # After the run, the stash should be popped and the working tree restored.
+    # The untracked file should be back, and app.py should have the local hack.
+    assert (repo / "untracked.txt").exists(), \
+        "untracked file should be restored after stash pop"
+    assert "# local hack" in (repo / "app.py").read_text(), \
+        "local modification should be restored after stash pop"
+    # The repo should NOT have a stash entry left over.
+    stash_list = subprocess.run(["git", "stash", "list"], cwd=str(repo),
+                                capture_output=True, text=True).stdout
+    assert "slop-churner-auto-stash" not in stash_list, \
+        f"stash should be popped, but got: {stash_list}"
+
+    print("\nSMOKE TEST (auto-stash) PASSED")
+    return 0
+
+
+def main_no_auto_stash() -> int:
+    """auto_stash=False: dirty repo still raises."""
+    from slop_churner.errors import SlopChurnerError as _Err
+
+    tmp = Path(tempfile.mkdtemp(prefix="slop-churner-smoke-nostash-"))
+    repo = tmp / "proj"
+    repo.mkdir()
+    make_repo(repo)
+
+    # Make the repo dirty.
+    (repo / "app.py").write_text("def add(a, b):\n    return a + b\n\n# dirty\n")
+
+    cfg = Config(repo=repo, base_branch="main", agent_cmd="pi",
+                 max_iterations=3, test_cmd="true", auto_stash=False)
+    stub = StubAgent()
+    planner.run_agent = stub
+    runner.run_agent = stub
+    runner.run_tests = stub_tests
+    stub_tests.n = 1
+
+    # The run should raise because the repo is dirty and auto_stash is off.
+    try:
+        run(cfg, "add a subtract function")
+        # If we get here without error, the test fails
+        assert False, "expected SlopChurnerError for dirty repo with auto_stash=False"
+    except _Err as e:
+        assert "not clean" in str(e).lower() or "stash" in str(e).lower(), str(e)
+
+    print("\nSMOKE TEST (no-auto-stash) PASSED")
+    return 0
+
+
 if __name__ == "__main__":
     raise SystemExit(main() or main_plan_supplied() or main_streaming()
-                      or main_pr() or main_review() or main_state_review())
+                      or main_pr() or main_review() or main_state_review()
+                      or main_auto_stash() or main_no_auto_stash())

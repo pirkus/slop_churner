@@ -107,7 +107,7 @@ def run_task(
     task.worktree = str(wt)
 
     # Ensure base branch is checked out and clean before we branch off it.
-    _prepare_base(cfg.repo, state.base_branch)
+    _prepare_base(cfg.repo, state.base_branch, auto_stash=cfg.auto_stash)
 
     # Create (or reuse) a dedicated worktree + branch for this task,
     # branching off the staging tip so later tasks see earlier work.
@@ -265,11 +265,17 @@ def run_task(
     emit_task()
 
 
-def _prepare_base(repo: Path, base: str) -> None:
+def _prepare_base(repo: Path, base: str, *, auto_stash: bool = True) -> None:
+    """Ensure repo is on the base branch and clean."""
     if not gitutil.is_clean(repo):
-        raise SlopChurnerError(
-            f"base repo {repo} is not clean; commit or stash before running slop-churner"
-        )
+        if not auto_stash:
+            raise SlopChurnerError(
+                f"base repo {repo} is not clean; commit or stash before running slop-churner"
+            )
+        # When auto_stash is True, engine.run() already stashed; the tree should
+        # be clean by now. If it still isn't (e.g. worktree creation added files),
+        # stash again as a safety net.
+        gitutil.stash_push(repo)
     cur = gitutil.current_branch(repo)
     if cur != base:
         gitutil.checkout_branch(repo, base)
