@@ -23,6 +23,7 @@ from __future__ import annotations
 import json
 import queue
 import re
+import select
 import socket
 import socketserver
 import ssl
@@ -908,8 +909,9 @@ if _H2:
                     except queue.Empty:
                         chunk = b": ping\n\n"
                     self.session.send_data(self.stream_id, chunk)
-                    # (send_data drains h2's outbound queue itself)
-            except Exception as exc:  # client gone / stream reset: stop
+            except (ConnectionError, OSError):
+                pass  # normal EventSource close/reconnect
+            except Exception as exc:  # unexpected streaming failure
                 print(f"slop-churner web: h2 SSE stream {self.stream_id} "
                       f"ended: {exc}", file=sys.stderr)
             finally:
@@ -928,7 +930,9 @@ if _H2:
         streams), so all ``self.conn`` access is serialized on
         ``self._lock``. Outbound DATA waits on the peer's flow-control
         window (``self._fc``), which the read loop refills as
-        WINDOW_UPDATE frames arrive.
+        WINDOW_UPDATE frames arrive. Only run() touches the socket: concurrent
+        SSLSocket reads/writes are unsafe even with the GIL. Workers queue h2
+        frames under the lock and wake the connection's nonblocking I/O loop.
         """
 
         def __init__(self, sock: socket.socket, head: bytes,
@@ -946,30 +950,30 @@ if _H2:
             self._fc = threading.Condition(self._lock)  # flow-control waiters
             self._dead: set[int] = set()           # streams reset/closed by peer
             self._streams: set[int] = set()        # every stream dispatched
+            self._closed = False
+            self._wake_r, self._wake_w = socket.socketpair()
+            self._wake_r.setblocking(False)
+            self._wake_w.setblocking(False)
 
         # -- low-level io ----------------------------------------------------
 
-        def _recv(self, n: int) -> bytes:
-            data = self._recv_buf
-            self._recv_buf = b""
-            if len(data) < n:
-                data += self.sock.recv(n - len(data))
-            if not data:
-                raise ConnectionError("client closed the connection")
-            return data
-
         def _drain(self) -> None:
-            """Send whatever h2 has queued in its outbound buffer."""
+            """Wake the socket owner to flush queued frames in wire order."""
             with self._lock:
-                out = self.conn.data_to_send()
-            if out:
-                self.sock.sendall(out)
+                if self._closed:
+                    return
+                try:
+                    self._wake_w.send(b"\0")
+                except BlockingIOError:
+                    pass  # already readable, so the owner will wake
 
         # -- stream writers ----------------------------------------------------
 
         def send_head(self, stream_id: int, status: int,
                       headers: dict[str, str]) -> None:
             with self._fc:
+                if self._closed or stream_id in self._dead:
+                    raise ConnectionError("stream closed")
                 self.conn.send_headers(
                     stream_id,
                     [(":status", str(status))] + list(headers.items()),
@@ -990,7 +994,7 @@ if _H2:
             total = len(payload)
             while sent < total:
                 with self._fc:
-                    if stream_id in self._dead:
+                    if self._closed or stream_id in self._dead:
                         raise ConnectionError("stream reset by peer")
                     try:
                         window = self.conn.local_flow_control_window(stream_id)
@@ -1019,6 +1023,8 @@ if _H2:
         def _send_response(self, stream_id: int, h: _H2Handler) -> None:
             body = b"".join(h._chunks)
             with self._fc:
+                if self._closed or stream_id in self._dead:
+                    raise ConnectionError("stream closed")
                 self.conn.send_headers(
                     stream_id,
                     [(":status", str(h._status))] + h._resp_headers,
@@ -1060,59 +1066,117 @@ if _H2:
                 print(f"slop-churner web: h2 stream {stream_id} dropped: {exc}",
                       file=sys.stderr)
 
+        def _receive(self, data: bytes) -> bool:
+            dispatch: list[int] = []
+            with self._fc:
+                events = self.conn.receive_data(data)
+                for ev in events:
+                    if isinstance(ev, h2.events.ConnectionTerminated):
+                        return False
+                    if isinstance(ev, h2.events.StreamReset):
+                        self._dead.add(ev.stream_id)
+                        self._heads.pop(ev.stream_id, None)
+                        self._bodies.pop(ev.stream_id, None)
+                    elif isinstance(ev, h2.events.DataReceived):
+                        self.conn.acknowledge_received_data(
+                            ev.flow_controlled_length, ev.stream_id)
+                        self._bodies.setdefault(ev.stream_id, []).append(ev.data)
+                        if ev.stream_ended:
+                            dispatch.append(ev.stream_id)
+                    elif isinstance(ev, _H2_REQ_EVENT):
+                        self._heads[ev.stream_id] = list(ev.headers)
+                        if ev.stream_ended:
+                            dispatch.append(ev.stream_id)
+                self._fc.notify_all()  # WINDOW_UPDATE / resets: wake senders
+            for sid in dispatch:
+                # SSE must not block receiving frames or other requests.
+                with self._fc:
+                    if sid in self._dead:
+                        continue
+                    self._streams.add(sid)
+                threading.Thread(target=self._dispatch, args=(sid,),
+                                 name="slop-churner-h2-stream",
+                                 daemon=True).start()
+            return True
+
         def run(self) -> None:
             try:
+                self.sock.setblocking(False)
+                if self._recv_buf and not self._receive(self._recv_buf):
+                    return
+                self._recv_buf = b""
+                out = b""
+                write_needs_read = write_needs_write = read_needs_write = False
                 while True:
-                    data = self._recv(65536)  # blocking; no lock held
-                    dispatch: list[int] = []
-                    with self._fc:
-                        events = self.conn.receive_data(data)
-                        for ev in events:
-                            if isinstance(ev, h2.events.StreamReset):
-                                self._dead.add(ev.stream_id)
-                                self._heads.pop(ev.stream_id, None)
-                                self._bodies.pop(ev.stream_id, None)
-                            elif isinstance(ev, h2.events.DataReceived):
-                                self.conn.acknowledge_received_data(
-                                    len(ev.data), ev.stream_id)
-                                self._bodies.setdefault(
-                                    ev.stream_id, []).append(ev.data)
-                                if ev.stream_ended:
-                                    dispatch.append(ev.stream_id)
-                            elif isinstance(ev, _H2_REQ_EVENT):
-                                self._heads[ev.stream_id] = list(ev.headers)
-                                if ev.stream_ended:
-                                    dispatch.append(ev.stream_id)
-                            # SettingsAcknowledged / PingReceived / etc.
-                        self._fc.notify_all()  # WINDOW_UPDATE / resets: wake senders
-                    self._drain()
-                    for sid in dispatch:
-                        # Serve each stream on its own thread so a
-                        # long-lived stream (SSE) cannot block the
-                        # connection's read loop or starve the other
-                        # multiplexed streams.
-                        with self._fc:
-                            self._streams.add(sid)
-                        threading.Thread(target=self._dispatch, args=(sid,),
-                                         name="slop-churner-h2-stream",
-                                         daemon=True).start()
+                    if not out:
+                        with self._lock:
+                            out = self.conn.data_to_send()
+                    # TLS may have decrypted bytes buffered even when the fd
+                    # is not readable. Reads can need writes and vice versa.
+                    pending = (self.sock.pending()
+                               if isinstance(self.sock, ssl.SSLSocket)
+                               and not (write_needs_write or read_needs_write)
+                               else 0)
+                    readers, writers, _ = select.select(
+                        [self._wake_r] + ([self.sock] if not (
+                            write_needs_write or read_needs_write) else []),
+                        [self.sock] if (out and not write_needs_read
+                                        or read_needs_write) else [], [],
+                        0 if pending else None)
+                    if self._wake_r in readers:
+                        while True:
+                            try:
+                                self._wake_r.recv(4096)
+                            except BlockingIOError:
+                                break
+                    if out and not read_needs_write and (
+                            self.sock in writers
+                            or write_needs_read and self.sock in readers):
+                        try:
+                            n = self.sock.send(out)
+                        except ssl.SSLWantReadError:
+                            write_needs_read = True
+                            write_needs_write = False
+                        except ssl.SSLWantWriteError:
+                            # OpenSSL requires retrying this exact write
+                            # before any other operation that performs I/O.
+                            write_needs_write = True
+                            write_needs_read = False
+                        except BlockingIOError:
+                            write_needs_read = False
+                        else:
+                            if not n:
+                                return
+                            out = out[n:]
+                            write_needs_read = write_needs_write = False
+                    if not write_needs_write and (
+                            pending or self.sock in readers
+                            or read_needs_write and self.sock in writers):
+                        try:
+                            data = self.sock.recv(65536)
+                        except ssl.SSLWantWriteError:
+                            read_needs_write = True
+                        except (ssl.SSLWantReadError, BlockingIOError):
+                            read_needs_write = False
+                        else:
+                            read_needs_write = False
+                            if not data or not self._receive(data):
+                                return
             except (ConnectionError, OSError):
-                self._kill_streams()  # peer closed: wake blocked senders
-                return
+                pass  # peer closed
             except H2Error as exc:
                 print(f"slop-churner web: h2 protocol error: {exc}", file=sys.stderr)
+            finally:
                 self._kill_streams()
-                try:  # signal the peer, then drop the connection
-                    with self._fc:
-                        self.conn.close_connection()
-                    self._drain()
-                except Exception:
-                    pass
+                with self._lock:
+                    self._wake_r.close()
+                    self._wake_w.close()
 
         def _kill_streams(self) -> None:
             """Connection is over: fail every live stream and wake any
             senders parked on the flow-control window so they exit."""
             with self._fc:
+                self._closed = True
                 self._dead.update(self._streams)
                 self._fc.notify_all()
 
