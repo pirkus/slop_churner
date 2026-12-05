@@ -216,7 +216,11 @@
           </div>
           <div>
             <label for="f-model">model</label>
-            <input type="text" id="f-model" placeholder="optional">
+            <!-- Options are populated from /api/models on boot; if that fails
+                 or returns an empty list, JS swaps in a free-text input. -->
+            <select id="f-model">
+              <option value="">default (agent choice)</option>
+            </select>
           </div>
           <div>
             <label for="f-test">test cmd</label>
@@ -1291,6 +1295,48 @@ $("newrun").addEventListener("submit", async (e) => {
   }
 });
 
+// Model options: enumerate the agent's available models via /api/models.
+// On failure or an empty list, fall back to a free-text input so the form
+// never becomes unusable; re-enumerate whenever the agent field changes.
+function setModelField(models) {
+  const cur = $("f-model").value;
+  let field = $("f-model");
+  if (models.length) {
+    if (field.tagName !== "SELECT") {
+      field = document.createElement("select");
+      field.id = "f-model";
+      field.replaceWith(field);
+    }
+    field.innerHTML = "";
+    const def = document.createElement("option");
+    def.value = "";
+    def.textContent = "default (agent choice)";
+    field.appendChild(def);
+    for (const m of models) {
+      const o = document.createElement("option");
+      o.value = m;
+      o.textContent = m;
+      field.appendChild(o);
+    }
+    if (models.includes(cur)) field.value = cur;
+  } else if (field.tagName === "SELECT") {
+    field = document.createElement("input");
+    field.type = "text";
+    field.id = "f-model";
+    field.placeholder = "optional";
+    field.replaceWith(field);
+  }
+}
+
+async function loadModels() {
+  const agentCmd = $("f-agent").value.trim() || "pi";
+  let models = [];
+  try { models = (await api("/api/models?agent=" + encodeURIComponent(agentCmd))).models; }
+  catch { models = []; }  // /api/models missing or server hiccup
+  if (!Array.isArray(models)) models = [];
+  setModelField(models);
+}
+
 // PR/MR availability: ask the server whether gh/glab exist and are
 // authenticated, then enable/disable the checkbox and show a hint or warning.
 async function loadForgeStatus() {
@@ -1329,6 +1375,8 @@ async function loadForgeStatus() {
     $("dbpath").textContent = h.db;
   } catch {}
   await loadForgeStatus();
+  await loadModels();
+  $("f-agent").addEventListener("change", loadModels);
   $("showarchived").addEventListener("change", (e) => {
     showArchived = e.target.checked;
     loadRuns();

@@ -171,6 +171,9 @@ def main() -> int:
         # PR/MR availability-aware checkbox (server-side gh/glab detection)
         'id="f-pr" checked', "Accept — create PR", "Open pull request", "open a PR/MR after accepting the changes", "f-pr-hint",
         "pr_enabled", "/api/forge", "loadForgeStatus", "formwarn",
+        # model select populated from /api/models, free-text fallback on failure
+        '<select id="f-model">', "default (agent choice)",
+        "/api/models?agent=", "loadModels", "setModelField",
     ):
         assert needle in page, f"ui.html is missing {needle!r}"
 
