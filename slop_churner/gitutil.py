@@ -125,7 +125,8 @@ def delete_branch(repo: Path, branch: str) -> None:
     _run(repo, "branch", "-D", branch, check=False)
 
 
-def accept_run(repo: Path, run_branch: str, base: str, message: str) -> None:
+def accept_run(repo: Path, run_branch: str, base: str, message: str, *,
+               keep_branch: bool = False) -> None:
     """Accept a finished run: merge the staging branch into base, then clean up."""
     if not _branch_exists(repo, run_branch):
         raise GitError(f"staging branch {run_branch} does not exist")
@@ -138,7 +139,8 @@ def accept_run(repo: Path, run_branch: str, base: str, message: str) -> None:
             f"merge of {run_branch} into {base} failed: "
             f"{proc.stderr.strip() or proc.stdout.strip()}"
         )
-    _run(repo, "branch", "-D", run_branch, check=False)
+    if not keep_branch:
+        _run(repo, "branch", "-D", run_branch, check=False)
     worktree_prune(repo)
 
 
@@ -190,11 +192,11 @@ def diff_overview(repo: Path, base: str, head: str) -> dict:
 
 
 def push(repo: Path, branch: str) -> str | None:
-    """Best-effort push if a remote exists. Returns a human note or None."""
+    """Push a branch if a remote exists; raise GitError on failure."""
     remote = remote_name(repo)
     if not remote:
         return None
-    _run(repo, "push", "-u", remote, branch, check=False)
+    _run(repo, "push", "-u", remote, branch)
     return f"pushed {branch} to {remote}"
 
 

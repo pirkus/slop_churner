@@ -340,7 +340,7 @@ def main_streaming() -> int:
 
 
 def main_pr() -> int:
-    """cfg.pr_enabled wires forge.create_pr into the run-completion flow.
+    """cfg.pr_enabled defers forge.create_pr until explicit acceptance.
 
     Covers: success (URL printed), failure (notice + pr_created event),
     unexpected exception (run outcome unchanged), and pr disabled (no call).
@@ -367,6 +367,10 @@ def main_pr() -> int:
         repo = tmp / "proj"
         repo.mkdir()
         make_repo(repo)
+        remote = tmp / "remote.git"
+        sh(tmp, "git", "init", "--bare", str(remote))
+        sh(repo, "git", "remote", "add", "origin", str(remote))
+        sh(repo, "git", "push", "origin", "main")
         cfg = Config(repo=repo, base_branch="main", agent_cmd="pi",
                      max_iterations=3, test_cmd="true", pr_enabled=expect_call)
         planner.run_agent = stub
@@ -377,6 +381,13 @@ def main_pr() -> int:
         report = run(cfg, "add a subtract function",
                      sink=lambda ev, payload: seen.append((ev, payload)))
         assert report.all_done, "PR path must not change the run outcome"
+        count_before = len(calls)
+        assert not any(n == "pr_created" for n, p in seen), "no PR before acceptance"
+        from slop_churner import engine
+        from slop_churner.state import State
+        state = State.load(cfg.state_path)
+        engine.accept_run(cfg, state, sink=lambda ev, payload: seen.append((ev, payload)))
+        assert len(calls) == count_before + int(expect_call)
         pr_events = [p for n, p in seen if n == "pr_created"]
         if expect_call:
             assert len(pr_events) == (1 if expect_event else 0), \

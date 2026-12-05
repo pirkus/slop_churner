@@ -52,7 +52,7 @@ def run_tests(cfg: Config, wt: Path, test_cmd: str | None) -> StageResult:
 
 
 def open_pr(cfg: Config, state: State, task: Task, wt: Path) -> StageResult:
-    """Local PR: commit, best-effort push, merge into the run's staging branch.
+    """Local PR: commit and merge into the run's staging branch.
 
     The base branch is only touched later, when the user accepts the run.
     """
@@ -61,14 +61,10 @@ def open_pr(cfg: Config, state: State, task: Task, wt: Path) -> StageResult:
             # Nothing new this iteration; the branch may already hold earlier work.
             pass
         target = cfg.run_branch or state.base_branch
-        note = None
-        if gitutil.has_remote(wt):
-            note = gitutil.push(wt, target)
         # Merge into the staging branch in the main repo.
         gitutil.merge_into(cfg.repo, task.branch or "", target,
                            f"slop-churner: {task.title}")
-        extra = f"\n{note}" if note else ""
-        return StageResult(True, f"merged {task.branch} into {target}{extra}", 0)
+        return StageResult(True, f"merged {task.branch} into {target}", 0)
     except gitutil.GitError as exc:
         # Abort a half-finished merge so the staging branch is clean for the
         # next fix attempt.
