@@ -52,7 +52,7 @@ def run_tests(cfg: Config, wt: Path, test_cmd: str | None) -> StageResult:
 
 
 def open_pr(cfg: Config, state: State, task: Task, wt: Path) -> StageResult:
-    """Local PR: commit, best-effort push, merge into the run's staging branch.
+    """Local PR: commit and merge into the run's staging branch.
 
     The base branch is only touched later, when the user accepts the run.
     """
@@ -61,14 +61,10 @@ def open_pr(cfg: Config, state: State, task: Task, wt: Path) -> StageResult:
             # Nothing new this iteration; the branch may already hold earlier work.
             pass
         target = cfg.run_branch or state.base_branch
-        note = None
-        if gitutil.has_remote(wt):
-            note = gitutil.push(wt, target)
         # Merge into the staging branch in the main repo.
         gitutil.merge_into(cfg.repo, task.branch or "", target,
                            f"slop-churner: {task.title}")
-        extra = f"\n{note}" if note else ""
-        return StageResult(True, f"merged {task.branch} into {target}{extra}", 0)
+        return StageResult(True, f"merged {task.branch} into {target}", 0)
     except gitutil.GitError as exc:
         # Abort a half-finished merge so the staging branch is clean for the
         # next fix attempt.
@@ -107,11 +103,19 @@ def run_task(
     task.worktree = str(wt)
 
     # Ensure base branch is checked out and clean before we branch off it.
-    _prepare_base(cfg.repo, state.base_branch, auto_stash=cfg.auto_stash)
-
-    # Create (or reuse) a dedicated worktree + branch for this task,
-    # branching off the staging tip so later tasks see earlier work.
-    gitutil.worktree_add(cfg.repo, wt, task.branch, cfg.run_branch or state.base_branch)
+    # Base-prep errors are per-task, not fatal: mark the task failed with a
+    # remediation hint and let the engine move on to the next task.
+    try:
+        _prepare_base(cfg.repo, state.base_branch, auto_stash=cfg.auto_stash)
+        # Create (or reuse) a dedicated worktree + branch for this task,
+        # branching off the staging tip so later tasks see earlier work.
+        gitutil.worktree_add(cfg.repo, wt, task.branch, cfg.run_branch or state.base_branch)
+    except (SlopChurnerError, gitutil.GitError) as exc:
+        task.status = Status.FAILED
+        task.last_error = _base_prep_error(cfg, exc)
+        _save(state, cfg)
+        emit_task()
+        return
 
     committed_any = False
     last_error = ""
@@ -265,12 +269,23 @@ def run_task(
     emit_task()
 
 
+def _base_prep_error(cfg: Config, exc: Exception) -> str:
+    """Human-readable, recoverable error text for a failed base preparation."""
+    return (
+        f"base preparation failed: {exc}\n"
+        f"remediation: commit or stash the changes in {cfg.repo} "
+        f"(or rerun with --auto-stash), then retry with "
+        f"`slop-churner retry <task-id>`"
+    )
+
+
 def _prepare_base(repo: Path, base: str, *, auto_stash: bool = True) -> None:
     """Ensure repo is on the base branch and clean."""
     if not gitutil.is_clean(repo):
         if not auto_stash:
             raise SlopChurnerError(
-                f"base repo {repo} is not clean; commit or stash before running slop-churner"
+                f"base repo {repo} is not clean; commit or stash before running "
+                f"slop-churner (or rerun with --auto-stash)"
             )
         # When auto_stash is True, engine.run() already stashed; the tree should
         # be clean by now. If it still isn't (e.g. worktree creation added files),

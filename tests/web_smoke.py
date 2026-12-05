@@ -110,6 +110,12 @@ def main() -> int:
     repo = tmp / "proj"
     repo.mkdir()
     make_repo(repo)
+    remote = tmp / "remote.git"
+    sh(tmp, "git", "init", "--bare", str(remote))
+    sh(repo, "git", "remote", "add", "origin", str(remote))
+    sh(repo, "git", "push", "origin", "main")
+    initial_remote = subprocess.check_output(
+        ["git", "--git-dir", str(remote), "rev-parse", "main"], text=True).strip()
 
     # Stub the agent + tests (patch where they are looked up at call time).
     global stub
@@ -157,7 +163,7 @@ def main() -> int:
         # transcript pane (persisted history + live streaming) + SSE handler
         "transcript", "tstep", "/transcript", 'name === "agent_output"',
         # PR/MR availability-aware checkbox (server-side gh/glab detection)
-        'id="f-pr"', "open a PR/MR when the run finishes", "f-pr-hint",
+        'id="f-pr"', "open a PR/MR after accepting the changes", "f-pr-hint",
         "pr_enabled", "/api/forge", "loadForgeStatus", "formwarn",
     ):
         assert needle in page, f"ui.html is missing {needle!r}"
@@ -166,7 +172,6 @@ def main() -> int:
     r1 = api_call("POST", f"{base}/api/runs", {
         "prompt": "add a subtract function",
         "repo": str(repo),
-        "base": "main",
         "test_cmd": "true",
         "max_iterations": 3,
     })
@@ -298,10 +303,52 @@ def main() -> int:
     assert d["commits"], d
     assert [t["task_id"] for t in d["tasks"]] == [1, 2], d
 
-    # -- accept: work lands in base, staging branch cleaned up ----------------
+    remote_before = subprocess.check_output(
+        ["git", "--git-dir", str(remote), "for-each-ref", "--format=%(refname)"],
+        text=True).strip()
+    assert remote_before == "refs/heads/main", remote_before
+    assert subprocess.check_output(
+        ["git", "--git-dir", str(remote), "rev-parse", "main"], text=True).strip() == initial_remote
+
+    # A staging checkout must not turn a default-base review into an empty diff.
+    sh(repo, "git", "checkout", f"slop-churner/run-{rid}")
+    staging_diff = api_call("GET", f"{base}/api/runs/{rid}/diff")
+    assert staging_diff["base_branch"] == "main", staging_diff
+    assert staging_diff["files"], staging_diff
+    sh(repo, "git", "checkout", "main")
+
+    # Failed acceptance must report the Git error, preserve both sets of work,
+    # release the repo claim and leave the staged run available for retry.
+    dirty_text = "# local change that must survive a failed acceptance\n"
+    (repo / "app.py").write_text(dirty_text)
+    try:
+        api_call("POST", f"{base}/api/runs/{rid}/accept")
+    except urllib.error.HTTPError as exc:
+        detail = json.loads(exc.read())
+        assert exc.code == 409, (exc.code, detail)
+        assert "would be overwritten by merge" in detail["error"], detail
+        assert "app.py" in detail["error"], detail
+    else:
+        raise AssertionError("acceptance must not overwrite local changes")
+    assert (repo / "app.py").read_text() == dirty_text
+    assert api_call("GET", f"{base}/api/runs/{rid}")["status"] == "awaiting_acceptance"
+    assert subprocess.check_output(
+        ["git", "--git-dir", str(remote), "rev-parse", "main"], text=True).strip() == initial_remote
+    assert str(repo.resolve()) not in ctx.repo_runs, "failed accept must release repo claim"
+    assert ctx.claim_repo(str(repo), 9999) is None
+    ctx.release_repo(str(repo), 9999)
+    sh(repo, "git", "restore", "app.py")
+
+    # -- accept from the clean staging checkout: work lands in base ----------
+    sh(repo, "git", "checkout", f"slop-churner/run-{rid}")
     api_call("POST", f"{base}/api/runs/{rid}/accept")
     run = wait_for(f"{base}/api/runs/{rid}", "status", {"accepted", "error"})
     assert run["status"] == "accepted", run
+    remote_main = subprocess.check_output(
+        ["git", "--git-dir", str(remote), "rev-parse", "main"], text=True).strip()
+    local_main = subprocess.check_output(
+        ["git", "-C", str(repo), "rev-parse", "main"], text=True).strip()
+    assert remote_main == local_main and remote_main != initial_remote
     assert "def subtract" in (repo / "app.py").read_text(), \
         "staged changes should be in main after accept"
     branches = subprocess.run(["git", "branch"], cwd=str(repo),

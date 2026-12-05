@@ -66,6 +66,8 @@ class State:
     created_at: str = field(default_factory=_now)
     updated_at: str = field(default_factory=_now)
 
+    pr_enabled: bool = False  # publish a PR only after explicit acceptance
+
     @classmethod
     def load(cls, path: Path) -> "State | None":
         if not path.exists():
@@ -77,6 +79,7 @@ class State:
             base_branch=raw.get("base_branch", "main"),
             test_cmd=raw.get("test_cmd"),
             run_branch=raw.get("run_branch"),
+            pr_enabled=raw.get("pr_enabled", False),
             tasks=tasks,
             created_at=raw.get("created_at", _now()),
             updated_at=raw.get("updated_at", _now()),
@@ -90,6 +93,7 @@ class State:
             "base_branch": self.base_branch,
             "test_cmd": self.test_cmd,
             "run_branch": self.run_branch,
+            "pr_enabled": self.pr_enabled,
             "created_at": self.created_at,
             "updated_at": self.updated_at,
             "tasks": [t.to_dict() for t in self.tasks],

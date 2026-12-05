@@ -103,6 +103,7 @@ slop-churner run "PROMPT" --force-plan
 slop-churner status                  # show state, per-task progress, last errors
 slop-churner tasks                   # print full task descriptions + last error
 slop-churner retry 3                 # reset and re-run task #3
+slop-churner retry-failed            # reset and re-run all failed tasks
 slop-churner clean                   # remove leftover worktrees (keeps state)
 slop-churner web                     # serve the web dashboard + API (see below)
 
@@ -194,6 +195,8 @@ are shared), enforced by the server.
 | `--test-cmd` | planner's | override the test command |
 | `--agent-timeout` | `1800` | seconds per agent call |
 | `--test-timeout` | `900` | seconds per test run |
+| `--auto-stash` | on | stash dirty working tree before run, pop after |
+| `--no-auto-stash` | off | fail on dirty base repo instead of auto-stashing |
 | `--dry-run` | off | plan + print only |
 
 You can also set `SLOP_CHURNER_AGENT` instead of passing `--agent`.
@@ -216,8 +219,8 @@ To start completely fresh: `slop-churner clean` then delete `.slop-churner/`.
 `slop-churner` is git-native and works fully offline — a plain `git init` repo is
 enough; no remote required. Two-level model:
 
-1. **PR (per task)** — commit the worktree's changes, best-effort
-   `git push` if a remote is configured, then `git merge --no-ff <task-branch>`
+1. **PR (per task)** — commit the worktree's changes, then
+   `git merge --no-ff <task-branch>`
    into the run's **staging branch** (`slop-churner/run`, or `slop-churner/run-<id>` in the
    web UI). Your base branch is not touched. See
    `slop_churner/runner.py::open_pr`.
@@ -225,26 +228,30 @@ enough; no remote required. Two-level model:
    one reviewable unit: `git diff base...staging` is what the UI/CLI shows.
    **Accept** runs `git merge --no-ff <staging>` into base and cleans up;
    **reject** deletes the staging branch and worktrees. Base is modified only
-   by an explicit accept.
+   by an explicit accept. After the merge succeeds, the accepted base branch
+   is pushed once if a remote is configured. Tasks, retries and rejection never
+   push. A failed push is reported; the local acceptance is retained and you can
+   retry the push manually. Without a remote, acceptance stays local.
 
 If you want a *real* PR, `--pr` opens one from the staging branch when the
-run finishes (see below); for a CI gate (e.g. GitHub Actions), merge on green
+run is accepted (see below); for a CI gate (e.g. GitHub Actions), merge on green
 in the forge — the staging branch is exactly the PR branch.
 
 ## Opening a real PR/MR (`--pr`)
 
 By default a run ends at the local acceptance gate above. With `pr_enabled`
-set, slop-churner additionally opens a real pull request when the run
-finishes, from the staging branch (`slop-churner/run`) to the base branch,
-titled with the prompt and listing each task's status in the body:
+set, acceptance merges the work locally, then pushes the reviewed staging
+branch (`slop-churner/run`) and opens a real pull request to the remote base branch.
+The remote base is left for the forge's merge/CI workflow. The PR uses the prompt as its title and lists each task's status in the body:
 
 - **CLI** — `slop-churner run "PROMPT" --pr`.
-- **Web UI** — the new-run form has an **"open a PR/MR when the run
-  finishes"** checkbox, sent as `pr_enabled: true` in `POST /api/runs`.
+- **Web UI** — the new-run form has an **"open a PR/MR after the run
+  is accepted"** checkbox, sent as `pr_enabled: true` in `POST /api/runs`.
 
 The PR step is best-effort: a failure (e.g. an unauthenticated CLI) is
-logged but never changes the run's outcome — the local accept/reject gate
-still applies.
+logged but never undoes the local acceptance. No push or PR creation happens
+before acceptance, including when `--pr` is enabled. The PR preference is saved
+so a later `slop-churner accept` also honors it.
 
 **Requirements.** Install the GitHub CLI [`gh`](https://cli.github.com) or
 the GitLab CLI [`glab`](https://gitlab.com/gitlab-org/cli) on the server's
@@ -267,9 +274,9 @@ fix (`<cli> auth login` or the matching `*_TOKEN`). The server mirrors this
 on `POST /api/runs`: `pr_enabled` with no CLI at all is rejected (400),
 while a present-but-unauthenticated CLI is accepted with a warning.
 
-**When disabled (the default)** nothing changes: the run parks in
-`awaiting_acceptance` and `slop-churner accept` / `reject` (or the UI
-buttons) handle the staging branch exactly as before.
+**When disabled (the default)** the run parks in `awaiting_acceptance`.
+`slop-churner accept` (or the UI button) merges locally and pushes the base branch;
+`reject` discards the staged work without publishing it.
 
 ## Design notes
 
@@ -304,4 +311,5 @@ buttons) handle the staging branch exactly as before.
 ```bash
 python3 tests/smoke.py        # offline end-to-end test (agent is stubbed)
 python3 tests/web_smoke.py    # web API + store end-to-end test (agent stubbed)
+python3 tests/retry_test.py   # offline retry/failure-handling test (dirty base, auto-stash, retry-failed reset)
 ```
