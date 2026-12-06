@@ -5,7 +5,7 @@ import sys
 from pathlib import Path
 
 from . import __version__, engine, gitutil
-from .config import Config
+from .config import Config, ISOLATION_MODES
 from .errors import SlopChurnerError
 from .state import State, Status
 
@@ -26,6 +26,7 @@ def _cfg(args: argparse.Namespace) -> Config:
         auto_stash=not getattr(args, "no_auto_stash", False),
         agent_timeout=args.agent_timeout,
         test_timeout=args.test_timeout,
+        isolation=getattr(args, "isolation", "none"),
     )
 
 
@@ -252,6 +253,8 @@ def build_parser() -> argparse.ArgumentParser:
         sp.add_argument("--test-timeout", type=int, default=900, help="seconds per test run")
         sp.add_argument("--no-auto-stash", action="store_true", default=False,
                         help="fail affected tasks on a dirty base repo instead of auto-stashing")
+        sp.add_argument("--isolation", choices=list(ISOLATION_MODES), default="none",
+                        help="run agent/test commands isolated in a firecracker microVM (default: none)")
         sp.add_argument("--dry-run", action="store_true", help="plan and print, do not run agents/git")
 
     sp = sub.add_parser("run", help="plan tasks and execute them")

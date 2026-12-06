@@ -208,6 +208,7 @@ are shared), enforced by the server.
 | `--test-timeout` | `900` | seconds per test run |
 | `--auto-stash` | on | stash dirty working tree before run, pop after |
 | `--no-auto-stash` | off | fail on dirty base repo instead of auto-stashing |
+| `--isolation` | `none` | run agent and test commands inside a firecracker microVM (`none` or `firecracker`) |
 | `--dry-run` | off | plan + print only |
 
 You can also set `SLOP_CHURNER_AGENT` instead of passing `--agent`.
