@@ -119,6 +119,8 @@ def main() -> int:
 
     # Stub the agent + tests (patch where they are looked up at call time).
     global stub
+    from slop_churner import agent
+    agent.list_models = lambda _command="pi": ["stub-model"]
     stub = StubAgent()
     planner.run_agent = stub
     runner.run_agent = stub
@@ -171,9 +173,9 @@ def main() -> int:
         # PR/MR availability-aware checkbox (server-side gh/glab detection)
         'id="f-pr" checked', "Accept — create PR", "Open pull request", "open a PR/MR after accepting the changes", "f-pr-hint",
         "pr_enabled", "/api/forge", "loadForgeStatus", "formwarn",
-        # model select populated from /api/models, free-text fallback on failure
-        '<select id="f-model">', "default (agent choice)",
-        "/api/models?agent=", "loadModels", "setModelField",
+        # Live provider discovery and no free-text fallback for missing models.
+        'id="f-provider-url"', 'id="f-provider-key"', '<select id="f-model"',
+        "No models available", "/api/models", "loadModels", "setModelField",
     ):
         assert needle in page, f"ui.html is missing {needle!r}"
 

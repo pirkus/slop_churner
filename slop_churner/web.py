@@ -132,6 +132,8 @@ def _build_cfg(params: dict[str, Any]) -> Config:
         base_branch=params.get("base") or None,
         agent_cmd=params.get("agent") or "pi",
         model=params.get("model") or None,
+        provider_url=params.get("provider_url") or None,
+        provider_api_key=params.get("provider_api_key") or None,
         max_iterations=_int("max_iterations", 3),
         max_tasks=_int("max_tasks", 8),
         budget=_int("budget", None),
@@ -327,12 +329,8 @@ class Handler(BaseHTTPRequestHandler):
                     for i in forge.check_forge()
                 ]})
             elif path == "/api/models":
-                # Enumerate models for the agent command (default "pi", overridable
-                # via ?agent=). agent.list_models never raises: on any failure it
-                # returns [] so the UI can fall back to free-text model entry.
                 q = parse_qs(urlparse(self.path).query)
-                agent_cmd = (q.get("agent", [""])[0] or "pi").strip()
-                self._json(200, {"models": agent.list_models(agent_cmd)})
+                self._models({key: values[0] for key, values in q.items()})
             elif path == "/api/runs":
                 q = parse_qs(urlparse(self.path).query)
                 include_archived = (q.get("include_archived", [""])[0]
@@ -341,6 +339,7 @@ class Handler(BaseHTTPRequestHandler):
                 for r in self.ctx.store.list_runs(include_archived=include_archived):
                     d = dict(r)
                     d["params"] = json.loads(d["params"])
+                    d["params"].pop("provider_api_key", None)
                     d["running"] = r["id"] in self.ctx.workers
                     runs.append(d)
                 self._json(200, {"runs": runs})
@@ -366,7 +365,9 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:  # noqa: N802
         path = urlparse(self.path).path
         try:
-            if path == "/api/runs":
+            if path == "/api/models":
+                self._models(self._body())
+            elif path == "/api/runs":
                 self._create_run()
             elif m := re.fullmatch(r"/api/runs/(\d+)/cancel", path):
                 self._cancel(int(m.group(1)))
@@ -403,6 +404,39 @@ class Handler(BaseHTTPRequestHandler):
 
     # -- endpoints ------------------------------------------------------------
 
+    def _available_models(self, params: dict[str, Any]) -> list[str]:
+        command = params.get("agent") or "pi"
+        if not isinstance(command, str):
+            raise SlopChurnerError("agent must be a string")
+        command = command.strip()
+        if params.get("provider_api_key") and not isinstance(params["provider_api_key"], str):
+            raise SlopChurnerError("provider API key must be a string")
+        if params.get("provider_url"):
+            if Path(command).name != "pi":
+                raise SlopChurnerError("A provider URL is currently supported by the pi agent only")
+            params["provider_url"] = agent.normalize_provider_url(params["provider_url"])
+            return agent.provider_models(params["provider_url"], params.get("provider_api_key"))
+        return agent.list_models(command)
+
+    def _models(self, params: dict[str, Any]) -> None:
+        try:
+            self._json(200, {"models": self._available_models(params)})
+        except (SlopChurnerError, TypeError, ValueError) as exc:
+            self._json(400, {"error": str(exc), "models": []})
+
+    def _require_available_model(self, params: dict[str, Any]) -> bool:
+        try:
+            models = self._available_models(params)
+            if not models:
+                raise SlopChurnerError("No models are available; connect a provider with an available model")
+            if params.get("model") and params["model"] not in models:
+                raise SlopChurnerError("The selected model is no longer available from the provider")
+            params["model"] = params.get("model") or models[0]
+            return True
+        except (SlopChurnerError, TypeError, ValueError) as exc:
+            self._json(400, {"error": str(exc)})
+            return False
+
     def _create_run(self) -> None:
         b = self._body()
         prompt = (b.get("prompt") or "").strip()
@@ -410,6 +444,8 @@ class Handler(BaseHTTPRequestHandler):
             self._json(400, {"error": "prompt is required"})
             return
         repo = (b.get("repo") or ".").strip()
+        if not self._require_available_model(b):
+            return
         # pr_enabled guard: opening a PR/MR needs a forge CLI on the server.
         # No CLI at all -> refuse; a CLI present but not authenticated is a
         # warning only (the run may still be useful, and auth can happen later).
@@ -423,7 +459,7 @@ class Handler(BaseHTTPRequestHandler):
                 warnings.append(_pr_warning(available[0].name))
         try:
             run_id = self.ctx.store.create_run(repo, prompt, {k: b.get(k) for k in (
-                "repo", "base", "agent", "model", "max_iterations", "max_tasks",
+                "repo", "base", "agent", "model", "provider_url", "provider_api_key", "max_iterations", "max_tasks",
                 "budget", "test_cmd", "pr_enabled", "auto_stash",
                 "agent_timeout", "test_timeout",
             )})
@@ -510,6 +546,8 @@ class Handler(BaseHTTPRequestHandler):
             self._json(409, {"error": "run is not awaiting approval"})
             return
         params = {**row["params"], "prompt": row["prompt"]}
+        if not self._require_available_model(params):
+            return
         # Re-claim the repo for execution (the planning worker released it).
         conflict = self.ctx.claim_repo(params.get("repo") or ".", run_id)
         if conflict is not None and conflict != run_id:
@@ -541,6 +579,7 @@ class Handler(BaseHTTPRequestHandler):
             self._json(404, {"error": "no such run"})
             return
         d["running"] = run_id in self.ctx.workers
+        d["params"].pop("provider_api_key", None)
         d["tasks"] = self.ctx.store.get_tasks(run_id)
         self._json(200, d)
 
@@ -698,6 +737,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         plan = planner.Plan(test_cmd=stored["test_cmd"], tasks=tasks)
         params = {**row["params"], "prompt": row["prompt"]}
+        if not self._require_available_model(params):
+            return
         try:
             cfg = _build_cfg(params)
         except SlopChurnerError as exc:
@@ -756,6 +797,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         # Reuse the original parameters as the prompt/config source.
         params = {**row["params"], "prompt": row["prompt"]}
+        if not self._require_available_model(params):
+            return
         conflict = self.ctx.claim_repo(params.get("repo") or ".", run_id)
         if conflict is not None and conflict != run_id:
             self._json(409, {"error": f"repo already in use by run {conflict}"})

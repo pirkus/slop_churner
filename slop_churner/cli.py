@@ -16,6 +16,8 @@ def _cfg(args: argparse.Namespace) -> Config:
         base_branch=args.base,
         agent_cmd=args.agent,
         model=args.model,
+        provider_url=args.provider_url,
+        provider_api_key=args.provider_api_key,
         max_iterations=args.max_iterations,
         max_tasks=args.max_tasks,
         budget=args.budget,
@@ -238,6 +240,8 @@ def build_parser() -> argparse.ArgumentParser:
                         help="base branch (default: repo's current branch)")
         sp.add_argument("--agent", default="pi", help="agent binary (default: pi)")
         sp.add_argument("--model", default=None, help="model pattern/ID passed to the agent")
+        sp.add_argument("--provider-url", default=None, help="OpenAI-compatible provider URL")
+        sp.add_argument("--provider-api-key", default=None, help="provider API key (if required)")
         sp.add_argument("--max-iterations", type=int, default=3,
                         help="implement/test/PR attempts per task (default: 3)")
         sp.add_argument("--max-tasks", type=int, default=8, help="max planned tasks (default: 8)")

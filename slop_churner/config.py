@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 
@@ -12,6 +12,8 @@ class Config:
     run_branch: str | None = None   # staging branch; tasks merge here (default "slop-churner/run")
     agent_cmd: str = os.environ.get("SLOP_CHURNER_AGENT", "pi")
     model: str | None = None
+    provider_url: str | None = None
+    provider_api_key: str | None = field(default=None, repr=False)
     max_iterations: int = 3          # implement/test/PR attempts per task
     max_tasks: int = 8               # cap on planned tasks
     budget: int | None = None        # global cap on agent calls (None = unlimited)

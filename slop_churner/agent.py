@@ -7,11 +7,57 @@ import re
 import subprocess
 import threading
 import time
+import tempfile
+import urllib.error
+import urllib.parse
+import urllib.request
 from dataclasses import dataclass
 from typing import Callable
 from pathlib import Path
 
 from .config import Config
+from .errors import SlopChurnerError
+
+
+def normalize_provider_url(value: str) -> str:
+    """Accept a server root or OpenAI-compatible API base URL."""
+    if not isinstance(value, str):
+        raise SlopChurnerError("provider URL must be a string")
+    value = value.strip().rstrip("/")
+    try:
+        parsed = urllib.parse.urlsplit(value)
+        valid = (parsed.scheme in ("http", "https") and parsed.hostname
+                 and not parsed.username and not parsed.password
+                 and not parsed.query and not parsed.fragment)
+        parsed.port  # reject malformed ports before making a request
+    except ValueError:
+        valid = False
+    if not valid:
+        raise SlopChurnerError("provider URL must be an http:// or https:// API base URL")
+    return value + "/v1" if not parsed.path else value
+
+
+def provider_models(provider_url: str, api_key: str | None = None) -> list[str]:
+    url = normalize_provider_url(provider_url)
+    headers = {"Accept": "application/json"}
+    if api_key:
+        headers["Authorization"] = "Bearer " + api_key
+    try:
+        request = urllib.request.Request(url + "/models", headers=headers)
+        with urllib.request.urlopen(request, timeout=5) as response:
+            payload = json.load(response)
+    except urllib.error.HTTPError as exc:
+        if exc.code in (401, 403):
+            raise SlopChurnerError("Provider authentication failed; enter its API key") from exc
+        raise SlopChurnerError(f"Provider returned HTTP {exc.code}") from exc
+    except (OSError, ValueError) as exc:
+        raise SlopChurnerError("Could not load models from the provider URL") from exc
+    data = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(data, list):
+        raise SlopChurnerError("Provider returned an invalid model list")
+    return list(dict.fromkeys(m["id"] for m in data
+                             if isinstance(m, dict) and isinstance(m.get("id"), str)
+                             and m["id"].strip()))
 
 
 def _models_from_catalog() -> list[str]:
@@ -212,7 +258,7 @@ def _consume_json_stream(proc, on_output: Callable[[str], None]):
     return final_text, aborted, saw_error, final_stop
 
 
-def run_agent(
+def _run_agent(
     cfg: Config,
     prompt: str,
     *,
@@ -222,6 +268,7 @@ def run_agent(
     label: str = "agent",
     quiet: bool = False,
     on_output: Callable[[str], None] | None = None,
+    agent_dir: str | None = None,
 ) -> AgentResult:
     """Run a single fresh-context agent invocation and return its result.
 
@@ -236,6 +283,10 @@ def run_agent(
     """
     json_mode = on_output is not None and os.path.basename(cfg.agent_cmd) == "pi"
     cmd = _build_cmd(cfg, prompt, tools, json_mode=json_mode)
+    env = _env()
+    if agent_dir:
+        cmd += ["--agent-dir", agent_dir, "--provider", "slop-churner"]
+        env["SLOP_CHURNER_PROVIDER_KEY"] = cfg.provider_api_key or "local"
     cwd.mkdir(parents=True, exist_ok=True)
     t0 = time.time()
     effective_timeout = timeout if timeout is not None else cfg.agent_timeout
@@ -243,7 +294,7 @@ def run_agent(
         proc = subprocess.Popen(
             cmd,
             cwd=str(cwd),
-            env=_env(),
+            env=env,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -350,3 +401,25 @@ def run_agent(
         returncode=proc.returncode,
         duration=duration,
     )
+
+
+def run_agent(cfg: Config, prompt: str, **kwargs) -> AgentResult:
+    if not cfg.provider_url:
+        return _run_agent(cfg, prompt, **kwargs)
+    if os.path.basename(cfg.agent_cmd) != "pi":
+        raise SlopChurnerError("A provider URL is currently supported by the pi agent only")
+    models = provider_models(cfg.provider_url, cfg.provider_api_key)
+    if not models:
+        raise SlopChurnerError("No models are available from the provider")
+    if cfg.model not in models:
+        raise SlopChurnerError("The selected model is no longer available from the provider")
+    # Each invocation gets its own catalog, so concurrent providers cannot
+    # overwrite each other or change the user's global Pi configuration.
+    with tempfile.TemporaryDirectory(prefix="slop-churner-provider-") as directory:
+        catalog = {"providers": {"slop-churner": {
+            "baseUrl": normalize_provider_url(cfg.provider_url),
+            "api": "openai-completions", "apiKey": "$SLOP_CHURNER_PROVIDER_KEY",
+            "models": [{"id": model} for model in models],
+        }}}
+        Path(directory, "models.json").write_text(json.dumps(catalog))
+        return _run_agent(cfg, prompt, agent_dir=directory, **kwargs)

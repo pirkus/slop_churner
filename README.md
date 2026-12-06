@@ -141,6 +141,16 @@ e.g. from `mkcert` or a self-signed cert) the same port serves `https://`
 and advertises `h2` + `http/1.1` via ALPN, so DevTools' network panel will
 show `h2`. The h2c path above still works for server-to-server and curl.
 
+The new-run form accepts an OpenAI-compatible **model provider URL** (for
+example `http://127.0.0.1:1234/v1` for LM Studio or
+`http://127.0.0.1:8080/v1` for Strata) and an optional API key. Changing the
+URL refreshes the model list automatically; it is also refreshed every five
+seconds. Runs are disabled while no model is available. The server rechecks
+availability before planning, approving, discussing, and retrying tasks.
+Each run keeps its provider URL, and Pi uses an isolated configuration for
+that endpoint without changing your global Pi settings. API keys are retained
+in the private run database for approval/retries and omitted from run API responses.
+
 Features:
 
 - **New run form** — a prompt plus all the usual parameters (repo, base

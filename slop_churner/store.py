@@ -125,6 +125,13 @@ class Store:
 
     def create_run(self, repo: str, prompt: str, params: dict[str, Any]) -> int:
         with self._lock:
+            if params.get("provider_api_key"):
+                # Authenticated providers need the key for approval and retries.
+                # Keep the database containing that credential private.
+                for suffix in ("", "-wal", "-shm"):
+                    path = self.path.with_name(self.path.name + suffix)
+                    if path.exists():
+                        path.chmod(0o600)
             cur = self._conn.execute(
                 "INSERT INTO runs (repo, prompt, params, status, created_at, updated_at) "
                 "VALUES (?, ?, ?, 'queued', ?, ?)",

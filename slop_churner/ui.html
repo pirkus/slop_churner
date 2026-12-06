@@ -203,6 +203,15 @@
       <input type="text" id="f-repo" value="." placeholder="/path/to/repo">
       <label for="f-prompt">prompt</label>
       <textarea id="f-prompt" required placeholder="What should slop-churner build?"></textarea>
+      <label for="f-provider-url">model provider URL</label>
+      <input type="url" id="f-provider-url" value="http://127.0.0.1:1234/v1" required placeholder="http://127.0.0.1:8080/v1">
+      <label for="f-provider-key">provider API key (if required)</label>
+      <input type="password" id="f-provider-key" autocomplete="off" placeholder="API key">
+      <label for="f-model">model</label>
+      <select id="f-model" required disabled>
+        <option value="">Loading models…</option>
+      </select>
+      <div class="formhint" id="f-model-hint" role="status" aria-live="polite">Loading models…</div>
       <details>
         <summary>parameters</summary>
         <div class="grid2">
@@ -213,14 +222,6 @@
           <div>
             <label for="f-agent">agent</label>
             <input type="text" id="f-agent" value="pi">
-          </div>
-          <div>
-            <label for="f-model">model</label>
-            <!-- Options are populated from /api/models on boot; if that fails
-                 or returns an empty list, JS swaps in a free-text input. -->
-            <select id="f-model">
-              <option value="">default (agent choice)</option>
-            </select>
           </div>
           <div>
             <label for="f-test">test cmd</label>
@@ -256,7 +257,7 @@
         </div>
       </details>
       <div class="startrow">
-        <button type="submit" id="f-start">Start run</button>
+        <button type="submit" id="f-start" disabled>Start run</button>
       </div>
       <div class="formerr" id="f-err"></div>
     </form>
@@ -465,7 +466,7 @@ function renderRun(data) {
   const P = data.params || {};
   for (const [k, v] of [
     ["repo", data.repo], ["base", P.base || data.base_branch],
-    ["agent", P.agent || "pi"], ["model", P.model],
+    ["agent", P.agent || "pi"], ["provider", P.provider_url], ["model", P.model],
     ["test", data.test_cmd || "(planner)"],
     ["max iter", P.max_iterations], ["created", data.created_at],
     ["finished", data.finished_at],
@@ -1256,7 +1257,13 @@ $("newrun").addEventListener("submit", async (e) => {
     if (v === "") return null;
     return num ? Number(v) : v;
   };
+  if (!modelsReady || !$("f-model").value) {
+    errEl.textContent = "Choose a provider with an available model before starting a run.";
+    return;
+  }
   const body = {
+    provider_url: val("f-provider-url"),
+    provider_api_key: val("f-provider-key"),
     prompt: $("f-prompt").value,
     repo: val("f-repo") || ".",
     base: val("f-base"),
@@ -1272,7 +1279,8 @@ $("newrun").addEventListener("submit", async (e) => {
   };
   if (!body.prompt.trim()) { errEl.textContent = "prompt is required"; return; }
   const btn = $("f-start");
-  btn.disabled = true;
+  submittingRun = true;
+  updateStartButton();
   try {
     const res = await api("/api/runs", {
       method: "POST",
@@ -1291,50 +1299,81 @@ $("newrun").addEventListener("submit", async (e) => {
     errEl.className = "formerr";
     errEl.textContent = err.message;
   } finally {
-    btn.disabled = false;
+    submittingRun = false;
+    updateStartButton();
   }
 });
 
-// Model options: enumerate the agent's available models via /api/models.
-// On failure or an empty list, fall back to a free-text input so the form
-// never becomes unusable; re-enumerate whenever the agent field changes.
+// Model options always come from the currently selected live provider.
+let modelsReady = false;
+let submittingRun = false;
+let modelRequest = 0;
+let modelTimer = null;
+
+function updateStartButton() {
+  $("f-start").disabled = submittingRun || !modelsReady || !$("f-model").value;
+}
+
 function setModelField(models) {
-  const cur = $("f-model").value;
-  let field = $("f-model");
-  if (models.length) {
-    if (field.tagName !== "SELECT") {
-      field = document.createElement("select");
-      field.id = "f-model";
-      field.replaceWith(field);
-    }
-    field.innerHTML = "";
-    const def = document.createElement("option");
-    def.value = "";
-    def.textContent = "default (agent choice)";
-    field.appendChild(def);
-    for (const m of models) {
-      const o = document.createElement("option");
-      o.value = m;
-      o.textContent = m;
-      field.appendChild(o);
-    }
-    if (models.includes(cur)) field.value = cur;
-  } else if (field.tagName === "SELECT") {
-    field = document.createElement("input");
-    field.type = "text";
-    field.id = "f-model";
-    field.placeholder = "optional";
-    field.replaceWith(field);
+  const field = $("f-model");
+  const previous = field.value;
+  field.replaceChildren();
+  for (const model of models) {
+    const option = document.createElement("option");
+    option.value = model;
+    option.textContent = model;
+    field.appendChild(option);
   }
+  if (!models.length) {
+    const option = document.createElement("option");
+    option.value = "";
+    option.textContent = "No models available";
+    field.appendChild(option);
+  } else if (models.includes(previous)) {
+    field.value = previous;
+  }
+  field.disabled = !models.length;
+  modelsReady = models.length > 0;
+  updateStartButton();
+}
+
+function providerSelection() {
+  return {
+    agent: $("f-agent").value.trim() || "pi",
+    provider_url: $("f-provider-url").value.trim(),
+    provider_api_key: $("f-provider-key").value.trim() || null,
+  };
 }
 
 async function loadModels() {
-  const agentCmd = $("f-agent").value.trim() || "pi";
+  const request = ++modelRequest;
+  const selection = providerSelection();
+  const identity = JSON.stringify(selection);
   let models = [];
-  try { models = (await api("/api/models?agent=" + encodeURIComponent(agentCmd))).models; }
-  catch { models = []; }  // /api/models missing or server hiccup
-  if (!Array.isArray(models)) models = [];
+  let error = "";
+  try {
+    if (!selection.provider_url) throw new Error("Enter a model provider URL.");
+    const result = await api("/api/models", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(selection),
+    });
+    if (Array.isArray(result.models)) models = result.models;
+  } catch (e) { error = e.message; }
+  // A slow response from the old URL must never replace the new model list.
+  if (request !== modelRequest || identity !== JSON.stringify(providerSelection())) return;
   setModelField(models);
+  $("f-model-hint").textContent = error || (models.length
+    ? `${models.length} model${models.length === 1 ? "" : "s"} available`
+    : "No models available. Start a model on this provider to run a task.");
+}
+
+function providerChanged() {
+  ++modelRequest;
+  setModelField([]);
+  $("f-model-hint").textContent = "Loading models…";
+  clearTimeout(modelTimer);
+  modelTimer = setTimeout(loadModels, 350);
 }
 
 // PR/MR availability: ask the server whether gh/glab exist and are
@@ -1375,8 +1414,16 @@ async function loadForgeStatus() {
     $("dbpath").textContent = h.db;
   } catch {}
   await loadForgeStatus();
+  for (const id of ["f-provider-url", "f-provider-key", "f-agent"]) {
+    $(id).addEventListener("input", providerChanged);
+    $(id).addEventListener("change", () => {
+      clearTimeout(modelTimer);
+      providerChanged();
+    });
+  }
+  $("f-model").addEventListener("change", updateStartButton);
   await loadModels();
-  $("f-agent").addEventListener("change", loadModels);
+  setInterval(() => { if (!document.hidden) loadModels(); }, 5000);
   $("showarchived").addEventListener("change", (e) => {
     showArchived = e.target.checked;
     loadRuns();
