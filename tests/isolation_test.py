@@ -15,6 +15,7 @@ import io
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -26,9 +27,11 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from slop_churner import cli, isolation  # noqa: E402
+from slop_churner import agent, cli, engine, isolation, planner, runner  # noqa: E402
+from slop_churner.agent import AgentResult  # noqa: E402
 from slop_churner.config import ISOLATION_MODES, Config  # noqa: E402
 from slop_churner.errors import SlopChurnerError  # noqa: E402
+from slop_churner.state import State, Status, Task  # noqa: E402
 
 # Subcommands that get the shared flags block (`common(sp)` in build_parser).
 COMMON_SUBCOMMANDS = ["run", "status", "tasks", "retry", "retry-failed", "clean"]
@@ -798,6 +801,529 @@ def test_unpack_workdir_refuses_paths_that_escape_the_work_dir(tmp: Path) -> Non
     assert not (tmp / "escape.txt").exists()
     assert not (tmp / "dest" / "escape.txt").exists()
     assert not (dest / "absolute.txt").exists()
+
+
+# ---------------------------------------------------------------------------
+# Applying the layer: the agent and test stages of a task
+# ---------------------------------------------------------------------------
+
+def isolated_repo(parent: Path) -> Path:
+    """Throwaway repo with a real commit, for tests that build worktrees on it."""
+    repo = _git_repo(parent)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "slop-churner@test"],
+                   check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "slop-churner"],
+                   check=True, capture_output=True)
+    (repo / "app.py").write_text("def add(a, b):\n    return a + b\n")
+    (repo / "test_app.py").write_text(
+        "from app import add\n\ndef test_add():\n    assert add(1, 2) == 3\n")
+    subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-m", "init"],
+                   check=True, capture_output=True)
+    return repo
+
+
+def isolated_config(parent: Path, *, mode: str = "firecracker") -> Config:
+    """Config over `isolated_repo`, i.e. one a real task could run on."""
+    return Config(repo=isolated_repo(parent), base_branch="main", isolation=mode)
+
+
+def default_result(argv, cwd: Path) -> isolation.IsolatedResult:
+    return isolation.IsolatedResult(True, "", 0, 0.1)
+
+
+def _implementer_and_tests():
+    """Responder for the whole-loop tests: the 'guest' implements, then tests pass.
+
+    Agent commands arrive as an argv list, test commands as a shell string.
+    """
+    def responder(argv, cwd: Path) -> isolation.IsolatedResult:
+        if isinstance(argv, list):
+            prompt = argv[argv.index("-p") + 1]
+            if "self-review stage" in prompt:
+                return isolation.IsolatedResult(True, "APPROVE\n- looks complete", 0, 0.2)
+            # Whatever the guest wrote comes back in the work-dir tar.
+            (cwd / "app.py").write_text(
+                "def add(a, b):\n    return a + b\n\n"
+                "def subtract(a, b):\n    return a - b\n")
+            return isolation.IsolatedResult(True, "implemented subtract", 0, 0.5)
+        return isolation.IsolatedResult(True, "2 passed", 0, 0.3)
+    return responder
+
+
+class FakeIsolation:
+    """Stand-in for `isolation.run` / `require_firecracker`: records, runs nothing.
+
+    Agent commands arrive as an argv list, test commands as a shell string
+    (`shell=True`), which is what the recorded calls are keyed on.
+    """
+
+    def __init__(self, responder=None) -> None:
+        self._responder = responder or default_result
+        self.calls: list[dict] = []
+        self.checked: list[Config] = []
+
+    def require_firecracker(self, cfg: Config) -> None:
+        self.checked.append(cfg)
+
+    def run(self, cfg, argv, cwd, *, timeout, shell=False, capture=True,
+            on_output=None) -> isolation.IsolatedResult:
+        res = self._responder(argv, Path(cwd))
+        if on_output is not None:  # live progress must still reach the caller
+            for line in res.output.splitlines(keepends=True):
+                on_output(line)
+        self.calls.append({
+            "argv": argv, "cwd": Path(cwd), "timeout": timeout, "shell": shell,
+            "prompt": (argv[argv.index("-p") + 1]
+                       if isinstance(argv, list) and "-p" in argv else ""),
+        })
+        return res
+
+    @property
+    def agent_calls(self) -> list[dict]:
+        return [c for c in self.calls if isinstance(c["argv"], list)]
+
+    @property
+    def test_calls(self) -> list[dict]:
+        return [c for c in self.calls if isinstance(c["argv"], str)]
+
+
+def install_fake_isolation(monkeypatch, responder=None) -> FakeIsolation:
+    """Route every isolated command through a recorder (no VM, no firecracker)."""
+    fake = FakeIsolation(responder)
+    monkeypatch.setattr(isolation, "run", fake.run)
+    monkeypatch.setattr(isolation, "require_firecracker", fake.require_firecracker)
+    return fake
+
+
+# The real entry points, captured at import time: some other test module stubs
+# `runner.run_agent` / `planner.run_agent` process-wide, and those tests need
+# the real ones to prove the stages reach the isolation layer.
+_REAL_RUN_AGENT = agent.run_agent
+
+
+@pytest.fixture
+def real_agent(monkeypatch):
+    """Undo any global agent stub for the duration of a test."""
+    monkeypatch.setattr(runner, "run_agent", _REAL_RUN_AGENT)
+    monkeypatch.setattr(planner, "run_agent", _REAL_RUN_AGENT)
+    return _REAL_RUN_AGENT
+
+
+def test_run_tests_runs_a_real_command_when_isolation_is_none(tmp: Path) -> None:
+    """The default mode keeps testing a plain local shell command in the worktree."""
+    cfg = fc_config(tmp, mode="none")
+    work = tmp / "work"
+    work.mkdir()
+    res = runner.run_tests(cfg, work, "printf 'ok\\n' > wrote.txt; echo suite passed")
+    assert res.ok is True and res.returncode == 0
+    assert "suite passed" in res.output
+    assert (work / "wrote.txt").read_text() == "ok\n"
+
+
+def test_run_tests_reports_a_failing_local_command(tmp: Path) -> None:
+    cfg = fc_config(tmp, mode="none")
+    work = tmp / "work"
+    work.mkdir()
+    res = runner.run_tests(cfg, work, "echo 1 failed; echo why >&2; exit 2")
+    assert res.ok is False
+    assert res.returncode == 2
+    assert "1 failed" in res.output and "[stderr]" in res.output and "why" in res.output
+
+
+def test_run_tests_keeps_the_timeout_message_when_isolation_is_none(tmp: Path) -> None:
+    cfg = fc_config(tmp, mode="none")
+    cfg.test_timeout = 1
+    work = tmp / "work"
+    work.mkdir()
+    res = runner.run_tests(cfg, work, "echo half-way; sleep 10")
+    assert res.ok is False and res.returncode == -1
+    assert "tests timed out after 1s" in res.output
+    assert "half-way" in res.output
+
+
+def test_run_tests_still_skips_a_missing_test_command(tmp: Path, monkeypatch) -> None:
+    fake = install_fake_isolation(monkeypatch)
+    cfg = fc_config(tmp, mode="none")
+    res = runner.run_tests(cfg, tmp, None)
+    assert res.ok is True and res.returncode == 0
+    assert "no test command" in res.output
+    assert fake.calls == []
+
+
+def test_run_tests_goes_through_isolation_run_in_firecracker_mode(tmp: Path,
+                                                                  monkeypatch) -> None:
+    cfg = isolated_config(tmp)
+    fake = install_fake_isolation(
+        monkeypatch,
+        responder=lambda argv, cwd: isolation.IsolatedResult(True, "5 passed", 0, 1.25))
+    work = tmp / "work"
+    work.mkdir()
+    res = runner.run_tests(cfg, work, "pytest -q tests")
+
+    assert (res.ok, res.output, res.returncode) == (True, "5 passed", 0)
+    call = fake.test_calls[0]
+    assert call["argv"] == "pytest -q tests"      # the configured command, verbatim
+    assert call["shell"] is True
+    assert call["cwd"] == work                    # the task worktree, not the repo
+    assert call["timeout"] == cfg.test_timeout
+
+
+def test_run_tests_timeout_in_firecracker_mode_keeps_the_stage_message(tmp: Path,
+                                                                       monkeypatch) -> None:
+    cfg = isolated_config(tmp)
+
+    def timed_out(argv, cwd):
+        return isolation.IsolatedResult(
+            False, "firecracker run timed out after 900s\n3 passed, 1 still running",
+            -1, 900.0, error="firecracker run timed out after 900s")
+
+    fake = install_fake_isolation(monkeypatch, responder=timed_out)
+    res = runner.run_tests(cfg, tmp, "pytest -q")
+    assert res.ok is False and res.returncode == -1
+    assert "tests timed out after 900s" in res.output
+    assert "3 passed, 1 still running" in res.output
+    assert len(fake.test_calls) == 1
+
+
+def test_failing_isolated_result_fails_the_test_stage(tmp: Path, monkeypatch) -> None:
+    """A red run inside the VM is just a failed stage — no exception escapes."""
+    cfg = isolated_config(tmp)
+    fake = install_fake_isolation(
+        monkeypatch,
+        responder=lambda argv, cwd: isolation.IsolatedResult(
+            False, "1 failed\nAssertionError: subtract missing", 1, 0.4))
+    res = runner.run_tests(cfg, tmp, "pytest -q")
+    assert res.ok is False and res.returncode == 1
+    assert "subtract missing" in res.output
+    assert len(fake.test_calls) == 1
+
+
+def test_a_sandbox_that_refuses_becomes_a_failed_test_stage(tmp: Path,
+                                                           monkeypatch) -> None:
+    """Even a mid-run prerequisite failure must not crash the fix loop."""
+    cfg = isolated_config(tmp)
+
+    def refuse(cfg_, argv, cwd, *, timeout, shell=False, capture=True, on_output=None):
+        raise SlopChurnerError("isolation=firecracker is not usable on this host")
+
+    monkeypatch.setattr(isolation, "run", refuse)
+    res = runner.run_tests(cfg, tmp, "pytest -q")
+    assert res.ok is False and res.returncode == -1
+    assert "could not run in isolation" in res.output
+
+
+def test_agent_in_firecracker_mode_runs_through_isolation(tmp: Path,
+                                                          monkeypatch) -> None:
+    """The very argv `_build_cmd` produces is what travels through isolation.run."""
+    cfg = isolated_config(tmp)
+    transcript = json.dumps({
+        "type": "message_end",
+        "message": {"role": "assistant",
+                    "content": [{"type": "text", "text": "added subtract()"}],
+                    "stopReason": "end_turn"},
+    })
+    fake = install_fake_isolation(
+        monkeypatch,
+        responder=lambda argv, cwd: isolation.IsolatedResult(True, transcript, 0, 2.5))
+    work = tmp / "work"
+    work.mkdir()
+
+    seen: list[str] = []
+    res = agent.run_agent(cfg, "add subtract", cwd=work, label="task 1",
+                          quiet=True, on_output=seen.append)
+
+    assert res.ok is True and res.returncode == 0 and res.duration == 2.5
+    assert res.output == "added subtract()"       # rebuilt from the JSONL transcript
+
+    call = fake.agent_calls[0]
+    argv = call["argv"]
+    assert argv[0] == cfg.agent_cmd
+    assert argv[1:3] == ["--mode", "json"]        # pi + on_output => JSON mode
+    assert argv[3:5] == ["-p", "add subtract"]
+    assert call["cwd"] == work
+    assert call["timeout"] == cfg.agent_timeout
+    # Live progress is forwarded once, not replayed after the run.
+    assert seen == [transcript]
+
+
+def test_isolated_agent_end_to_end_in_the_fake_guest(tmp: Path,
+                                                    guest_playback: Config) -> None:
+    """No stubbing: the real console protocol carries the agent argv, its JSON
+    stream comes back as the answer, and its edits land in the work dir."""
+    bindir = tmp / "agent-bin"
+    bindir.mkdir()
+    pi = bindir / "pi"           # basename "pi" => JSON mode, like the real agent
+    transcript = json.dumps({
+        "type": "message_end",
+        "message": {"role": "assistant",
+                    "content": [{"type": "text", "text": "done inside the VM"}],
+                    "stopReason": "end_turn"},
+    })
+    pi.write_text(
+        "#!/bin/sh\n"
+        "echo written-by-the-agent > made.txt\n"
+        f"printf '%s\\n' {shlex.quote(transcript)}\n"
+    )
+    pi.chmod(0o755)
+    cfg = guest_playback
+    cfg.agent_cmd = str(pi)
+
+    work = tmp / "work"
+    work.mkdir()
+    (work / "keep.txt").write_text("host copy\n")
+    seen: list[str] = []
+    res = agent.run_agent(cfg, "implement it", cwd=work, quiet=True,
+                          on_output=seen.append)
+
+    assert res.ok is True and res.returncode == 0, res.output
+    assert res.output == "done inside the VM"
+    assert any("done inside the VM" in line for line in seen)  # streamed live
+    assert (work / "keep.txt").read_text() == "host copy\n"
+    assert (work / "made.txt").read_text().strip() == "written-by-the-agent"
+
+
+def test_isolated_agent_reports_guest_failures(tmp: Path, monkeypatch) -> None:
+    cfg = isolated_config(tmp)
+    cfg.agent_cmd = "not-installed-in-the-guest"
+    fake = install_fake_isolation(
+        monkeypatch,
+        responder=lambda argv, cwd: isolation.IsolatedResult(
+            False, "sh: not-installed-in-the-guest: not found\n", 127, 0.2))
+    res = agent.run_agent(cfg, "hi", cwd=tmp, quiet=True, on_output=lambda line: None)
+    assert res.ok is False and res.returncode == 127
+    assert "not found" in res.output
+    assert len(fake.agent_calls) == 1
+
+
+def test_isolated_agent_timeout_reads_like_the_local_path(tmp: Path,
+                                                          monkeypatch) -> None:
+    cfg = isolated_config(tmp)
+
+    def hang(argv, cwd):
+        return isolation.IsolatedResult(
+            False, "firecracker run timed out after 1800s", -1, 1800.0,
+            error="firecracker run timed out after 1800s")
+
+    install_fake_isolation(monkeypatch, responder=hang)
+    res = agent.run_agent(cfg, "hi", cwd=tmp, quiet=True, on_output=lambda line: None)
+    assert res.ok is False and res.returncode == -1
+    assert res.output.startswith("agent timed out after 1800s")
+
+
+def test_isolated_agent_keeps_the_provider_agent_dir(tmp: Path, monkeypatch) -> None:
+    """The `--agent-dir` temp catalog has to travel with the packed work dir."""
+    cfg = isolated_config(tmp)
+    cfg.provider_url = "http://127.0.0.1:9/v1"
+    cfg.provider_api_key = "sekrit"
+    cfg.model = "model-x"
+    monkeypatch.setattr(agent, "provider_models", lambda url, api_key=None: ["model-x"])
+
+    seen: dict = {}
+
+    def responder(argv, cwd):
+        staged = cwd / agent.GUEST_AGENT_DIR
+        seen["argv"] = argv
+        seen["catalog"] = json.loads((staged / "models.json").read_text()) \
+            if (staged / "models.json").is_file() else None
+        return isolation.IsolatedResult(True, "done", 0, 0.1)
+
+    install_fake_isolation(monkeypatch, responder=responder)
+    work = tmp / "work"
+    work.mkdir()
+    res = agent.run_agent(cfg, "hi", cwd=work, quiet=True)
+
+    assert res.ok is True and res.output == "done"
+    argv = seen["argv"]
+    # Relative to the guest's cwd (the packed work dir), so the VM can read it.
+    assert argv[argv.index("--agent-dir") + 1] == agent.GUEST_AGENT_DIR
+    assert "--provider" in argv and argv[argv.index("--provider") + 1] == "slop-churner"
+    catalog = seen["catalog"]["providers"]["slop-churner"]
+    assert catalog["models"] == [{"id": "model-x"}]
+    # No host environment crosses into the guest, so the key is embedded.
+    assert catalog["apiKey"] == "sekrit"
+    # …and the copy is gone from the worktree again (it must never be committed).
+    assert not (work / agent.GUEST_AGENT_DIR).exists()
+
+
+def test_agent_in_none_mode_never_touches_isolation_run(tmp: Path, monkeypatch) -> None:
+    """The default mode keeps its own local streaming path, untouched."""
+    repo = isolated_repo(tmp)
+    script = tmp / "fake_agent"
+    script.write_text("#!/bin/sh\necho local agent\n")
+    script.chmod(0o755)
+    cfg = Config(repo=repo, base_branch="main", agent_cmd=str(script), isolation="none")
+    fake = install_fake_isolation(monkeypatch)
+
+    seen: list[str] = []
+    res = agent.run_agent(cfg, "hi", cwd=tmp, quiet=True, on_output=seen.append)
+    assert res.ok is True and res.output == "local agent"
+    assert seen == ["local agent\n"]
+    assert fake.calls == []
+
+
+def test_run_task_routes_every_stage_through_isolation(tmp: Path, monkeypatch,
+                                                       real_agent) -> None:
+    """A whole task (implement -> test -> review -> PR) on a firecracker host."""
+    cfg = isolated_config(tmp)
+    repo = cfg.repo
+    fake = install_fake_isolation(monkeypatch, responder=_implementer_and_tests())
+    state = State(prompt="add a subtract function", base_branch="main",
+                  test_cmd="pytest -q",
+                  tasks=[Task(id=1, title="Add a subtract function",
+                              description="Add subtract(a, b) to app.py.")])
+    task = state.tasks[0]
+
+    runner.run_task(cfg, state, task)
+
+    assert task.status is Status.DONE, task.last_error
+    assert task.iterations == 1
+    assert len(fake.agent_calls) == 2           # implement + self-review
+    assert len(fake.test_calls) == 1
+    assert all(c["argv"][0] == cfg.agent_cmd for c in fake.agent_calls)
+    assert fake.test_calls[0]["argv"] == "pytest -q"
+    # The isolated implementer's edits reached the worktree and the merge.
+    assert "def subtract" in (repo / "app.py").read_text()
+    assert list(cfg.log_dir.glob("task*-*/01-test.log")), "the test stage is logged"
+
+
+def test_failing_isolated_test_feeds_the_fix_loop(tmp: Path, monkeypatch,
+                                                  real_agent) -> None:
+    """rc=1 inside the VM behaves exactly like a red local test: one fix round."""
+    cfg = isolated_config(tmp)
+    tests = {"n": 0}
+    fix_prompts: list[str] = []
+
+    def responder(argv, cwd):
+        if isinstance(argv, list):
+            prompt = argv[argv.index("-p") + 1]
+            if "fix stage" in prompt:
+                fix_prompts.append(prompt)
+            if "self-review stage" in prompt:
+                return isolation.IsolatedResult(True, "APPROVE", 0, 0.1)
+            (cwd / "app.py").write_text(
+                "def add(a, b):\n    return a + b\n\ndef subtract(a, b):\n    return a - b\n")
+            return isolation.IsolatedResult(True, "implemented subtract", 0, 0.4)
+        tests["n"] += 1
+        if tests["n"] == 1:
+            return isolation.IsolatedResult(
+                False, "1 failed\nAssertionError: subtract missing", 1, 0.3)
+        return isolation.IsolatedResult(True, "2 passed", 0, 0.3)
+
+    fake = install_fake_isolation(monkeypatch, responder=responder)
+    state = State(prompt="add a subtract function", base_branch="main",
+                  test_cmd="pytest -q",
+                  tasks=[Task(id=1, title="Add a subtract function",
+                              description="Add subtract(a, b) to app.py.")])
+    task = state.tasks[0]
+
+    runner.run_task(cfg, state, task)   # must not raise
+
+    assert task.status is Status.DONE, task.last_error
+    assert task.iterations == 2, task.iterations
+    assert len(fake.test_calls) == 2
+    assert len(fix_prompts) == 1 and "PROBLEM: test" in fix_prompts[0]
+    assert "subtract missing" in fix_prompts[0]   # the isolated failure reached the fixer
+
+
+def test_exhausted_fix_loop_fails_the_task_after_isolated_tests(tmp: Path,
+                                                                monkeypatch,
+                                                                real_agent) -> None:
+    cfg = isolated_config(tmp)
+    cfg.max_iterations = 2
+    install_fake_isolation(
+        monkeypatch,
+        responder=lambda argv, cwd: isolation.IsolatedResult(
+            False, "1 failed\nAssertionError: subtract missing", 1, 0.3)
+        if isinstance(argv, str) else isolation.IsolatedResult(True, "implemented", 0, 0.1))
+    state = State(prompt="p", base_branch="main", test_cmd="pytest -q",
+                  tasks=[Task(id=1, title="Add a subtract function", description="d")])
+    task = state.tasks[0]
+
+    runner.run_task(cfg, state, task)
+
+    assert task.status is Status.FAILED
+    assert task.iterations == 2
+    assert "stage=test" in (task.last_error or "")
+
+
+def test_engine_validates_firecracker_once_before_any_stage(tmp: Path,
+                                                            monkeypatch,
+                                                            real_agent) -> None:
+    """A whole engine run on a firecracker host: validated up front, then every
+    agent/test command handed to the isolation layer."""
+    cfg = isolated_config(tmp)
+    fake = install_fake_isolation(monkeypatch, responder=_implementer_and_tests())
+    plan = planner.Plan(
+        test_cmd="pytest -q",
+        tasks=[planner.Task(id=1, title="Add a subtract function",
+                            description="Add subtract(a, b) to app.py.")])
+
+    report = engine.run(cfg, "add subtract", plan=plan)
+
+    assert report.all_done, report.failed[0].last_error if report.failed else report
+    assert len(fake.checked) == 1, "require_firecracker runs exactly once, up front"
+    assert fake.checked[0] is cfg
+    assert len(fake.agent_calls) == 2            # implement + self-review
+    assert len(fake.test_calls) == 1
+    staged = subprocess.run(["git", "show", "slop-churner/run:app.py"],
+                            cwd=str(cfg.repo), capture_output=True, text=True).stdout
+    assert "def subtract" in staged
+
+
+def test_engine_skips_validation_on_a_dry_run(tmp: Path, monkeypatch,
+                                              real_agent) -> None:
+    cfg = isolated_config(tmp)
+    fake = install_fake_isolation(monkeypatch, responder=_implementer_and_tests())
+    plan = planner.Plan(test_cmd="pytest -q",
+                        tasks=[planner.Task(id=1, title="t", description="d")])
+
+    engine.run(cfg, "add subtract", dry_run=True, plan=plan)
+    assert fake.checked == [], "a dry run executes nothing, so nothing to validate"
+    assert fake.calls == []
+
+
+def test_engine_does_not_validate_firecracker_in_none_mode(tmp: Path, monkeypatch) -> None:
+    cfg = isolated_config(tmp, mode="none")
+    fake = install_fake_isolation(monkeypatch, responder=_implementer_and_tests())
+    monkeypatch.setattr(runner, "run_agent",
+                        lambda *a, **k: AgentResult(True, "implemented", 0, 0.1))
+    plan = planner.Plan(test_cmd="pytest -q",
+                        tasks=[planner.Task(id=1, title="t", description="d")])
+
+    report = engine.run(cfg, "add subtract", plan=plan)
+    assert report.all_done
+    assert fake.checked == [], "only --isolation firecracker triggers validation"
+    assert fake.test_calls, "the test stage still goes through isolation.run"
+
+
+def test_engine_refuses_firecracker_isolation_without_the_prerequisites(
+        tmp: Path, monkeypatch) -> None:
+    """No firecracker on PATH: one clear message, and no agent calls at all."""
+    cfg = isolated_config(tmp)  # real validation here: nothing is patched away
+    empty = tmp / "no-binaries"
+    empty.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("PATH", str(empty))   # after the repo/commit above needed git
+
+    calls = {"agent": 0}
+
+    def no_agent(*a, **k):
+        calls["agent"] += 1
+        raise AssertionError("no agent may run when the host lacks firecracker")
+
+    monkeypatch.setattr(runner, "run_agent", no_agent)
+    monkeypatch.setattr(planner, "run_agent", no_agent)
+
+    with pytest.raises(SlopChurnerError) as excinfo:
+        engine.run(cfg, "add subtract")
+
+    message = str(excinfo.value)
+    assert "isolation=firecracker" in message
+    assert isolation.FIRECRACKER_BIN_ENV in message   # names what is missing
+    assert calls["agent"] == 0
+    assert not cfg.state_path.exists(), "planning must never have started"
+    assert not cfg.tasks_path.exists()
+    assert not cfg.worktrees_dir.exists(), "no task worktrees were created"
 
 
 # ---------------------------------------------------------------------------

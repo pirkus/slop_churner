@@ -4,6 +4,7 @@ import contextlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import threading
 import time
@@ -15,6 +16,7 @@ from dataclasses import dataclass
 from typing import Callable
 from pathlib import Path
 
+from . import isolation
 from .config import Config
 from .errors import SlopChurnerError
 
@@ -128,6 +130,26 @@ def list_models(agent_cmd: str = "pi") -> list[str]:
     return _models_from_catalog() or _models_from_cli(agent_cmd)
 
 
+# ``isolation.run`` ships exactly one directory into the sandbox: ``cwd``, the
+# task worktree. A per-invocation ``--agent-dir`` (the provider temp catalog
+# ``run_agent`` builds) lives outside it, so in an isolated run the catalog is
+# copied into the work dir under this path and ``--agent-dir`` is rewritten to
+# it. It is relative because the guest runs with the packed work dir as its
+# cwd, it sits under ``.slop-churner/`` (already git-ignored by
+# ``gitutil.ensure_excluded``, in every worktree of the repo) and it is deleted
+# from the worktree again as soon as the agent call returns.
+GUEST_AGENT_DIR = ".slop-churner/agent-env"
+
+
+def _is_timed_out(res: isolation.IsolatedResult) -> bool:
+    """Whether an ``IsolatedResult`` is the isolation layer's timeout verdict."""
+    return res.returncode == -1 and "timed out after" in (res.error or "")
+
+
+def _silent(line: str) -> None:
+    """Stand-in ``on_output`` for re-reading output that was already streamed."""
+
+
 @dataclass
 class AgentResult:
     ok: bool
@@ -194,7 +216,15 @@ def _assistant_text(content) -> str | None:
 
 
 def _consume_json_stream(proc, on_output: Callable[[str], None]):
-    """Read a ``pi --mode json`` JSONL stream.
+    """Read a ``pi --mode json`` JSONL stream from a live process.
+
+    Thin wrapper over ``_consume_json_lines`` (see there for the rules).
+    """
+    return _consume_json_lines(proc.stdout, on_output)
+
+
+def _consume_json_lines(lines, on_output: Callable[[str], None]):
+    """Reconstruct a ``pi --mode json`` JSONL transcript.
 
     Emits live progress to ``on_output`` as events arrive and returns
     ``(final_text, aborted, saw_error, final_stop_reason)`` following the
@@ -212,7 +242,7 @@ def _consume_json_stream(proc, on_output: Callable[[str], None]):
     aborted = False
     saw_error = False
     final_stop: str | None = None
-    for raw in proc.stdout:
+    for raw in lines:
         line = raw.rstrip("\r\n")
         if not line.strip():
             continue
@@ -258,6 +288,121 @@ def _consume_json_stream(proc, on_output: Callable[[str], None]):
     return final_text, aborted, saw_error, final_stop
 
 
+def _json_result(returncode: int, duration: float, final_text: str | None,
+                 aborted: bool, saw_error: bool, final_stop: str | None,
+                 stderr: str = "") -> AgentResult:
+    """Judge a ``pi --mode json`` run from its reconstructed events."""
+    out = (final_text or "").strip()
+    ok = (
+        returncode == 0
+        and not aborted
+        and not saw_error
+        and final_stop not in ("error", "aborted", "length")
+    )
+    if ok:
+        return AgentResult(ok=True, output=out, returncode=returncode, duration=duration)
+    reason = []
+    if aborted:
+        reason.append("aborted")
+    if saw_error:
+        reason.append("stream error")
+    if final_stop in ("error", "aborted", "length"):
+        reason.append(f"stopReason={final_stop}")
+    if returncode != 0:
+        reason.append(f"rc={returncode}")
+    diag = "; ".join(reason) if reason else "failed"
+    if stderr.strip():
+        diag += f"\n[stderr]\n{stderr.strip()}"
+    return AgentResult(
+        ok=False, output=out, error=diag,
+        returncode=returncode, duration=duration,
+    )
+
+
+def _stage_agent_dir(cfg: Config, host_dir: Path, guest_dir: Path) -> None:
+    """Copy a ``--agent-dir`` catalog where the isolated guest can reach it.
+
+    Only ``cwd`` travels into the sandbox, so the temp catalog ``run_agent``
+    created is copied into the packed work dir (see ``GUEST_AGENT_DIR``). The
+    guest also gets a bare shell environment — no host env vars cross the VM
+    boundary — so the copy embeds the provider key literally instead of the
+    ``$SLOP_CHURNER_PROVIDER_KEY`` reference the host copy uses.
+    """
+    key = cfg.provider_api_key or "local"
+    guest_dir.mkdir(parents=True, exist_ok=True)
+    for src in sorted(Path(host_dir).rglob("*")):
+        rel = src.relative_to(host_dir)
+        dst = guest_dir / rel
+        if src.is_dir():
+            dst.mkdir(parents=True, exist_ok=True)
+            continue
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            text = src.read_text()
+        except (OSError, UnicodeDecodeError):
+            shutil.copyfile(src, dst)
+            continue
+        dst.write_text(text.replace("$SLOP_CHURNER_PROVIDER_KEY", key))
+
+
+def _run_agent_isolated(cfg: Config, cmd: list[str], cwd: Path, *, timeout: int,
+                        json_mode: bool, label: str, quiet: bool,
+                        on_output: Callable[[str], None] | None,
+                        agent_dir: str | None) -> AgentResult:
+    """Run one agent invocation through the isolation layer (see isolation.py).
+
+    Same contract as the local path: the argv ``_build_cmd`` produced is run
+    with ``cwd`` as its working directory, ``on_output`` receives the output
+    lines as they arrive, and a ``pi --mode json`` transcript is rebuilt into
+    the final answer plus the failure diagnostics. The timeout and exit status
+    come from the ``IsolatedResult`` instead of a locally watched process.
+    """
+    staged = cwd / GUEST_AGENT_DIR
+    if agent_dir:
+        _stage_agent_dir(cfg, Path(agent_dir), staged)
+        cmd = cmd + ["--agent-dir", GUEST_AGENT_DIR, "--provider", "slop-churner"]
+    try:
+        with heartbeat(label, enabled=not quiet):
+            res = isolation.run(cfg, cmd, cwd, timeout=timeout, on_output=on_output)
+    finally:
+        if agent_dir:
+            # The guest sends its copy of the work dir back; drop the staged catalog
+            # so it never reaches the worktree (or a commit).
+            shutil.rmtree(staged, ignore_errors=True)
+
+    out = res.output or ""
+    if _is_timed_out(res):
+        partial = out
+        if json_mode:
+            final_text, _aborted, _saw_error, _stop = _consume_json_lines(
+                out.splitlines(keepends=True), _silent)
+            partial = final_text or out
+        return AgentResult(
+            ok=False,
+            output=f"agent timed out after {timeout}s\n{partial.strip()}".strip(),
+            error=res.error or out.strip() or None,
+            returncode=-1,
+            duration=res.duration,
+        )
+
+    if json_mode:
+        # isolation.run already streamed every line; parse the transcript again
+        # with a silent sink so the answer/diagnostics match the local path.
+        final_text, aborted, saw_error, final_stop = _consume_json_lines(
+            out.splitlines(keepends=True), _silent)
+        result = _json_result(res.returncode, res.duration, final_text, aborted,
+                              saw_error, final_stop)
+        if not result.ok and res.error:
+            result.error = f"{result.error}; {res.error}" if result.error else res.error
+        return result
+
+    # Non-pi agents: the isolated output already merges stdout and stderr.
+    return AgentResult(
+        ok=res.ok, output=out.strip(), returncode=res.returncode,
+        duration=res.duration, error=res.error if not res.ok else None,
+    )
+
+
 def _run_agent(
     cfg: Config,
     prompt: str,
@@ -280,16 +425,29 @@ def _run_agent(
 
     Without a callback (e.g. the CLI) or for non-pi agents, the plain
     print-mode stdout is streamed line-by-line to ``on_output``.
+
+    ``cfg.isolation == "none"`` (the default) runs the command locally with
+    ``subprocess.Popen``, exactly as before the isolation layer existed. Any
+    other mode hands the *same* argv to ``isolation.run`` — see
+    ``_run_agent_isolated`` and ``slop_churner/isolation.py`` — and rebuilds the
+    identical ``AgentResult`` from the isolated output.
     """
     json_mode = on_output is not None and os.path.basename(cfg.agent_cmd) == "pi"
     cmd = _build_cmd(cfg, prompt, tools, json_mode=json_mode)
+    cwd.mkdir(parents=True, exist_ok=True)
+    effective_timeout = timeout if timeout is not None else cfg.agent_timeout
+
+    if (cfg.isolation or "none").strip().lower() != "none":
+        return _run_agent_isolated(
+            cfg, cmd, cwd, timeout=effective_timeout, json_mode=json_mode,
+            label=label, quiet=quiet, on_output=on_output, agent_dir=agent_dir,
+        )
+
     env = _env()
     if agent_dir:
         cmd += ["--agent-dir", agent_dir, "--provider", "slop-churner"]
         env["SLOP_CHURNER_PROVIDER_KEY"] = cfg.provider_api_key or "local"
-    cwd.mkdir(parents=True, exist_ok=True)
     t0 = time.time()
-    effective_timeout = timeout if timeout is not None else cfg.agent_timeout
     try:
         proc = subprocess.Popen(
             cmd,
@@ -364,32 +522,9 @@ def _run_agent(
         )
 
     if json_mode:
-        out = (final_text or "").strip()
-        ok = (
-            proc.returncode == 0
-            and not aborted
-            and not saw_error
-            and final_stop not in ("error", "aborted", "length")
-        )
-        if not ok:
-            reason = []
-            if aborted:
-                reason.append("aborted")
-            if saw_error:
-                reason.append("stream error")
-            if final_stop in ("error", "aborted", "length"):
-                reason.append(f"stopReason={final_stop}")
-            if proc.returncode != 0:
-                reason.append(f"rc={proc.returncode}")
-            diag = "; ".join(reason) if reason else "failed"
-            if stderr.strip():
-                diag += f"\n[stderr]\n{stderr.strip()}"
-            return AgentResult(
-                ok=False, output=out, error=diag,
-                returncode=proc.returncode, duration=duration,
-            )
-        return AgentResult(
-            ok=True, output=out, returncode=proc.returncode, duration=duration,
+        return _json_result(
+            proc.returncode, duration, final_text, aborted, saw_error, final_stop,
+            stderr,
         )
 
     out = "".join(stdout_lines)
