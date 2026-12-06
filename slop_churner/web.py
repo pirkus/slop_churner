@@ -50,7 +50,7 @@ try:
 except ImportError:  # h2 not installed -> HTTP/1.1 only
     _H2 = False
 
-from . import __version__, agent, engine, events, forge, gitutil, md, planner
+from . import __version__, agent, engine, events, forge, gitutil, isolation, md, planner
 from .config import Config
 from .errors import SlopChurnerError
 from .state import State
@@ -142,7 +142,21 @@ def _build_cfg(params: dict[str, Any]) -> Config:
         agent_timeout=_int("agent_timeout", 1800),
         test_timeout=_int("test_timeout", 900),
         auto_stash=bool(params.get("auto_stash", True)),
+        isolation=params.get("isolation") or "none",
     )
+
+
+def _isolation_mode(params: dict[str, Any]) -> str:
+    """The run's isolation mode, validated the way Config validates it.
+
+    Absent/null means "none". Checked before the run row exists so a bad mode
+    is a plain 400 instead of a doomed run.
+    """
+    mode = str(params.get("isolation") or "").strip().lower() or "none"
+    if mode not in isolation.MODES:
+        raise SlopChurnerError(
+            f"isolation must be one of: {', '.join(isolation.MODES)}")
+    return mode
 
 
 def _planning_worker(ctx: "ServerContext", run_id: int, params: dict[str, Any]) -> None:
@@ -328,6 +342,8 @@ class Handler(BaseHTTPRequestHandler):
                      "authenticated": i.authenticated, "detail": i.detail}
                     for i in forge.check_forge()
                 ]})
+            elif path == "/api/isolation":
+                self._isolation()
             elif path == "/api/models":
                 q = parse_qs(urlparse(self.path).query)
                 self._models({key: values[0] for key, values in q.items()})
@@ -437,6 +453,21 @@ class Handler(BaseHTTPRequestHandler):
             self._json(400, {"error": str(exc)})
             return False
 
+    def _isolation(self) -> None:
+        """The sandbox modes plus this host's firecracker status.
+
+        Same shape as GET /api/forge: the run form can ask whether
+        `isolation: "firecracker"` is actually usable on this server. Detection
+        never fails a request.
+        """
+        try:
+            det = isolation.detect()
+        except Exception as exc:  # a broken host probe must not 500 the API
+            det = {"available": False, "binary": None, "version": None,
+                   "kernel": None, "rootfs": None,
+                   "detail": f"firecracker detection failed: {exc}"}
+        self._json(200, {"modes": list(isolation.MODES), "firecracker": det})
+
     def _create_run(self) -> None:
         b = self._body()
         prompt = (b.get("prompt") or "").strip()
@@ -444,6 +475,13 @@ class Handler(BaseHTTPRequestHandler):
             self._json(400, {"error": "prompt is required"})
             return
         repo = (b.get("repo") or ".").strip()
+        try:
+            # Validated up front (and stored normalized) so approval/retry see
+            # the same mode this request asked for.
+            b["isolation"] = _isolation_mode(b)
+        except SlopChurnerError as exc:
+            self._json(400, {"error": str(exc)})
+            return
         if not self._require_available_model(b):
             return
         # pr_enabled guard: opening a PR/MR needs a forge CLI on the server.
@@ -461,7 +499,7 @@ class Handler(BaseHTTPRequestHandler):
             run_id = self.ctx.store.create_run(repo, prompt, {k: b.get(k) for k in (
                 "repo", "base", "agent", "model", "provider_url", "provider_api_key", "max_iterations", "max_tasks",
                 "budget", "test_cmd", "pr_enabled", "auto_stash",
-                "agent_timeout", "test_timeout",
+                "agent_timeout", "test_timeout", "isolation",
             )})
         except SlopChurnerError as exc:
             self._json(400, {"error": str(exc)})

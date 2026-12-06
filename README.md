@@ -192,6 +192,14 @@ POST /api/runs/<id>/discard           # discard the staged run (branch + worktre
 Note: only one active run per repo is allowed (the state file and git repo
 are shared), enforced by the server.
 
+`POST /api/runs` also accepts `isolation` (`none` or `firecracker`, default
+`none`), validated exactly like the CLI's `--isolation`: an unknown mode is
+refused before the run is created. The mode is saved with the run and used by
+planning, approval and retries. `GET /api/isolation` answers what the form needs
+to offer — the supported modes and whether firecracker is usable on this server
+(`available`, binary, version, kernel/rootfs), mirroring how `GET /api/forge`
+reports `gh`/`glab`.
+
 ### Common flags (all subcommands)
 
 | flag | default | meaning |

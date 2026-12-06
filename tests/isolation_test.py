@@ -20,7 +20,12 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import threading
+import time
 import types
+import urllib.error
+import urllib.request
+from http.server import ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
@@ -32,6 +37,7 @@ from slop_churner.agent import AgentResult  # noqa: E402
 from slop_churner.config import ISOLATION_MODES, Config  # noqa: E402
 from slop_churner.errors import SlopChurnerError  # noqa: E402
 from slop_churner.state import State, Status, Task  # noqa: E402
+from slop_churner.web import Handler, ServerContext, _build_cfg  # noqa: E402
 
 # Subcommands that get the shared flags block (`common(sp)` in build_parser).
 COMMON_SUBCOMMANDS = ["run", "status", "tasks", "retry", "retry-failed", "clean"]
@@ -1324,6 +1330,235 @@ def test_engine_refuses_firecracker_isolation_without_the_prerequisites(
     assert not cfg.state_path.exists(), "planning must never have started"
     assert not cfg.tasks_path.exists()
     assert not cfg.worktrees_dir.exists(), "no task worktrees were created"
+
+
+# ---------------------------------------------------------------------------
+# Exposing the mode over the web API (/api/runs, GET /api/isolation)
+# ---------------------------------------------------------------------------
+
+WEB_PLAN_JSON = json.dumps({
+    "test_cmd": "pytest -q",
+    "tasks": [{"title": "Add a subtract function",
+               "description": "Add subtract(a, b) to app.py."}],
+})
+
+
+def stub_web_agent(monkeypatch) -> None:
+    """No real agent/provider for the web tests: one stub model, one fixed plan."""
+    monkeypatch.setattr(agent, "list_models",
+                        lambda command="pi": ["stub-model"])
+    monkeypatch.setattr(planner, "run_agent",
+                        lambda *a, **k: AgentResult(True, WEB_PLAN_JSON, 0, 0.1))
+
+
+def open_server(tmp: Path) -> tuple[ServerContext, ThreadingHTTPServer, str]:
+    """Boot the real Handler in-process on a random port (models_test style)."""
+    ctx = ServerContext(tmp / "slop-churner.db")
+    Handler.ctx = ctx
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    return ctx, httpd, f"http://127.0.0.1:{httpd.server_address[1]}"
+
+
+def close_server(ctx: ServerContext, httpd: ThreadingHTTPServer) -> None:
+    """Let any worker finish its last store access, then shut the server down."""
+    deadline = time.time() + 20
+    while ctx.workers and time.time() < deadline:
+        time.sleep(0.05)
+    time.sleep(0.1)
+    httpd.shutdown()
+    httpd.server_close()
+    ctx.store.close()
+
+
+def web_call(method: str, url: str, body: dict | None = None) -> tuple[int, dict]:
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(url, data=data, method=method,
+                                 headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as res:
+            return res.status, json.loads(res.read().decode())
+    except urllib.error.HTTPError as exc:
+        return exc.code, json.loads(exc.read().decode())
+
+
+def wait_for_status(ctx: ServerContext, run_id: int, statuses: set[str],
+                    timeout: float = 30) -> str:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        row = ctx.store.get_run(run_id)
+        if row and row["status"] in statuses:
+            return row["status"]
+        time.sleep(0.05)
+    raise TimeoutError(f"run {run_id} never reached {statuses}")
+
+
+def test_web_build_cfg_carries_isolation(repo: Path) -> None:
+    """_build_cfg is the single place every web worker builds its Config from."""
+    assert _build_cfg({"repo": str(repo)}).isolation == "none"
+    for absent in (None, "", "  "):
+        assert _build_cfg({"repo": str(repo), "isolation": absent}).isolation == "none"
+    assert _build_cfg({"repo": str(repo), "isolation": "firecracker"}).isolation == "firecracker"
+    # Unknown modes are rejected by Config itself, same wording as the API.
+    with pytest.raises(SlopChurnerError) as excinfo:
+        _build_cfg({"repo": str(repo), "isolation": "docker"})
+    assert "none" in str(excinfo.value) and "firecracker" in str(excinfo.value)
+
+
+def test_web_run_accepts_firecracker_isolation(tmp: Path, repo: Path,
+                                              monkeypatch) -> None:
+    stub_web_agent(monkeypatch)
+    ctx, httpd, base = open_server(tmp)
+    try:
+        code, body = web_call("POST", f"{base}/api/runs", {
+            "prompt": "add a subtract function", "repo": str(repo),
+            "isolation": "firecracker"})
+        assert code == 201, body
+        run_id = body["run_id"]
+        assert wait_for_status(ctx, run_id, {"awaiting_approval", "error"}) == "awaiting_approval"
+
+        code, run = web_call("GET", f"{base}/api/runs/{run_id}")
+        assert code == 200, run
+        assert run["params"]["isolation"] == "firecracker", run
+        # ...in the stored params too: they are what approval/retry rebuild from.
+        stored = ctx.store.get_run(run_id)["params"]
+        assert stored["isolation"] == "firecracker", stored
+        assert _build_cfg({**stored, "repo": str(repo)}).isolation == "firecracker"
+    finally:
+        close_server(ctx, httpd)
+
+
+@pytest.mark.parametrize("value", [None, "", "   ", "none", "NONE "])
+def test_web_run_defaults_to_no_isolation(tmp: Path, repo: Path, monkeypatch,
+                                          value) -> None:
+    """Absent/null/blank means 'none', and it is stored normalized."""
+    stub_web_agent(monkeypatch)
+    ctx, httpd, base = open_server(tmp)
+    try:
+        body = {"prompt": "add a subtract function", "repo": str(repo)}
+        if value is not None:
+            body["isolation"] = value
+        code, created = web_call("POST", f"{base}/api/runs", body)
+        assert code == 201, created
+        run_id = created["run_id"]
+        assert wait_for_status(ctx, run_id, {"awaiting_approval", "error"}) == "awaiting_approval"
+        assert web_call("GET", f"{base}/api/runs/{run_id}")[1]["params"]["isolation"] == "none"
+    finally:
+        close_server(ctx, httpd)
+
+
+@pytest.mark.parametrize("value", ["docker", "vm", "sandbox", "none-ish", 42])
+def test_web_run_rejects_an_unknown_isolation_without_a_run_row(
+        tmp: Path, repo: Path, monkeypatch, value) -> None:
+    """A doomed run row is never created: the mode is checked before create_run."""
+    stub_web_agent(monkeypatch)
+    ctx, httpd, base = open_server(tmp)
+    try:
+        code, body = web_call("POST", f"{base}/api/runs", {
+            "prompt": "add a subtract function", "repo": str(repo),
+            "isolation": value})
+        assert code == 400, (value, body)
+        assert body == {"error": "isolation must be one of: none, firecracker"}, body
+        assert web_call("GET", f"{base}/api/runs")[1] == {"runs": []}
+        assert ctx.store.list_runs(include_archived=True) == []
+    finally:
+        close_server(ctx, httpd)
+
+
+def test_web_isolation_endpoint_reports_the_modes_and_the_host(
+        tmp: Path, monkeypatch, empty_path: Path) -> None:
+    """GET /api/isolation: the two modes plus this server's firecracker state."""
+    ctx, httpd, base = open_server(tmp)
+    try:
+        code, body = web_call("GET", f"{base}/api/isolation")
+        assert code == 200, body
+        assert set(body) == {"modes", "firecracker"}, body
+        assert set(body["modes"]) == set(isolation.MODES) == {"none", "firecracker"}
+        assert body["modes"] == list(ISOLATION_MODES)
+        assert body["firecracker"]["available"] is False  # PATH has no firecracker
+        assert isolation.FIRECRACKER_BIN_ENV in body["firecracker"]["detail"]
+    finally:
+        close_server(ctx, httpd)
+
+
+def test_web_isolation_endpoint_reports_an_available_firecracker(
+        tmp: Path, monkeypatch) -> None:
+    binary = fake_firecracker(tmp, version="9.9.9")
+    use_path(monkeypatch, binary.parent)
+    ctx, httpd, base = open_server(tmp)
+    try:
+        code, body = web_call("GET", f"{base}/api/isolation")
+        assert code == 200, body
+        fc = body["firecracker"]
+        assert fc["available"] is True
+        assert fc["binary"] == str(binary)
+        assert "9.9.9" in (fc["version"] or "")
+    finally:
+        close_server(ctx, httpd)
+
+
+def test_web_isolation_endpoint_never_500s_on_a_broken_host_probe(
+        tmp: Path, monkeypatch) -> None:
+    def boom() -> dict:
+        raise OSError("host probe exploded")
+
+    monkeypatch.setattr(isolation, "detect", boom)
+    ctx, httpd, base = open_server(tmp)
+    try:
+        code, body = web_call("GET", f"{base}/api/isolation")
+        assert code == 200, body
+        assert set(body["modes"]) == {"none", "firecracker"}
+        assert body["firecracker"]["available"] is False
+        assert "exploded" in body["firecracker"]["detail"]
+    finally:
+        close_server(ctx, httpd)
+
+
+def test_web_run_keeps_isolation_through_plan_review_and_execution(
+        tmp: Path, monkeypatch, real_agent) -> None:
+    """The mode survives review: stored params -> Config -> isolation layer."""
+    repo = isolated_repo(tmp)
+    fake = install_fake_isolation(monkeypatch, responder=_implementer_and_tests())
+    stub_web_agent(monkeypatch)
+    ctx, httpd, base = open_server(tmp)
+    try:
+        code, created = web_call("POST", f"{base}/api/runs", {
+            "prompt": "add a subtract function", "repo": str(repo),
+            "base": "main", "isolation": "firecracker"})
+        assert code == 201, created
+        run_id = created["run_id"]
+        assert wait_for_status(ctx, run_id, {"awaiting_approval", "error"}) == "awaiting_approval"
+
+        # Edit the plan: the run keeps its params, only tasks/test cmd change.
+        code, updated = web_call("PUT", f"{base}/api/runs/{run_id}/plan", {
+            "tasks": [{"task_id": 1, "title": "Add a subtract function",
+                       "description": "Add subtract(a, b) to app.py."},
+                      {"task_id": 2, "title": "Add a multiply function",
+                       "description": "Add multiply(a, b) to app.py."}],
+            "test_cmd": "pytest -q"})
+        assert code == 200, updated
+        assert web_call("GET", f"{base}/api/runs/{run_id}")[1]["params"]["isolation"] == "firecracker"
+
+        code, approved = web_call("POST", f"{base}/api/runs/{run_id}/approve")
+        assert code == 200, approved
+        status = wait_for_status(ctx, run_id,
+                                 {"awaiting_acceptance", "error", "failed"})
+        assert status == "awaiting_acceptance", ctx.store.get_run(run_id)["error"]
+
+        assert [t["status"] for t in ctx.store.get_tasks(run_id)] == ["done", "done"]
+        # The approved run validated the host once, then sandboxed every stage.
+        assert [c.isolation for c in fake.checked] == ["firecracker"], fake.checked
+        assert len(fake.agent_calls) == 4, fake.agent_calls   # 2 x (implement + review)
+        assert len(fake.test_calls) == 2, fake.test_calls
+        assert all(c["argv"] == "pytest -q" for c in fake.test_calls)
+        # Staged on the run branch; the base branch stayed clean.
+        assert "def subtract" in subprocess.run(
+            ["git", "-C", str(repo), "show", f"slop-churner/run-{run_id}:app.py"],
+            capture_output=True, text=True).stdout
+        assert "def subtract" not in (repo / "app.py").read_text()
+        assert web_call("GET", f"{base}/api/runs/{run_id}")[1]["params"]["isolation"] == "firecracker"
+    finally:
+        close_server(ctx, httpd)
 
 
 # ---------------------------------------------------------------------------
