@@ -119,11 +119,12 @@ def main() -> int:
 
     # Stub the agent + tests (patch where they are looked up at call time).
     global stub
-    from slop_churner import agent
+    from slop_churner import agent, isolation
     agent.list_models = lambda _command="pi": ["stub-model"]
     stub = StubAgent()
     planner.run_agent = stub
     runner.run_agent = stub
+    real_run_tests = runner.run_tests
     runner.run_tests = flaky_tests
     pr_ok = {"value": False}
     def fake_create_pr(*args, **kwargs):
@@ -598,6 +599,97 @@ def main() -> int:
     wait_for(f"{base}/api/runs/{rid4}", "status", {"awaiting_approval", "error"})
     api_call("POST", f"{base}/api/runs/{rid4}/reject")
 
+    # -- run 5: isolation=firecracker through the web API ----------------------
+    # GET /api/isolation reports the modes plus what this host can actually do,
+    # the same way /api/forge reports gh/glab.
+    iso = api_call("GET", f"{base}/api/isolation")
+    assert set(iso) == {"modes", "firecracker"}, iso
+    assert sorted(iso["modes"]) == ["firecracker", "none"], iso
+    assert isinstance(iso["firecracker"]["available"], bool), iso
+    assert "detail" in iso["firecracker"], iso
+
+    # Stand in for the isolation layer: no VM, but the real code paths run.
+    iso_state = {"checked": [], "runs": []}
+    real_require, real_isolation_run = (isolation.require_firecracker,
+                                        isolation.run)
+
+    def fake_require_firecracker(cfg):
+        iso_state["checked"].append(cfg.isolation)
+
+    def fake_isolation_run(cfg, argv, cwd, *, timeout, shell=False, capture=True,
+                           on_output=None):
+        iso_state["runs"].append({"mode": cfg.isolation, "argv": argv,
+                                  "shell": shell})
+        if on_output is not None:
+            on_output("isolated stub\n")
+        return isolation.IsolatedResult(True, "2 passed in the sandbox", 0, 0.2)
+
+    isolation.require_firecracker = fake_require_firecracker
+    isolation.run = fake_isolation_run
+    try:
+        # An unusable mode is refused before a run row exists.
+        rows_before = len(ctx.store.list_runs(include_archived=True))
+        try:
+            api_call("POST", f"{base}/api/runs",
+                     {"prompt": "x", "repo": str(repo), "isolation": "docker"})
+            raise AssertionError("expected 400 for isolation=docker")
+        except urllib.error.HTTPError as exc:
+            assert exc.code == 400, exc.code
+            detail = json.loads(exc.read().decode())
+            assert detail == {"error": "isolation must be one of: none, firecracker"}, detail
+        assert len(ctx.store.list_runs(include_archived=True)) == rows_before, \
+            "a rejected isolation mode must not create a run"
+
+        r5 = api_call("POST", f"{base}/api/runs", {
+            "prompt": "add a subtract function",
+            "repo": str(repo),
+            "base": "main",
+            "test_cmd": "true",
+            "max_iterations": 2,
+            "isolation": "firecracker",
+        })
+        rid5 = r5["run_id"]
+        run5 = wait_for(f"{base}/api/runs/{rid5}", "status", {"awaiting_approval", "error"})
+        assert run5["status"] == "awaiting_approval", run5
+        assert run5["params"]["isolation"] == "firecracker", run5["params"]
+        # Planning must not touch the sandbox layer.
+        assert iso_state == {"checked": [], "runs": []}, iso_state
+
+        # Review the plan, then approve: the mode rides along in the stored params.
+        api_call("PUT", f"{base}/api/runs/{rid5}/plan", {
+            "tasks": [{"task_id": 1, "title": "Add a subtract function (edited)",
+                       "description": "Add subtract(a, b) to app.py returning a - b."}],
+            "test_cmd": "true"})
+        run5 = api_call("GET", f"{base}/api/runs/{rid5}")
+        assert run5["params"]["isolation"] == "firecracker", run5["params"]
+        # A run with no isolation field (older rows) means 'none'.
+        assert api_call("GET", f"{base}/api/runs/{rid4}")["params"]["isolation"] == "none"
+
+        # Real run_tests here (not the flaky stub) so the test stage genuinely
+        # travels through the isolation layer with cfg.isolation == firecracker.
+        runner.run_tests = real_run_tests
+        api_call("POST", f"{base}/api/runs/{rid5}/approve")
+        run5 = wait_for(f"{base}/api/runs/{rid5}", "status",
+                        {"awaiting_acceptance", "error", "failed"})
+        assert run5["status"] == "awaiting_acceptance", run5
+        assert run5["tasks"][0]["status"] == "done", run5["tasks"]
+        assert run5["params"]["isolation"] == "firecracker", run5["params"]
+        assert iso_state["checked"] == ["firecracker"], iso_state
+        assert iso_state["runs"], "the test stage must run through the isolation layer"
+        assert all(r["mode"] == "firecracker" for r in iso_state["runs"]), iso_state
+        assert all(r["argv"] == "true" and r["shell"] is True for r in iso_state["runs"]), iso_state
+        assert "def subtract" in subprocess.check_output(
+            ["git", "-C", str(repo), "show", f"slop-churner/run-{rid5}:app.py"],
+            text=True)
+        assert "def subtract" not in (repo / "app.py").read_text()
+        # Parked for acceptance like any other run; discard cleans it up.
+        api_call("POST", f"{base}/api/runs/{rid5}/discard")
+        assert api_call("GET", f"{base}/api/runs/{rid5}")["status"] == "rejected"
+    finally:
+        isolation.require_firecracker = real_require
+        isolation.run = real_isolation_run
+        runner.run_tests = flaky_tests
+
     # -- cancel endpoint on a finished run must 409 ------------------------------
     try:
         api_call("POST", f"{base}/api/runs/{rid}/cancel")
@@ -618,7 +710,7 @@ def main() -> int:
     assert db.exists()
     import sqlite3
     conn = sqlite3.connect(str(db))
-    assert conn.execute("SELECT COUNT(*) FROM runs").fetchone()[0] == 5
+    assert conn.execute("SELECT COUNT(*) FROM runs").fetchone()[0] == 6
     assert conn.execute("SELECT COUNT(*) FROM steps").fetchone()[0] >= 11
     conn.close()
 
