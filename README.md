@@ -156,6 +156,11 @@ Features:
 - **New run form** — a prompt plus all the usual parameters (repo, base
   branch, agent, model, max iterations, max tasks, budget, test command,
   timeouts).
+- **Isolation select** — in the form's `parameters` block, choose how the agent
+  and test commands run: `none` (run on this host) or `firecracker`
+  (microVM), the two modes of `--isolation`. The form asks `GET /api/isolation`
+  and warns when firecracker is unusable on the server, falling back to `none`;
+  each run's detail row shows the mode it was started with.
 - **Live progress** — runs execute in the background; task statuses and step
   logs update in real time over Server-Sent Events (no page refresh).
 - **Step logs** — expand any task to see each iteration's `implement`/`fix`,

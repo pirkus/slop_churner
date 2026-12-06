@@ -254,6 +254,14 @@
             <label for="f-ttimeout">test timeout (s)</label>
             <input type="number" id="f-ttimeout" value="900" min="1">
           </div>
+          <div>
+            <label for="f-isolation">isolation</label>
+            <select id="f-isolation">
+              <option value="none" selected>none (run on this host)</option>
+              <option value="firecracker">firecracker (microVM)</option>
+            </select>
+            <div class="formhint" id="f-isolation-hint"></div>
+          </div>
         </div>
       </details>
       <div class="startrow">
@@ -468,7 +476,8 @@ function renderRun(data) {
     ["repo", data.repo], ["base", P.base || data.base_branch],
     ["agent", P.agent || "pi"], ["provider", P.provider_url], ["model", P.model],
     ["test", data.test_cmd || "(planner)"],
-    ["max iter", P.max_iterations], ["created", data.created_at],
+    ["max iter", P.max_iterations], ["isolation", P.isolation || "none"],
+    ["created", data.created_at],
     ["finished", data.finished_at],
   ]) {
     if (v == null || v === "") continue;
@@ -1276,6 +1285,7 @@ $("newrun").addEventListener("submit", async (e) => {
     pr_enabled: $("f-pr").checked,
     agent_timeout: val("f-atimeout", true),
     test_timeout: val("f-ttimeout", true),
+    isolation: $("f-isolation").value,
   };
   if (!body.prompt.trim()) { errEl.textContent = "prompt is required"; return; }
   const btn = $("f-start");
@@ -1406,6 +1416,28 @@ async function loadForgeStatus() {
   }
 }
 
+// ---- isolation select -----------------------------------------------------
+// Same idea as /api/forge above: ask the server whether a firecracker microVM
+// is actually usable here. Both options always stay selectable (the form
+// mirrors `--isolation`, and the server refuses what it cannot run), but a
+// host without firecracker is warned about and snapped back to `none`.
+async function loadIsolationStatus() {
+  const field = $("f-isolation");
+  const hint = $("f-isolation-hint");
+  let status = null;
+  try { status = await api("/api/isolation"); }
+  catch { status = null; }        // /api/isolation missing or server hiccup
+  const fc = status && status.firecracker;
+  if (!fc || !fc.available) {
+    field.value = "none";         // the microVM mode cannot run on this server
+    hint.className = "formhint formwarn";
+    hint.textContent = "firecracker is not available on this server (kernel/rootfs not configured) — runs will use `none`";
+    return;
+  }
+  hint.className = "formhint";
+  hint.textContent = "firecracker available on this server — agent and test commands run in a microVM";
+}
+
 // ---- boot ------------------------------------------------------------------
 
 (async function boot() {
@@ -1414,6 +1446,7 @@ async function loadForgeStatus() {
     $("dbpath").textContent = h.db;
   } catch {}
   await loadForgeStatus();
+  await loadIsolationStatus();
   for (const id of ["f-provider-url", "f-provider-key", "f-agent"]) {
     $(id).addEventListener("input", providerChanged);
     $(id).addEventListener("change", () => {
