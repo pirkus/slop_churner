@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
-from . import events, forge, gitutil, planner, runner
+from . import events, forge, gitutil, isolation, planner, runner
 from .config import Config
 from .errors import SlopChurnerError
 from .state import State, Status, Task
@@ -61,6 +61,14 @@ def run(
     emit = sink or events.noop
     cancelled = is_cancelled or (lambda: False)
     t0 = time.time()
+
+    # Fail fast when the host cannot honour `--isolation firecracker`: one clear
+    # message here beats the same missing-prerequisite error repeating inside the
+    # planner and inside every task's fix loop. Nothing is executed on a dry
+    # run, so nothing needs validating.
+    if cfg.isolation == "firecracker" and not dry_run:
+        isolation.require_firecracker(cfg)
+
     gitutil.ensure_excluded(cfg.repo)
 
     # Auto-stash dirty base repo before the run; pop in finally to restore.

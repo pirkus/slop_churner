@@ -1,11 +1,10 @@
 from __future__ import annotations
 
-import subprocess
 import time
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import events, gitutil, prompts
+from . import events, gitutil, isolation, prompts
 from .agent import run_agent
 from .config import Config
 from .errors import SlopChurnerError
@@ -32,23 +31,28 @@ def _save(state: State, cfg: Config) -> None:
 
 
 def run_tests(cfg: Config, wt: Path, test_cmd: str | None) -> StageResult:
+    """Run the task's test command in its worktree, through the isolation layer.
+
+    ``isolation=none`` runs it in a local shell exactly as before; ``firecracker``
+    runs the same command inside the microVM (see ``slop_churner/isolation.py``).
+    Either way the stage reports the command's exit status, its output, and the
+    same timeout wording.
+    """
     cmd = test_cmd
     if not cmd:
         return StageResult(True, "(no test command configured; skipping tests)", 0)
     try:
-        proc = subprocess.run(
-            cmd,
-            cwd=str(wt),
-            shell=True,
-            capture_output=True,
-            text=True,
-            timeout=cfg.test_timeout,
-        )
-        out = (proc.stdout or "") + ("\n[stderr]\n" + proc.stderr if proc.stderr else "")
-        return StageResult(proc.returncode == 0, out.strip(), proc.returncode)
-    except subprocess.TimeoutExpired as exc:
-        out = (exc.stdout or "") if isinstance(exc.stdout, str) else ""
-        return StageResult(False, f"tests timed out after {cfg.test_timeout}s\n{out}".strip(), -1)
+        res = isolation.run(cfg, cmd, wt, timeout=cfg.test_timeout, shell=True)
+    except SlopChurnerError as exc:
+        # The sandbox itself refused (e.g. its prerequisites vanished mid-run):
+        # a failed stage, not a crash in the middle of the fix loop.
+        return StageResult(False, f"tests could not run in isolation: {exc}", -1)
+    if res.returncode == -1 and "timed out after" in ((res.error or "") + res.output):
+        # The isolation layer words its own timeout; keep this stage's message
+        # and the partial output the command managed to produce.
+        partial = res.output.split("\n", 1)[1] if "\n" in res.output else ""
+        return StageResult(False, f"tests timed out after {cfg.test_timeout}s\n{partial}".strip(), -1)
+    return StageResult(res.returncode == 0, res.output.strip(), res.returncode)
 
 
 def open_pr(cfg: Config, state: State, task: Task, wt: Path) -> StageResult:
