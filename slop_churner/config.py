@@ -4,6 +4,8 @@ import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
+ISOLATION_MODES: tuple[str, ...] = ("none", "firecracker")
+
 
 @dataclass
 class Config:
@@ -24,12 +26,19 @@ class Config:
     agent_timeout: int = 1800        # seconds per agent call
     test_timeout: int = 900          # seconds per test run
     auto_stash: bool = True           # auto-stash dirty tree instead of hard-failing
+    isolation: str = "none"           # "none" | "firecracker" — how agent/test commands are sandboxed
 
     def __post_init__(self) -> None:
         self.repo = Path(self.repo).resolve()
         if not (self.repo / ".git").exists():
             from .errors import SlopChurnerError
             raise SlopChurnerError(f"{self.repo} is not a git repository")
+        self.isolation = (self.isolation or "").strip().lower() or "none"
+        if self.isolation not in ISOLATION_MODES:
+            from .errors import SlopChurnerError
+            raise SlopChurnerError(
+                f"isolation must be one of: {', '.join(ISOLATION_MODES)} (got {self.isolation})"
+            )
         if not self.base_branch:
             import subprocess
             r = subprocess.run(
