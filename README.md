@@ -156,6 +156,11 @@ Features:
 - **New run form** — a prompt plus all the usual parameters (repo, base
   branch, agent, model, max iterations, max tasks, budget, test command,
   timeouts).
+- **Isolation select** — in the form's `parameters` block, choose how the agent
+  and test commands run: `none` (run on this host) or `firecracker`
+  (microVM), the two modes of `--isolation`. The form asks `GET /api/isolation`
+  and warns when firecracker is unusable on the server, falling back to `none`;
+  each run's detail row shows the mode it was started with.
 - **Live progress** — runs execute in the background; task statuses and step
   logs update in real time over Server-Sent Events (no page refresh).
 - **Step logs** — expand any task to see each iteration's `implement`/`fix`,
@@ -192,6 +197,14 @@ POST /api/runs/<id>/discard           # discard the staged run (branch + worktre
 Note: only one active run per repo is allowed (the state file and git repo
 are shared), enforced by the server.
 
+`POST /api/runs` also accepts `isolation` (`none` or `firecracker`, default
+`none`), validated exactly like the CLI's `--isolation`: an unknown mode is
+refused before the run is created. The mode is saved with the run and used by
+planning, approval and retries. `GET /api/isolation` answers what the form needs
+to offer — the supported modes and whether firecracker is usable on this server
+(`available`, binary, version, kernel/rootfs), mirroring how `GET /api/forge`
+reports `gh`/`glab`.
+
 ### Common flags (all subcommands)
 
 | flag | default | meaning |
@@ -208,6 +221,7 @@ are shared), enforced by the server.
 | `--test-timeout` | `900` | seconds per test run |
 | `--auto-stash` | on | stash dirty working tree before run, pop after |
 | `--no-auto-stash` | off | fail on dirty base repo instead of auto-stashing |
+| `--isolation` | `none` | run agent and test commands inside a firecracker microVM (`none` or `firecracker`) |
 | `--dry-run` | off | plan + print only |
 
 You can also set `SLOP_CHURNER_AGENT` instead of passing `--agent`.
