@@ -640,6 +640,9 @@ class Handler(BaseHTTPRequestHandler):
         if task is None:
             self._json(404, {"error": "no such task"})
             return
+        # Steps rows go out as stored, including the review `verdict` column
+        # ('approve' / 'reject' / 'skipped'; NULL for every other stage) so a
+        # rejected review is tellable from an approved one in the UI.
         steps = self.ctx.store.get_steps(run_id, task_id)
         self._json(200, {"task": task, "steps": steps, "running": run_id in self.ctx.workers})
 

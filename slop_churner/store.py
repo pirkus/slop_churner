@@ -73,6 +73,10 @@ CREATE TABLE IF NOT EXISTS steps (
     iteration   INTEGER NOT NULL DEFAULT 0,
     stage       TEXT NOT NULL,
     ok          INTEGER,
+    -- What the self-review stage decided: 'approve' / 'reject' / 'skipped'
+    -- (see runner.run_task's review block). NULL for every other stage, so
+    -- `ok` alone cannot tell an approved review from a rejected one.
+    verdict     TEXT,
     output      TEXT,
     duration    REAL,
     created_at  TEXT NOT NULL
@@ -115,6 +119,12 @@ class Store:
                 self._conn.execute("ALTER TABLE runs ADD COLUMN pr_url TEXT")
             if "archived" not in cols:
                 self._conn.execute("ALTER TABLE runs ADD COLUMN archived INTEGER NOT NULL DEFAULT 0")
+            # Same for databases created before review verdicts were recorded:
+            # old review rows keep a NULL verdict (their `ok` is all history
+            # has for them).
+            step_cols = {r[1] for r in self._conn.execute("PRAGMA table_info(steps)")}
+            if "verdict" not in step_cols:
+                self._conn.execute("ALTER TABLE steps ADD COLUMN verdict TEXT")
             self._conn.commit()
 
     def close(self) -> None:
@@ -318,14 +328,15 @@ class Store:
     def add_step(self, run_id: int, s: dict[str, Any]) -> None:
         with self._lock:
             self._conn.execute(
-                "INSERT INTO steps (run_id, task_id, iteration, stage, ok, output, duration, created_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO steps (run_id, task_id, iteration, stage, ok, verdict, output, duration, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     run_id,
                     int(s["task_id"]),
                     int(s.get("iteration", 0)),
                     s.get("stage", ""),
                     None if s.get("ok") is None else int(bool(s["ok"])),
+                    s.get("verdict"),
                     s.get("output"),
                     s.get("duration"),
                     _now(),
@@ -383,14 +394,15 @@ class Store:
                     )
             elif name == "step":
                 self._conn.execute(
-                    "INSERT INTO steps (run_id, task_id, iteration, stage, ok, output, duration, created_at) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    "INSERT INTO steps (run_id, task_id, iteration, stage, ok, verdict, output, duration, created_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         run_id,
                         int(data["task_id"]),
                         int(data.get("iteration", 0)),
                         data.get("stage", ""),
                         None if data.get("ok") is None else int(bool(data["ok"])),
+                        data.get("verdict"),
                         data.get("output"),
                         data.get("duration"),
                         _now(),

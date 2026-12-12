@@ -85,16 +85,25 @@ REVIEW = textwrap.dedent(
 
     {description}
 
-    Inspect the changes made for this task and check them against the task
-    description above. For example:
-    - `git status` and `git log --oneline` to see what changed and how.
-    - `git diff <pre-task baseline>` to review the actual diff.
+    THE CHANGE UNDER REVIEW
+    {base}
 
-    Check specifically for:
-    - Completeness: is every part of the task description actually implemented?
-    - Correctness: does the implementation do what the task asks?
-    - Scope creep: anything added that the task did not request?
-    - Leftover debug code: print statements, commented-out code, TODOs, scratch files.
+    TEST RESULTS:
+    {test_output}
+
+    Required review method:
+    1. Quote each acceptance criterion from the task description above, one at a
+       time, and state for each one: met / not met / partial.
+    2. Back every judgement with this worktree, not with the task's promises:
+       read the diff named above plus `git status`, and check that the files the
+       task asked for exist, that every named function/flag/option is actually
+       implemented, and that the tests it asked for were actually added.
+    3. Flag scope creep — anything added that the task did not request — plus
+       leftover debug code, print statements, commented-out code, TODOs and
+       scratch files.
+    4. If the test results above are empty, inconclusive or contradict what you
+       read in the code, re-run the project's test command yourself here before
+       deciding.
 
     Do NOT create git commits or branches; the harness handles git.
 
@@ -104,6 +113,10 @@ REVIEW = textwrap.dedent(
 
     Follow that line with a short bulleted list of concrete issues.
     Use an empty list (no bullets) when approving.
+
+    Hard rule: if you list ANY concrete issue you MUST emit REJECT — APPROVE is
+    only for an empty issue list. Listing problems and approving anyway is a
+    failed review.
     """
 )
 
@@ -167,11 +180,41 @@ def implement_prompt(task) -> str:
     )
 
 
-def review_prompt(task) -> str:
+def _review_base_block(base_commit: str | None) -> str:
+    """The reviewer's diff baseline: the task's pre-task commit, when recorded."""
+    if base_commit:
+        return (
+            f"BASE COMMIT: {base_commit}\n"
+            f"Run `git diff {base_commit}..HEAD` and "
+            f"`git log --oneline {base_commit}..HEAD` — that is the whole change "
+            "under review."
+        )
+    return (
+        "BASE COMMIT: not recorded — diff against the task's starting commit "
+        "(see `git log --oneline`)\n"
+        "Find the task's starting commit (see `git log --oneline`), then run "
+        "`git diff <that commit>..HEAD` — that is the whole change under review."
+    )
+
+
+def _review_test_block(test_output: str | None) -> str:
+    """The test stage's own output, newest part kept, so the reviewer has evidence."""
+    out = (test_output or "").strip()
+    if not out:
+        return "(no test output captured: the test stage ran no command or printed nothing)"
+    if len(out) > 4000:
+        out = "...[truncated]...\n" + out[-4000:]
+    return out
+
+
+def review_prompt(task, base_commit: str | None = None,
+                  test_output: str | None = None) -> str:
     return REVIEW.format(
         task_id=task.id,
         title=task.title,
         description=task.description,
+        base=_review_base_block(base_commit),
+        test_output=_review_test_block(test_output),
     )
 
 

@@ -61,6 +61,35 @@ def main() -> None:
     check("review_prompt has no leftover format placeholders",
           "{" not in review.replace("{task_id}", "").replace("{title}", "")
           .replace("{description}", ""))
+    # Without a baseline the prompt still points at a usable one.
+    check("review_prompt falls back to the starting commit",
+          "the task's starting commit (see `git log --oneline`)" in review)
+    check("review_prompt demands per-criterion checks",
+          "met / not met / partial" in review)
+
+    # review_prompt with real evidence: the pre-task baseline + the test stage.
+    evidenced = prompts.review_prompt(task, "abc1234", "42 passed")
+    check("review_prompt names the base commit", "abc1234" in evidenced)
+    check("review_prompt has a TEST RESULTS section", "TEST RESULTS:" in evidenced)
+    check("review_prompt carries the test output", "42 passed" in evidenced)
+    check("review_prompt forbids issues with an APPROVE",
+          "MUST emit REJECT" in evidenced)
+    check("review_prompt spells out the diff to review",
+          "git diff abc1234..HEAD" in evidenced
+          and "git log --oneline abc1234..HEAD" in evidenced)
+    check("evidenced review_prompt forbids commits",
+          "Do NOT create git commits or branches" in evidenced)
+    check("evidenced review_prompt is self-review stage", "self-review stage" in evidenced)
+    check("evidenced review_prompt has no leftover format placeholders",
+          "{" not in evidenced)
+
+    # Long test output keeps its newest part.
+    long = prompts.review_prompt(task, "abc1234",
+                                 "OLDESTDISTINCTIVE\n" + "x" * 5000 + "NEWESTDISTINCTIVE")
+    check("review_prompt keeps the newest test output",
+          "NEWESTDISTINCTIVE" in long and "OLDESTDISTINCTIVE" not in long)
+    check("review_prompt truncates the test output",
+          "...[truncated]..." in long and "x" * 4001 not in long)
 
     # discuss_prompt is the new builder.
     task2 = FakeTask()

@@ -117,6 +117,8 @@
   .step { border: 1px solid var(--border); border-radius: 8px; background: var(--panel2); }
   .steptop { display: flex; align-items: center; gap: 8px; padding: 7px 10px; }
   .steptop .stage { font: 600 11px var(--mono); text-transform: uppercase; letter-spacing: .08em; padding: 2px 8px; border-radius: 5px; background: var(--bg); border: 1px solid var(--border); }
+  /* Review cards name the verdict on the chip; a rejection reads as failed. */
+  .steptop .stage.reject { color: var(--red); border-color: var(--red); }
   .steptop .iter { color: var(--dim); font-size: 12px; }
   .steptop .ok { margin-left: auto; font-weight: 700; font-size: 12px; }
   .steptop .ok.pass { color: var(--green); }
@@ -1152,6 +1154,16 @@ function attachTaskLive(tid, s, isLive) {
   if (isLive) el.classList.add("live");
 }
 
+// The review stage carries an explicit verdict (approve / reject / skipped),
+// so its chip says what the reviewer decided: without it an approved and a
+// rejected review both render as a plain "review" card.
+function stageLabel(s) {
+  const word = s.verdict === "reject" ? "rejected"
+             : s.verdict === "approve" ? "approved"
+             : s.verdict === "skipped" ? "skipped" : null;
+  return word ? s.stage + " · " + word : s.stage;
+}
+
 function stepCard(s) {
   const step = document.createElement("div");
   step.className = "step";
@@ -1159,7 +1171,8 @@ function stepCard(s) {
   const top = document.createElement("div");
   top.className = "steptop";
   const st = document.createElement("span");
-  st.className = "stage"; esc(st, s.stage);
+  st.className = "stage"; esc(st, stageLabel(s));
+  if (s.verdict === "reject") st.classList.add("reject");
   const it = document.createElement("span");
   it.className = "iter"; esc(it, "iter " + s.iteration);
   top.append(st, it);

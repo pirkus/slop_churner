@@ -71,10 +71,25 @@ What happens:
    - **test** — slop-churner runs the test command in the worktree.
    - **self-review** — a fresh agent inspects the diff against the task
      description (completeness, correctness, scope creep, leftover debug
-code) and must answer `APPROVE` or `REJECT: <reason>`. It's an *advisory*
-     gate: a `REJECT` feeds back into the fix loop like a failing test, and
-     if the reviewer agent is unavailable the stage is skipped rather than
-     blocking the run (disable entirely with `self_review = False` in
+code) and must answer `APPROVE` or `REJECT: <reason>`. It is handed real
+     evidence to reject against: the task's pre-task baseline commit
+     (`task.base_commit`, recorded when the worktree is created, so the prompt
+     can name `git diff <base>..HEAD`) and the test stage's own output, and it
+     must walk the acceptance criteria one by one (met / not met / partial) —
+     listing any concrete issue forces a `REJECT`. It's an *advisory*
+     gate: a `REJECT` feeds back into the fix loop like a failing test. The
+     verdict is parsed out of the whole review output
+     (`slop_churner/review.py`), so `**REJECT** — …` or an `- APPROVE` buried
+     under a paragraph still counts, while `approved`/`approval`/`rejected` in
+     ordinary prose does not — and a review that speaks without ever stating a
+     verdict token fails the gate (`review: NO VERDICT`) instead of being
+     rubber-stamped as an approval. A review that is still rejecting when the
+     iteration budget runs out fails the task with a report that leads with
+     `review rejected (iteration i/N): <reason>` plus the reviewer's own bullets,
+     so the run report says *what was missing* instead of quoting the tail of the
+     review's prose. If the reviewer agent is unavailable, or it
+     ran but produced nothing at all, the stage is skipped rather than blocking
+     the run (disable entirely with `self_review = False` in
      `slop_churner/config.py`).
    - **PR** — commits and merges the branch into the staging branch
      (`slop-churner/run`, or `slop-churner/run-<id>` in the web UI). Best-effort push if a
@@ -175,7 +190,11 @@ Features:
 
 History is kept in a local SQLite database (`$SLOP_CHURNER_DB`, else
 `~/.slop-churner/slop-churner.db`) with `runs`, `tasks` and `steps` tables, so old runs and
-their logs stay available after a server restart. The UI and CLI share the
+their logs stay available after a server restart. Each self-review attempt is
+recorded in `steps.verdict` (`approve` / `reject` / `skipped`, NULL for the
+other stages and for rows written before the column existed), so history can
+tell a rejected review from an approved one — the step card shows it as
+`review · rejected`. The UI and CLI share the
 same engine; the CLI's `.slop-churner/` artifacts (state file, file logs, worktrees)
 are unchanged.
 
@@ -231,7 +250,8 @@ You can also set `SLOP_CHURNER_AGENT` instead of passing `--agent`.
 Everything slop-churner writes lives in two places, both easy to delete:
 
 - **`.slop-churner/`** inside the target repo (auto-added to `.git/info/exclude`):
-  - `state.json` — task list, statuses, iteration counts, last errors.
+  - `state.json` — task list, statuses, iteration counts, last errors, and each
+    task's pre-task baseline commit (the self-review stage's diff baseline).
   - `tasks.json` — the planner's raw output.
   - `logs/taskNN-<slug>/NN-<stage>.log` — every agent/test/PR transcript.
 - **`<repo>-slop-churner/`** as a sibling of the target repo: the per-task worktrees
@@ -310,9 +330,20 @@ acceptance; they do not affect local task execution.
   gates; failing any of them routes back to the `fix` agent with the
   captured failure log, up to `--max-iterations`. `self-review` is advisory
   in one extra sense: if the reviewer agent can't run at all (infra
-  failure), the stage is skipped instead of failing the task.
+  failure), the stage is skipped instead of failing the task. When it *does*
+  run, the verdict is parsed by `slop_churner/review.py` (bare `approve` /
+  `reject` on word boundaries, markdown wrappers and `Verdict:` prefixes
+  stripped, bullets collected as `issues`), and a review that states no verdict
+  is treated as a rejection. The decision itself is part of the step record
+  (`ok` is the gate's verdict, `verdict` names it), not just the console line.
 - **Failures are inspectable, not destructive.** A failed task's worktree is
-  left in place and its last error is recorded in `state.json`.
+  left in place and its last error is recorded in `state.json`. When the failure
+  is a review gate that never relented, that last error leads with
+  `review rejected (iteration i/N): <reason>`, the reviewer's findings, and the
+  full review output under a `--- reviewer output ---` separator (capped at
+  4000 chars) — which is what the run report prints (`✗ … — review rejected`
+  with up to three findings under it) and what `slop-churner status` shows for
+  that task.
 
 ## Limitations / TODO
 
@@ -330,4 +361,7 @@ acceptance; they do not affect local task execution.
 python3 tests/smoke.py        # offline end-to-end test (agent is stubbed)
 python3 tests/web_smoke.py    # web API + store end-to-end test (agent stubbed)
 python3 tests/retry_test.py   # offline retry/failure-handling test (dirty base, auto-stash, retry-failed reset)
+python3 tests/review_db_test.py  # review verdict in the steps DB (event -> DB -> API, migration)
+python3 tests/review_report_test.py  # final-iteration review rejection: reported findings
+python3 tests/store_test.py   # store archive support + schema migrations
 ```

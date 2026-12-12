@@ -4,6 +4,9 @@ Run:  python3 tests/smoke.py
 """
 from __future__ import annotations
 
+import contextlib
+import io
+import re
 import subprocess
 import sys
 import tempfile
@@ -53,12 +56,14 @@ class StubAgent:
     def __init__(self):
         self.calls = 0
         self.test_attempts = 0
+        self.review_prompts: list[str] = []
 
     def __call__(self, cfg, prompt, *, cwd, tools=None, timeout=None, **kw):
         self.calls += 1
         if "planning stage" in prompt:
             return AgentResult(True, PLAN_JSON, 0, 0.1)
         if "self-review stage" in prompt:
+            self.review_prompts.append(prompt)
             return AgentResult(True, "APPROVE\n- looks complete", 0, 0.1)
         # implement / fix
         app = cwd / "app.py"
@@ -122,6 +127,18 @@ def main() -> int:
     state = State.load(cfg.state_path)
     assert state is not None and state.run_branch == "slop-churner/run", \
         "state must record the staging branch"
+
+    # The reviewer must be handed real evidence: the pre-task baseline commit
+    # the runner recorded, and the test stage's own output.
+    base = state.tasks[0].base_commit
+    assert base and re.fullmatch(r"[0-9a-f]{4,40}", base), \
+        f"state must record the task's pre-task baseline commit: {state.tasks[0].to_dict()}"
+    assert stub.review_prompts, "expected a self-review prompt"
+    rp = stub.review_prompts[0]
+    assert f"BASE COMMIT: {base}" in rp, rp
+    assert f"git diff {base}..HEAD" in rp and f"git log --oneline {base}..HEAD" in rp, rp
+    assert "TEST RESULTS:" in rp and "2 passed" in rp, rp
+    assert "MUST emit REJECT" in rp, rp
     engine.accept_run(cfg, state)
     assert "def subtract" not in (repo / "app.py").read_text(), \
         "acceptance must not merge into main"
@@ -437,12 +454,18 @@ def main_pr() -> int:
 
 
 class ReviewStub:
-    """Fake agent that also answers the self-review stage with scripted verdicts."""
+    """Fake agent that also answers the self-review stage with scripted verdicts.
 
-    def __init__(self, verdicts):
+    ``infra=True`` models a reviewer that cannot run at all (missing binary /
+    timeout): the runner skips the advisory stage instead of gating on it.
+    """
+
+    def __init__(self, verdicts, infra: bool = False):
         self.verdicts = list(verdicts)
         self.review_calls = 0
+        self.review_prompts: list[str] = []
         self.fix_prompts: list[str] = []
+        self.infra = infra
 
     def __call__(self, cfg, prompt, *, cwd, tools=None, timeout=None, **kw):
         if "planning stage" in prompt:
@@ -451,6 +474,9 @@ class ReviewStub:
             self.fix_prompts.append(prompt)
         if "self-review stage" in prompt:
             self.review_calls += 1
+            self.review_prompts.append(prompt)
+            if self.infra:
+                return AgentResult(False, "sh: pi: command not found", 127, 0.1)
             v = self.verdicts[min(self.review_calls - 1, len(self.verdicts) - 1)]
             if kw.get("on_output"):
                 kw["on_output"](v + "\n")
@@ -467,38 +493,83 @@ class ReviewStub:
 
 def main_review() -> int:
     """Self-review stage: APPROVE -> DONE + review log; REJECT then APPROVE
-    -> fix iteration; self_review=False -> no review call, no review log."""
+    -> fix iteration; self_review=False -> no review call, no review log.
 
-    def one_case(verdicts, self_review=True):
+    The gate is `slop_churner.review.parse_verdict(agent.output)`, not a match
+    on the reviewer's first line, and it fails closed:
+
+    * a verdict buried under prose / bullets / markdown still decides the stage
+      (both APPROVE and REJECT), in both directions;
+    * a review that states no APPROVE/REJECT verdict token at all is treated as
+      a rejection — the task goes back through the fix loop and the next fix
+      prompt says why (`no APPROVE/REJECT verdict line` + the reviewer's text);
+    * only a reviewer that cannot be consulted at all — an infra failure, or an
+      agent that ran but produced nothing — skips the stage and lets the run
+      continue into the PR stage.
+
+    Every review attempt is also reported as a `step` event carrying `verdict`
+    ('approve' / 'reject' / 'skipped'), `reason` and `issues`, with `ok` set to
+    the gate's decision — so history can tell a rejected review from an
+    approved one (see `steps.verdict` in slop_churner/store.py and
+    tests/review_db_test.py).
+
+    A review that is still rejecting when the iteration budget runs out is a
+    reportable failure, not just a stage name: `task.last_error` leads with
+    `review rejected (iteration i/N): <reason>` plus the reviewer's bullets, and
+    the run report / CLI failure line say `review rejected` with the findings
+    underneath (see `runner._review_rejection_error`).
+    """
+
+    def one_case(verdicts, self_review=True, infra=False, max_iterations=3):
         tmp = Path(tempfile.mkdtemp(prefix="slop-churner-smoke-review-"))
         repo = tmp / "proj"
         repo.mkdir()
         make_repo(repo)
         cfg = Config(repo=repo, base_branch="main", agent_cmd="pi",
-                     max_iterations=3, test_cmd="true", self_review=self_review)
-        stub = ReviewStub(verdicts)
+                     max_iterations=max_iterations, test_cmd="true",
+                     self_review=self_review)
+        stub = ReviewStub(verdicts, infra=infra)
         planner.run_agent = stub
         runner.run_agent = stub
         stub_tests.n = 1  # tests start green
         seen: list[tuple[str, dict]] = []
-        report = run(cfg, "add a subtract function",
-                     sink=lambda ev, payload: seen.append((ev, payload)))
-        return cfg, stub, seen, report
+        # The runner reports the gate decision on stdout; capture it so the
+        # assertions can check what the user is actually told.
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            report = run(cfg, "add a subtract function",
+                         sink=lambda ev, payload: seen.append((ev, payload)))
+        return cfg, stub, seen, report, out.getvalue()
 
     # 1) APPROVE: task completes DONE and a NN-review.log exists.
-    cfg, stub, seen, report = one_case(["APPROVE\n- looks good"])
+    cfg, stub, seen, report, out = one_case(["APPROVE\n- looks good"])
     assert report.all_done and report.done[0].status.value == "done", report
     assert stub.review_calls == 1, stub.review_calls
+    assert "review: APPROVE" in out, out
+    assert "NO VERDICT" not in out, out
     logs = list(cfg.log_dir.glob("task*-*/[0-9][0-9]-review.log"))
     assert logs, f"expected a review log under {cfg.log_dir}, got: " \
                  f"{[str(p) for p in cfg.log_dir.rglob('*')]}"
     assert "APPROVE" in logs[0].read_text()
     steps = [p for n, p in seen if n == "step"]
     assert any(p["stage"] == "review" and p["ok"] for p in steps), steps
+    # The step event records the gate verdict, not just that the reviewer ran.
+    review_steps = [p for p in steps if p["stage"] == "review"]
+    assert review_steps[0]["verdict"] == "approve", review_steps
+    assert review_steps[0]["ok"] is True, review_steps
+    assert review_steps[0]["issues"] == ["looks good"], review_steps
     assert any(n == "agent_output" and p["stage"] == "review" for n, p in seen)
+    # The reviewer was given the evidence it needs to reject against: the
+    # pre-task baseline commit and the test stage's output.
+    assert stub.review_prompts, stub.review_calls
+    rp = stub.review_prompts[0]
+    base = rp.split("BASE COMMIT: ", 1)[1].splitlines()[0].strip()
+    assert re.fullmatch(r"[0-9a-f]{4,40}", base), rp
+    assert f"git diff {base}..HEAD" in rp, rp
+    assert "TEST RESULTS:" in rp and "MUST emit REJECT" in rp, rp
 
     # 2) REJECT then APPROVE: one fix iteration (iterations == 2), then DONE.
-    cfg, stub, seen, report = one_case([
+    cfg, stub, seen, report, out = one_case([
         "REJECT: subtract not added\n- missing subtract",
         "APPROVE",
     ])
@@ -507,8 +578,20 @@ def main_review() -> int:
     assert stub.review_calls == 2, stub.review_calls
     stages = [p["stage"] for n, p in seen if n == "step"]
     assert stages[:6] == ["implement", "test", "review", "fix", "test", "review"], stages
+    # Both review attempts are on record with the verdict they produced.
+    review_steps = [p for n, p in seen if n == "step" and p["stage"] == "review"]
+    assert [(p["ok"], p["verdict"]) for p in review_steps] == [(False, "reject"),
+                                                               (True, "approve")], review_steps
+    assert review_steps[0]["reason"] == "subtract not added", review_steps
+    assert review_steps[0]["issues"] == ["missing subtract"], review_steps
     # The fix loop was really invoked, citing the failed review stage.
     assert any("PROBLEM: review" in p for p in stub.fix_prompts), stub.fix_prompts
+    assert "review: REJECTED — subtract not added" in out, out
+    # The fix iteration is labelled after the stage that actually failed.
+    assert "fix (after review failure)" in out, out
+    # The rejection itself (not just the stage name) reaches the implementer.
+    assert any("REJECT: subtract not added" in p for p in stub.fix_prompts), \
+        stub.fix_prompts
 
     # Change still staged on the run branch after the review-driven fix.
     branches = subprocess.run(["git", "branch"], cwd=str(cfg.repo),
@@ -520,14 +603,176 @@ def main_review() -> int:
     sh(cfg.repo, "git", "checkout", "main")
 
     # 3) self_review=False: no review agent call, no review log.
-    cfg, stub, seen, report = one_case(["REJECT: should never be asked"],
-                                       self_review=False)
+    cfg, stub, seen, report, out = one_case(["REJECT: should never be asked"],
+                                            self_review=False)
     assert report.all_done, report
     assert stub.review_calls == 0, stub.review_calls
     assert not list(cfg.log_dir.glob("task*-*/[0-9][0-9]-review.log")), \
         "no review log may be written when self_review is False"
     stages = [p["stage"] for n, p in seen if n == "step"]
     assert "review" not in stages, stages
+    assert "review:" not in out, out
+
+    # 4) Verdict buried under prose and bullets: parse_verdict scans the whole
+    #    output, so the APPROVE still approves and nothing is re-run. This is
+    #    the review output the old first-line string match used to rubber-stamp
+    #    for the wrong reason (slop_churner/review.py).
+    cfg, stub, seen, report, out = one_case([
+        "All checks done. Summary of findings:\n\n"
+        "- Completeness ok\n"
+        "- APPROVE\n"
+    ])
+    assert report.all_done and report.done[0].status.value == "done", report
+    assert stub.review_calls == 1, stub.review_calls
+    assert report.done[0].iterations == 1, report.done[0].iterations
+    stages = [p["stage"] for n, p in seen if n == "step"]
+    assert stages == ["implement", "test", "review", "pr"], stages
+    assert "review: APPROVE" in out, out
+    assert "NO VERDICT" not in out and "REJECTED" not in out, out
+
+    # 5) REJECT buried under prose/markdown also reaches the fix loop.
+    cfg, stub, seen, report, out = one_case([
+        "All tests pass and the diff matches the task spec. Final checks are:\n"
+        "\n"
+        "- one nit\n"
+        "- **REJECT** — no test was added\n",
+        "APPROVE",
+    ])
+    assert report.all_done and report.done[0].status.value == "done", report
+    assert report.done[0].iterations == 2, report.done[0].iterations
+    assert stub.review_calls == 2, stub.review_calls
+    assert "review: REJECTED — no test was added" in out, out
+    assert any("PROBLEM: review" in p for p in stub.fix_prompts), stub.fix_prompts
+
+    # 6) No verdict token anywhere: fail closed. The reviewer ran fine (rc 0),
+    #    so this is a failed gate, not an infra skip: back through the fix loop,
+    #    with the next fix prompt saying that no verdict was emitted.
+    cfg, stub, seen, report, out = one_case([
+        "I inspected the diff; everything seems reasonable and matches the spec.",
+        "APPROVE",
+    ])
+    assert report.all_done and report.done[0].status.value == "done", report
+    assert stub.review_calls == 2, stub.review_calls
+    assert report.done[0].iterations == 2, report.done[0].iterations
+    stages = [p["stage"] for n, p in seen if n == "step"]
+    assert stages[:6] == ["implement", "test", "review", "fix", "test",
+                          "review"], stages
+    review_steps = [p for n, p in seen if n == "step" and p["stage"] == "review"]
+    assert review_steps[0]["ok"] is False and review_steps[0]["verdict"] == "reject", \
+        f"the gate failed, so the review step failed: {review_steps}"
+    assert review_steps[0]["reason"] == "reviewer emitted no APPROVE/REJECT verdict line", \
+        review_steps
+    assert review_steps[1]["verdict"] == "approve", review_steps
+    assert "review: NO VERDICT — reviewer emitted no " \
+           "APPROVE/REJECT line; re-running" in out, out
+    assert "review: APPROVE" in out, out
+    assert "fix (after review failure)" in out, out
+    fixes = [p for p in stub.fix_prompts if "PROBLEM: review" in p]
+    assert fixes, stub.fix_prompts
+    assert any("no APPROVE/REJECT verdict line" in p for p in fixes), fixes
+    assert any("everything seems reasonable" in p for p in fixes), \
+        "the reviewer's own output should reach the fix prompt"
+    log = fixes[0].split("LAST FAILURE LOG:", 1)[1].lstrip("\n")
+    assert log.startswith("review rejected: reviewer emitted no "
+                         "APPROVE/REJECT verdict line"), log
+
+    # 7) A reviewer that produced nothing at all is not a review: the stage
+    #    stays advisory (like an agent that cannot run) instead of looping.
+    cfg, stub, seen, report, out = one_case([""])
+    assert report.all_done and report.done[0].status.value == "done", report
+    assert stub.review_calls == 1, stub.review_calls
+    stages = [p["stage"] for n, p in seen if n == "step"]
+    assert stages == ["implement", "test", "review", "pr"], stages
+    assert "review: reviewer produced no output; skipping self-review" in out, out
+    assert "NO VERDICT" not in out and "REJECTED" not in out, out
+    skipped = [p for n, p in seen if n == "step" and p["stage"] == "review"][0]
+    assert (skipped["verdict"], skipped["ok"]) == ("skipped", True), skipped
+    assert skipped["reason"] == "reviewer produced no output", skipped
+
+    # 8) Reviewer unavailable (missing agent binary / timeout): unchanged
+    #    advisory path — print the skip and fall through to the PR stage.
+    cfg, stub, seen, report, out = one_case(["APPROVE"], infra=True)
+    assert report.all_done and report.done[0].status.value == "done", report
+    assert stub.review_calls == 1, stub.review_calls
+    assert report.done[0].iterations == 1, report.done[0].iterations
+    stages = [p["stage"] for n, p in seen if n == "step"]
+    assert stages == ["implement", "test", "review", "pr"], stages
+    assert "review: agent unavailable" in out, out
+    assert "skipping self-review" in out, out
+    assert "NO VERDICT" not in out and "REJECTED" not in out, out
+    assert not stub.fix_prompts, stub.fix_prompts
+    skipped = [p for n, p in seen if n == "step" and p["stage"] == "review"][0]
+    assert (skipped["verdict"], skipped["ok"]) == ("skipped", True), skipped
+    assert skipped["reason"].startswith("reviewer unavailable: sh: pi"), skipped
+
+    # 9) Still REJECTING on the last allowed iteration: the failure has to say
+    #    what the reviewer found. `stage=review` + the tail of a 4000-char review
+    #    transcript left the run report quoting one arbitrary final line of
+    #    prose, so a task that burned its last iteration on a rejection was
+    #    reported as a failure with no findings at all.
+    from slop_churner.state import State as _State
+    rejection = ("REJECT: acceptance criterion N not implemented\n"
+                 "- criterion N missing\n"
+                 "- no test for N")
+    cfg, stub, seen, report, out = one_case([rejection], max_iterations=2)
+    assert not report.all_done and len(report.failed) == 1, report
+    task = report.failed[0]
+    assert task.status.value == "failed" and task.iterations == 2, task.to_dict()
+    assert stub.review_calls == 2, stub.review_calls
+    stages = [p["stage"] for n, p in seen if n == "step"]
+    assert stages == ["implement", "test", "review", "fix", "test", "review"], stages
+
+    err = task.last_error or ""
+    assert err.startswith("review rejected (iteration 2/2): "
+                          "acceptance criterion N not implemented"), err
+    assert "- criterion N missing" in err and "- no test for N" in err, err
+    assert "--- reviewer output ---" in err, err
+    transcript = err.split("--- reviewer output ---", 1)[1]
+    assert "REJECT: acceptance criterion N not implemented" in transcript, transcript
+    assert len(err) <= 4000, len(err)
+    assert "stage=review" not in err, err
+
+    # The reviewer's findings reach the user live and in the run report.
+    assert out.count("review: REJECTED — acceptance criterion N not implemented") == 2, out
+    assert "    ✗ failed — review rejected" in out, out
+    assert "(see .slop-churner/logs)" not in out, out
+    lines = out.splitlines()
+    at = [i for i, l in enumerate(lines)
+          if l.startswith("    ✗ 1. Add a subtract function")
+          and l.endswith("— review rejected")]
+    assert at, out
+    assert lines[at[0] + 1:at[0] + 3] == ["        - criterion N missing",
+                                          "        - no test for N"], lines[at[0]:at[0] + 4]
+
+    # …and through state.json / the task_updated event the DB is built from.
+    updated = [p for n, p in seen if n == "task_updated"]
+    assert any((p.get("last_error") or "").startswith("review rejected (iteration 2/2)")
+               for p in updated), updated
+    state = _State.load(cfg.state_path)
+    assert state is not None and state.tasks[0].last_error == err, state.tasks[0]
+
+    # A rejected task keeps its worktree, findings and transcript inspectable.
+    wt = Path(task.worktree or "")
+    assert wt.is_dir(), f"failed task worktree must stay in place: {task.worktree}"
+    assert "def subtract" in (wt / "app.py").read_text(), (wt / "app.py").read_text()
+    review_logs = list(cfg.log_dir.glob("task*-*/[0-9][0-9]-review.log"))
+    assert len(review_logs) == 2, [str(p) for p in review_logs]
+
+    # 10) A long review transcript still fits the 4000-char cap without burying
+    #     the verdict: the header and bullets survive, the quoted output is the
+    #     part that gets trimmed.
+    long_review = ("REJECT: acceptance criterion Z not implemented\n"
+                   "- criterion Z missing\n\n"
+                   + "reviewer analysis of the diff\n" * 1200)
+    cfg, stub, seen, report, out = one_case([long_review], max_iterations=1)
+    assert not report.all_done and len(report.failed) == 1, report
+    err = report.failed[0].last_error or ""
+    assert err.startswith("review rejected (iteration 1/1): "
+                          "acceptance criterion Z not implemented"), err[:200]
+    assert "- criterion Z missing" in err, err[:400]
+    assert "--- reviewer output ---" in err, err[:400]
+    assert "...[truncated]..." in err, err[-400:]
+    assert len(err) <= 4000, len(err)
 
     print("\nSMOKE TEST (self-review) PASSED")
     return 0
@@ -535,7 +780,9 @@ def main_review() -> int:
 
 def main_state_review() -> int:
     """Status.REVIEW exists, is non-terminal, and Task round-trips it."""
-    from slop_churner.state import Status, Task, TERMINAL
+    import json
+
+    from slop_churner.state import State, Status, Task, TERMINAL
 
     assert Status.REVIEW.value == "review"
     assert Status.REVIEW not in TERMINAL, "REVIEW is a non-terminal status"
@@ -548,6 +795,14 @@ def main_state_review() -> int:
     assert t2.title == t.title and t2.description == t.description
     assert t2.iterations == 0 and t2.last_error is None
 
+    # The pre-task baseline round-trips through to_dict/from_dict, and a task
+    # written before the field existed still loads (with no baseline).
+    assert t.base_commit is None, "base_commit must default to None"
+    t.base_commit = "abc1234"
+    assert t.to_dict()["base_commit"] == "abc1234", t.to_dict()
+    assert Task.from_dict(t.to_dict()).base_commit == "abc1234"
+    assert Task.from_dict({k: v for k, v in d.items() if k != "base_commit"}).base_commit is None
+
     # Config: self_review defaults to True, can be turned off.
     tmp = Path(tempfile.mkdtemp(prefix="slop-churner-state-"))
     repo = tmp / "proj"
@@ -556,6 +811,20 @@ def main_state_review() -> int:
     assert Config(repo=repo, base_branch="main", agent_cmd="pi").self_review is True
     assert Config(repo=repo, base_branch="main", agent_cmd="pi",
                   self_review=False).self_review is False
+
+    # State.save/load keeps the baseline, and a state.json written before the
+    # key existed still loads.
+    st = State(prompt="p", base_branch="main", test_cmd="true", tasks=[t])
+    st.save(tmp / "state.json")
+    loaded = State.load(tmp / "state.json")
+    assert loaded is not None and loaded.tasks[0].base_commit == "abc1234", \
+        "state.json must round-trip base_commit"
+    raw = json.loads((tmp / "state.json").read_text())
+    raw["tasks"][0].pop("base_commit")
+    (tmp / "state.json").write_text(json.dumps(raw))
+    legacy = State.load(tmp / "state.json")
+    assert legacy is not None and legacy.tasks[0].base_commit is None, \
+        "an old state.json without base_commit must still load"
 
     print("\nSMOKE TEST (state/review) PASSED")
     return 0
