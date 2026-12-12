@@ -72,10 +72,13 @@ What happens:
    - **self-review** — a fresh agent inspects the diff against the task
      description (completeness, correctness, scope creep, leftover debug
 code) and must answer `APPROVE` or `REJECT: <reason>`. It's an *advisory*
-     gate: a `REJECT` feeds back into the fix loop like a failing test, and
-     if the reviewer agent is unavailable the stage is skipped rather than
-     blocking the run (disable entirely with `self_review = False` in
-     `slop_churner/config.py`).
+     gate: a `REJECT` feeds back into the fix loop like a failing test. The
+     verdict is parsed out of the whole review output
+     (`slop_churner/review.py`), so `**REJECT** — …` or an `- APPROVE` buried
+     under a paragraph still counts, while `approved`/`approval`/`rejected` in
+     ordinary prose does not; if the reviewer agent is unavailable the stage is
+     skipped rather than blocking the run (disable entirely with
+     `self_review = False` in `slop_churner/config.py`).
    - **PR** — commits and merges the branch into the staging branch
      (`slop-churner/run`, or `slop-churner/run-<id>` in the web UI). Best-effort push if a
      remote exists. **Your base branch is not touched yet.**

@@ -4,7 +4,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import events, gitutil, isolation, prompts
+from . import events, gitutil, isolation, prompts, review
 from .agent import run_agent
 from .config import Config
 from .errors import SlopChurnerError
@@ -218,16 +218,26 @@ def run_task(
                 # advisory, so a broken agent must not block the run.
                 print(f"    review: agent unavailable ({agent.output.splitlines()[0] if agent.output else 'infra failure'}); skipping self-review", flush=True)
             else:
-                first_line = next((ln.strip() for ln in agent.output.splitlines()
-                                   if ln.strip()), "")
-                if first_line.lower().startswith("reject"):
-                    print(f"    review: REJECTED — {first_line}", flush=True)
+                # The gate is a parsed verdict, not a match on the first line:
+                # reviewers put APPROVE/REJECT behind prose, bullets and markdown
+                # wrappers (see slop_churner/review.py).
+                verdict = review.parse_verdict(agent.output)
+                if verdict.verdict_found and not verdict.approved:
+                    print(f"    review: REJECTED — {verdict.reason}", flush=True)
                     last_error = agent.output
                     last_stage = "review"
                     if attempt >= cfg.max_iterations:
                         break
                     continue
-                print(f"    review: {first_line or '(no verdict line)'} → proceeding", flush=True)
+                if verdict.verdict_found:
+                    noted = (f" ({len(verdict.issues)} issue(s) noted)"
+                             if verdict.issues else "")
+                    print(f"    review: APPROVE{noted} → proceeding", flush=True)
+                else:
+                    # Nothing in the output states a verdict. The stage stays
+                    # advisory, but the absence is reported instead of quietly
+                    # treated as an approval.
+                    print("    review: (no verdict line) → proceeding", flush=True)
 
         # 3) PR (local merge) ------------------------------------------------
         task.mark(Status.PR)
