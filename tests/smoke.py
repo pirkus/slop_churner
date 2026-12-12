@@ -512,15 +512,22 @@ def main_review() -> int:
     the gate's decision — so history can tell a rejected review from an
     approved one (see `steps.verdict` in slop_churner/store.py and
     tests/review_db_test.py).
+
+    A review that is still rejecting when the iteration budget runs out is a
+    reportable failure, not just a stage name: `task.last_error` leads with
+    `review rejected (iteration i/N): <reason>` plus the reviewer's bullets, and
+    the run report / CLI failure line say `review rejected` with the findings
+    underneath (see `runner._review_rejection_error`).
     """
 
-    def one_case(verdicts, self_review=True, infra=False):
+    def one_case(verdicts, self_review=True, infra=False, max_iterations=3):
         tmp = Path(tempfile.mkdtemp(prefix="slop-churner-smoke-review-"))
         repo = tmp / "proj"
         repo.mkdir()
         make_repo(repo)
         cfg = Config(repo=repo, base_branch="main", agent_cmd="pi",
-                     max_iterations=3, test_cmd="true", self_review=self_review)
+                     max_iterations=max_iterations, test_cmd="true",
+                     self_review=self_review)
         stub = ReviewStub(verdicts, infra=infra)
         planner.run_agent = stub
         runner.run_agent = stub
@@ -697,6 +704,75 @@ def main_review() -> int:
     skipped = [p for n, p in seen if n == "step" and p["stage"] == "review"][0]
     assert (skipped["verdict"], skipped["ok"]) == ("skipped", True), skipped
     assert skipped["reason"].startswith("reviewer unavailable: sh: pi"), skipped
+
+    # 9) Still REJECTING on the last allowed iteration: the failure has to say
+    #    what the reviewer found. `stage=review` + the tail of a 4000-char review
+    #    transcript left the run report quoting one arbitrary final line of
+    #    prose, so a task that burned its last iteration on a rejection was
+    #    reported as a failure with no findings at all.
+    from slop_churner.state import State as _State
+    rejection = ("REJECT: acceptance criterion N not implemented\n"
+                 "- criterion N missing\n"
+                 "- no test for N")
+    cfg, stub, seen, report, out = one_case([rejection], max_iterations=2)
+    assert not report.all_done and len(report.failed) == 1, report
+    task = report.failed[0]
+    assert task.status.value == "failed" and task.iterations == 2, task.to_dict()
+    assert stub.review_calls == 2, stub.review_calls
+    stages = [p["stage"] for n, p in seen if n == "step"]
+    assert stages == ["implement", "test", "review", "fix", "test", "review"], stages
+
+    err = task.last_error or ""
+    assert err.startswith("review rejected (iteration 2/2): "
+                          "acceptance criterion N not implemented"), err
+    assert "- criterion N missing" in err and "- no test for N" in err, err
+    assert "--- reviewer output ---" in err, err
+    transcript = err.split("--- reviewer output ---", 1)[1]
+    assert "REJECT: acceptance criterion N not implemented" in transcript, transcript
+    assert len(err) <= 4000, len(err)
+    assert "stage=review" not in err, err
+
+    # The reviewer's findings reach the user live and in the run report.
+    assert out.count("review: REJECTED — acceptance criterion N not implemented") == 2, out
+    assert "    ✗ failed — review rejected" in out, out
+    assert "(see .slop-churner/logs)" not in out, out
+    lines = out.splitlines()
+    at = [i for i, l in enumerate(lines)
+          if l.startswith("    ✗ 1. Add a subtract function")
+          and l.endswith("— review rejected")]
+    assert at, out
+    assert lines[at[0] + 1:at[0] + 3] == ["        - criterion N missing",
+                                          "        - no test for N"], lines[at[0]:at[0] + 4]
+
+    # …and through state.json / the task_updated event the DB is built from.
+    updated = [p for n, p in seen if n == "task_updated"]
+    assert any((p.get("last_error") or "").startswith("review rejected (iteration 2/2)")
+               for p in updated), updated
+    state = _State.load(cfg.state_path)
+    assert state is not None and state.tasks[0].last_error == err, state.tasks[0]
+
+    # A rejected task keeps its worktree, findings and transcript inspectable.
+    wt = Path(task.worktree or "")
+    assert wt.is_dir(), f"failed task worktree must stay in place: {task.worktree}"
+    assert "def subtract" in (wt / "app.py").read_text(), (wt / "app.py").read_text()
+    review_logs = list(cfg.log_dir.glob("task*-*/[0-9][0-9]-review.log"))
+    assert len(review_logs) == 2, [str(p) for p in review_logs]
+
+    # 10) A long review transcript still fits the 4000-char cap without burying
+    #     the verdict: the header and bullets survive, the quoted output is the
+    #     part that gets trimmed.
+    long_review = ("REJECT: acceptance criterion Z not implemented\n"
+                   "- criterion Z missing\n\n"
+                   + "reviewer analysis of the diff\n" * 1200)
+    cfg, stub, seen, report, out = one_case([long_review], max_iterations=1)
+    assert not report.all_done and len(report.failed) == 1, report
+    err = report.failed[0].last_error or ""
+    assert err.startswith("review rejected (iteration 1/1): "
+                          "acceptance criterion Z not implemented"), err[:200]
+    assert "- criterion Z missing" in err, err[:400]
+    assert "--- reviewer output ---" in err, err[:400]
+    assert "...[truncated]..." in err, err[-400:]
+    assert len(err) <= 4000, len(err)
 
     print("\nSMOKE TEST (self-review) PASSED")
     return 0

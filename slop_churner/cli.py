@@ -107,8 +107,13 @@ def cmd_status(args: argparse.Namespace) -> int:
     for t in state.tasks:
         extra = ""
         if t.status == Status.FAILED and t.last_error:
-            last = t.last_error.strip().splitlines()
-            extra = "  " + (last[-1] if last else "")
+            rejection = engine._review_rejection(t.last_error)
+            if rejection is not None:
+                # What the reviewer found, not the tail of its transcript.
+                extra = "  review rejected: " + rejection[0].partition(": ")[2]
+            else:
+                last = t.last_error.strip().splitlines()
+                extra = "  " + (last[-1] if last else "")
         print(f"  [{t.status.value:12}] {t.id}. {t.title}  (iter {t.iterations}){extra}")
     return 0 if not state.failed() else 1
 

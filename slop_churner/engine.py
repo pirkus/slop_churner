@@ -271,6 +271,36 @@ def _open_pr(cfg: Config, state: State, emit: events.Sink) -> str:
     return result.url
 
 
+def _review_rejection(last_error: str | None) -> tuple[str, list[str]] | None:
+    """Read a failed task's review rejection back out of its `last_error`.
+
+    `runner` writes a review-gate failure as a header line plus the reviewer's
+    own bullets, followed by the raw transcript under
+    `runner.REVIEW_OUTPUT_SEP` (see `runner._review_rejection_error`), with the
+    "(no changes were ever committed)" warning kept in front of it when that is
+    also true. Returns ``(header, issues)`` for that block and ``None`` for every
+    other kind of failure, so those keep their existing reporting.
+    """
+    lines = (last_error or "").strip().splitlines()
+    header_at = None
+    for index, line in enumerate(lines):
+        if line.strip() == runner.REVIEW_OUTPUT_SEP:
+            break
+        if line.startswith("review rejected"):
+            header_at = index
+            break
+    if header_at is None:
+        return None
+    issues: list[str] = []
+    for line in lines[header_at + 1:]:
+        stripped = line.strip()
+        if stripped == runner.REVIEW_OUTPUT_SEP:
+            break
+        if stripped.startswith("- "):
+            issues.append(stripped)
+    return lines[header_at], issues
+
+
 def _run_one(cfg: Config, state: State, task: Task, *, dry_run: bool, emit: events.Sink) -> None:
     print(f"\n  task {task.id}: {task.title}")
     try:
@@ -290,6 +320,11 @@ def _run_one(cfg: Config, state: State, task: Task, *, dry_run: bool, emit: even
         print(f"    ✗ failed — {task.last_error.splitlines()[-1]}", flush=True)
         return
     icon = {"done": "✓", "failed": "✗"}.get(task.status.value, "·")
+    if task.status == Status.FAILED and _review_rejection(task.last_error) is not None:
+        # Name the gate that stopped the task instead of the log-location
+        # boilerplate: the reviewer's findings follow in the run report.
+        print(f"    {icon} {task.status.value} — review rejected", flush=True)
+        return
     suffix = "  (see .slop-churner/logs)" if task.status == Status.FAILED else ""
     print(f"    {icon} {task.status.value}{suffix}")
 
@@ -310,6 +345,14 @@ def _print_report(report: RunReport) -> None:
         print(f"    ✓ {t.id}. {t.title}")
     print(f"  failed : {len(report.failed)}")
     for t in report.failed:
+        rejection = _review_rejection(t.last_error)
+        if rejection is not None:
+            # A rejected review is worth more than its last line: quote the
+            # verdict and what the reviewer said was missing.
+            print(f"    ✗ {t.id}. {t.title} — review rejected")
+            for issue in rejection[1][:3]:
+                print(f"        {issue}")
+            continue
         tail = (t.last_error or "").strip().splitlines()
         last = tail[-1] if tail else ""
         print(f"    ✗ {t.id}. {t.title}   {('— ' + last) if last else ''}")

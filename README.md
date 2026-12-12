@@ -83,7 +83,11 @@ code) and must answer `APPROVE` or `REJECT: <reason>`. It is handed real
      under a paragraph still counts, while `approved`/`approval`/`rejected` in
      ordinary prose does not — and a review that speaks without ever stating a
      verdict token fails the gate (`review: NO VERDICT`) instead of being
-     rubber-stamped as an approval. If the reviewer agent is unavailable, or it
+     rubber-stamped as an approval. A review that is still rejecting when the
+     iteration budget runs out fails the task with a report that leads with
+     `review rejected (iteration i/N): <reason>` plus the reviewer's own bullets,
+     so the run report says *what was missing* instead of quoting the tail of the
+     review's prose. If the reviewer agent is unavailable, or it
      ran but produced nothing at all, the stage is skipped rather than blocking
      the run (disable entirely with `self_review = False` in
      `slop_churner/config.py`).
@@ -333,7 +337,13 @@ acceptance; they do not affect local task execution.
   is treated as a rejection. The decision itself is part of the step record
   (`ok` is the gate's verdict, `verdict` names it), not just the console line.
 - **Failures are inspectable, not destructive.** A failed task's worktree is
-  left in place and its last error is recorded in `state.json`.
+  left in place and its last error is recorded in `state.json`. When the failure
+  is a review gate that never relented, that last error leads with
+  `review rejected (iteration i/N): <reason>`, the reviewer's findings, and the
+  full review output under a `--- reviewer output ---` separator (capped at
+  4000 chars) — which is what the run report prints (`✗ … — review rejected`
+  with up to three findings under it) and what `slop-churner status` shows for
+  that task.
 
 ## Limitations / TODO
 
@@ -352,5 +362,6 @@ python3 tests/smoke.py        # offline end-to-end test (agent is stubbed)
 python3 tests/web_smoke.py    # web API + store end-to-end test (agent stubbed)
 python3 tests/retry_test.py   # offline retry/failure-handling test (dirty base, auto-stash, retry-failed reset)
 python3 tests/review_db_test.py  # review verdict in the steps DB (event -> DB -> API, migration)
+python3 tests/review_report_test.py  # final-iteration review rejection: reported findings
 python3 tests/store_test.py   # store archive support + schema migrations
 ```

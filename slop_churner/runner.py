@@ -18,6 +18,13 @@ class StageResult:
     returncode: int
 
 
+#: A failed task's `last_error` is capped at this many characters.
+LAST_ERROR_LIMIT = 4000
+
+#: Marks where the reviewer's raw output starts inside a review rejection block.
+REVIEW_OUTPUT_SEP = "--- reviewer output ---"
+
+
 def _log(cfg: Config, task: Task, stage: str, text: str) -> Path:
     safe = gitutil.slugify(task.title)
     path = cfg.log_dir / f"task{task.id:02d}-{safe}" / f"{task.iterations:02d}-{stage}.log"
@@ -127,6 +134,9 @@ def run_task(
     committed_any = False
     last_error = ""
     last_stage = "implement"
+    # The reviewer's own words from the last review that ran: the exhausted-loop
+    # report parses the verdict out of them instead of quoting prose.
+    last_review_output = ""
 
     for attempt in range(1, cfg.max_iterations + 1):
         task.iterations = attempt
@@ -244,6 +254,7 @@ def run_task(
                 # The gate is a parsed verdict, not a first-line string match:
                 # real reviewers bury APPROVE/REJECT under prose, bullets and
                 # markdown wrappers (slop_churner/review.py).
+                last_review_output = agent.output
                 verdict = review.parse_verdict(agent.output)
                 if not verdict.verdict_found:
                     # Fail closed: a review that states no verdict is not an
@@ -311,12 +322,49 @@ def run_task(
 
     # Exhausted iterations.
     task.status = Status.FAILED
-    task.last_error = f"stage={last_stage}\n{last_error}"[-4000:]
+    if last_stage == "review" and last_review_output.strip():
+        # A review gate that never relented: `stage=review` plus the tail of a
+        # 4000-char review output left the run report quoting an arbitrary final
+        # line of prose, so nothing told the user *what the reviewer found
+        # missing*. Lead with the verdict and the reviewer's own bullets.
+        task.last_error = _review_rejection_error(cfg, task, last_review_output)
+    else:
+        task.last_error = f"stage={last_stage}\n{last_error}"[-LAST_ERROR_LIMIT:]
     if not committed_any:
         task.last_error = "(no changes were ever committed)\n" + (task.last_error or "")
     # Leave the worktree in place for inspection on failure.
     _save(state, cfg)
     emit_task()
+
+
+def _review_rejection_error(cfg: Config, task: Task, review_output: str) -> str:
+    """Failed-task report for a review gate that rejected on the last iteration.
+
+    Header first (`review rejected (iteration i/N): <reason>`), then the
+    reviewer's bulleted findings — the same ones `parse_verdict` hands to the fix
+    loop — then the full review output under ``REVIEW_OUTPUT_SEP``. The cap keeps
+    the header and findings and trims the quoted output, so a rejection is
+    readable in `state.json`, the run report and `slop-churner tasks`.
+    """
+    verdict = review.parse_verdict(review_output)
+    reason = (verdict.reason if verdict.verdict_found
+              else "reviewer emitted no APPROVE/REJECT verdict line")
+    header = (f"review rejected (iteration {task.iterations}/{cfg.max_iterations}): "
+              f"{reason}")
+    head = "\n".join([header, *[f"- {issue}" for issue in verdict.issues],
+                      REVIEW_OUTPUT_SEP])
+    if len(head) >= LAST_ERROR_LIMIT:
+        # The findings alone fill the report; the full transcript is in the log.
+        return head[:LAST_ERROR_LIMIT]
+
+    quoted = review_output.strip()
+    room = LAST_ERROR_LIMIT - len(head) - 1
+    if len(quoted) > room:
+        # Newest part kept, findings untouched.
+        marker = "...[truncated]...\n"
+        keep = max(room - len(marker), 0)
+        quoted = marker + (quoted[-keep:] if keep else "")
+    return f"{head}\n{quoted}"[:LAST_ERROR_LIMIT]
 
 
 def _base_prep_error(cfg: Config, exc: Exception) -> str:

@@ -368,6 +368,10 @@ def test_runner_gate_calls_parse_verdict() -> None:
     # Both failed-gate paths (rejected / no verdict) hand the task to the fix
     # loop with review as the failed stage.
     assert src.count('last_stage = "review"') == 2, src
+    # A review still rejecting on the last iteration reports its findings instead
+    # of `stage=review` plus the tail of the raw output (review_report_test.py).
+    assert "_review_rejection_error(cfg, task, last_review_output)" in src, src
+    assert 'REVIEW_OUTPUT_SEP' in inspect.getsource(runner), src
 
 
 def test_review_prompt_still_demands_a_verdict_line() -> None:
