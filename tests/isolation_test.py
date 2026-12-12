@@ -1292,8 +1292,16 @@ def test_engine_skips_validation_on_a_dry_run(tmp: Path, monkeypatch,
 def test_engine_does_not_validate_firecracker_in_none_mode(tmp: Path, monkeypatch) -> None:
     cfg = isolated_config(tmp, mode="none")
     fake = install_fake_isolation(monkeypatch, responder=_implementer_and_tests())
-    monkeypatch.setattr(runner, "run_agent",
-                        lambda *a, **k: AgentResult(True, "implemented", 0, 0.1))
+
+    def stub_agent(cfg_, prompt, **kw):
+        # The gate parses the reviewer's verdict (slop_churner/review.py), so the
+        # stub has to answer the self-review stage with an actual verdict line;
+        # what this test cares about is the isolation validation, not the review.
+        if "self-review stage" in prompt:
+            return AgentResult(True, "APPROVE\n- looks complete", 0, 0.1)
+        return AgentResult(True, "implemented", 0, 0.1)
+
+    monkeypatch.setattr(runner, "run_agent", stub_agent)
     plan = planner.Plan(test_cmd="pytest -q",
                         tasks=[planner.Task(id=1, title="t", description="d")])
 

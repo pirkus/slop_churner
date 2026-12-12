@@ -1,37 +1,51 @@
 """Parse the self-review agent's APPROVE / REJECT verdict.
 
 The review stage is a gate: ``runner`` feeds a rejection back into the fix loop
-exactly like a failing test. The agent is asked for one line that is either
-``APPROVE`` or ``REJECT: <reason>``, but in practice it often writes prose
+exactly like a failing test. The agent is asked for a verdict line first
+(``APPROVE`` or ``REJECT: <reason>``), but in practice it often writes prose
 first ("All tests pass and the diff matches the task spec. Final checks
-confirm:") and puts the verdict deeper in the body, wrapped in markdown.
+confirm:") and puts the verdict deeper in the body, wrapped in markdown. That
+is why ``runner.run_task`` runs the whole output through ``parse_verdict``
+instead of matching the first line.
 
-``parse_verdict`` scans the output line by line and decides on the FIRST line
-that carries an explicit verdict token:
+Matching rules — deliberately simple, no wording heuristics:
 
-* the token is the bare word ``approve`` or ``reject``, matched case-insensitively
-  on word boundaries, so ``approved``, ``approval`` and ``rejected`` inside
-  ordinary sentences ("This looks good and is fully approved.") are *not*
-  verdicts;
-* markdown decoration is removed before matching — leading bullets (``-``,
-  ``*``, ``+``, ``•``), blockquotes (``>``), headings, whole-line ``**emphasis**``
-  / backtick wrappers and prefixes such as ``Verdict:`` — so ``- APPROVE``,
-  ``**REJECT** — reason`` and ``Verdict: REJECT`` all parse;
-* lines inside fenced code blocks (``` / ~~~) are never verdicts: a reviewer
-  quoting the prompt or pasting a diff is not pronouncing one.
+* The scan is line by line, in order, and decides on the FIRST line that
+  contains an explicit verdict token. Nothing later in the output changes the
+  answer.
+* A token is the bare word ``approve`` or ``reject``, matched case-insensitively
+  on word boundaries. Inflected words inside ordinary sentences — ``approved``,
+  ``approval``, ``approves``, ``rejected``, ``rejects`` — are NOT verdicts, so
+  "This looks good and is fully approved." yields no verdict at all.
+* A token counts wherever it sits on its line, with markdown decoration
+  stripped first: leading bullets (``-``, ``*``, ``•``), ordered-list markers,
+  blockquotes (``>``), ``#`` headings, whole-line ``**emphasis**`` / backtick
+  wrappers, and prefixes such as ``Verdict:`` / ``Final decision:``. So
+  ``APPROVE``, ``approve``, ``**APPROVE**``, ``APPROVE:``, ``Verdict: REJECT``,
+  ``I reject this``, ``- APPROVE``, ``> REJECT: reason`` and ``### APPROVE``
+  all parse.
+* When a line carries more than one token the leftmost one decides. Guessing
+  at negations ("I do not approve") or at recitations of the reply format
+  ("either APPROVE or REJECT") means deciding what the reviewer *meant*, which
+  is guesswork in both directions; the prompt, not the parser, is where that is
+  controlled. What the parser guarantees is that a token is matched exactly
+  (word boundaries, no inflections) and that a review which speaks without
+  stating a verdict yields ``verdict_found=False`` — which ``runner`` treats as
+  a failed gate rather than an approval. (A reviewer that produced *no* output
+  is not a review at all: ``runner`` skips the stage there, as it does when the
+  agent cannot run.)
 
 ``reason`` is whatever follows the token on that line, trimmed of leading
 punctuation. A rejection that states no reason falls back to the first
-following bullet, else ``NO_REASON``. ``issues`` collects the bullet lines that
-follow the verdict, de-dented.
+following bullet, else ``NO_REASON``. ``issues`` collects the bullet lines
+(``- ``, ``* ``, ``• ``) after the verdict line, de-dented.
 
-When no token appears anywhere the result is ``verdict_found=False`` and
-``approved=False``: an unreadable review is not an approval, and callers can
-tell it apart from a real one. ``runner`` keeps the stage advisory (it proceeds
-and prints ``(no verdict line)``) exactly as it did before this module existed,
-while a parsed REJECT — wherever it appears, however wrapped — fails the stage.
+When no line carries a token the result is ``verdict_found=False`` and
+``approved=False``: an unreadable review is not an approval, and the caller can
+tell the two apart.
 
-Pure string handling: no imports from ``runner``/``engine``, no git, no I/O.
+Pure string handling: imports nothing but ``re``/``dataclasses`` — no
+``runner``/``engine``, no git, no I/O.
 """
 from __future__ import annotations
 
@@ -46,21 +60,16 @@ REJECT = "reject"
 NO_REASON = "(no reason given)"
 
 # The bare verbs only, on word boundaries: "approved", "approval", "approves",
-# "rejected" and friends are prose, not verdicts. The boundary also lets
-# `**APPROVE**` and `REJECT:` match without unwrapping them first.
+# "rejected", "rejects" and friends are prose, not verdicts. The boundary also
+# lets `**APPROVE**` and `REJECT:` match without unwrapping them first.
 _VERDICT_RE = re.compile(r"\b(approve|reject)\b", re.IGNORECASE)
 
-# ``` / ~~~ fences: their content is quoted text, never the reviewer's verdict.
-_FENCE_RE = re.compile(r"^\s*(?:```|~~~)")
-
-# A markdown bullet line. The required whitespace after the marker keeps
-# "**bold**" and "++ b/file" from looking like a list item.
-_BULLET_RE = re.compile(r"^(?:[-*+\u2022])\s+")
-
-# Line decoration stripped before verdict matching.
+# Markdown decoration stripped before a line is matched / its reason is read.
+# The required whitespace after a list marker keeps "**bold**" and "++ b/file"
+# from looking like a list item.
 _QUOTE_RE = re.compile(r"^>+\s?")
 _HEADING_RE = re.compile(r"^#{1,6}\s+")
-_LIST_MARKER_RE = re.compile(r"^(?:[-*+\u2022]|\d+[.)])\s+")
+_LIST_MARKER_RE = re.compile(r"^(?:[-*\u2022]|\d+[.)])\s+")
 _EMPHASIS_RE = re.compile(r"^(?:\*\*|__)(.+)(?:\*\*|__)$", re.DOTALL)
 
 # "Verdict:", "Final decision=", "The answer:" and friends in front of a verdict.
@@ -69,6 +78,11 @@ _PREFIX_RE = re.compile(
     r"(?:verdict|decision|review|assessment|conclusion|result|answer)\s*[:=]\s*",
     re.IGNORECASE,
 )
+
+# Bullet markers that make an ``issues`` entry: exactly the ones a reviewer is
+# asked to use. Keeping `+` out stops diff context and "+ one more thing"
+# prose lines from being reported as issues.
+_BULLET_RE = re.compile(r"^(?:[-*\u2022])\s+")
 
 # Separators between the verdict token and its reason (":", "—", "**", "`", …).
 _LEADING_SEP_RE = re.compile(r"^[\s:;,.=~\-–—*/#`\[\]()]+")
@@ -85,7 +99,7 @@ class ReviewVerdict:
     verdict_found: bool = False
 
 
-def _strip_wrappers(text: str) -> str:
+def _strip_decoration(text: str) -> str:
     """Remove markdown bullets, quotes, headings, whole-line emphasis/code wrappers.
 
     Applied repeatedly so nested decoration ("> - **APPROVE**") collapses to the
@@ -106,49 +120,37 @@ def _strip_wrappers(text: str) -> str:
 
 
 def _verdict_on_line(line: str) -> tuple[str, str] | None:
-    """Return ``(keyword, reason)`` if this line carries a verdict token, else None.
+    """Return ``(keyword, reason)`` if this line carries a verdict token.
 
-    ``reason`` is the rest of the line after the token; the leftmost token wins
-    when a line somehow carries both.
+    ``None`` when it does not. The leftmost token on the line is the verdict and
+    the rest of the line is its reason.
     """
-    cleaned = _PREFIX_RE.sub("", _strip_wrappers(line), count=1)
+    cleaned = _PREFIX_RE.sub("", _strip_decoration(line), count=1)
     match = _VERDICT_RE.search(cleaned)
     if match is None:
         return None
-    keyword = match.group(1).lower()
     reason = _TRAILING_SEP_RE.sub("", _LEADING_SEP_RE.sub("", cleaned[match.end():]))
-    return keyword, reason.strip()
+    return match.group(1).lower(), reason.strip()
 
 
-def _content_lines(lines: list[str], start: int) -> list[tuple[int, str]]:
-    """``(index, text)`` of the non-empty, non-fenced lines in ``lines[start:]``.
-
-    A ``` / ~~~ fence and everything inside it is skipped: quoted code is the
-    reviewer quoting something, not the reviewer deciding something.
-    """
+def _non_empty_lines(lines: list[str], start: int) -> list[tuple[int, str]]:
+    """``(index, text)`` of the non-empty lines in ``lines[start:]``, in order."""
     out: list[tuple[int, str]] = []
-    in_fence = False
     for index in range(start, len(lines)):
         stripped = lines[index].strip()
-        if not stripped:
-            continue
-        if _FENCE_RE.match(stripped):
-            in_fence = not in_fence
-            continue
-        if in_fence:
-            continue
-        out.append((index, stripped))
+        if stripped:
+            out.append((index, stripped))
     return out
 
 
 def _issues_after(lines: list[str], verdict_at: int) -> list[str]:
     """Bullet lines after the verdict line, de-dented and decoration-free."""
     issues: list[str] = []
-    for _, stripped in _content_lines(lines, verdict_at + 1):
+    for _, stripped in _non_empty_lines(lines, verdict_at + 1):
         marker = _BULLET_RE.match(stripped)
         if marker is None:
             continue
-        item = _strip_wrappers(stripped[marker.end():])
+        item = _strip_decoration(stripped[marker.end():])
         if item:
             issues.append(item)
     return issues
@@ -157,8 +159,9 @@ def _issues_after(lines: list[str], verdict_at: int) -> list[str]:
 def parse_verdict(text: str) -> ReviewVerdict:
     """Parse a review agent's output into an explicit verdict.
 
-    Returns ``verdict_found=False`` (and ``approved=False``) when no line states
-    APPROVE or REJECT, so the caller can tell "approved" from "unreadable".
+    Returns ``verdict_found=False`` (and ``approved=False``) when no line carries
+    an APPROVE/REJECT token, so the caller can tell "approved" from "unreadable"
+    rather than silently treating an unreadable review as a pass.
     """
     if not text:
         return ReviewVerdict(approved=False, reason="", issues=[], verdict_found=False)
@@ -168,7 +171,7 @@ def parse_verdict(text: str) -> ReviewVerdict:
     approved = False
     reason = ""
     verdict_at: int | None = None
-    for index, stripped in _content_lines(lines, 0):
+    for index, stripped in _non_empty_lines(lines, 0):
         found = _verdict_on_line(stripped)
         if found is None:
             continue

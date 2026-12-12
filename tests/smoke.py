@@ -467,7 +467,13 @@ class ReviewStub:
 
 def main_review() -> int:
     """Self-review stage: APPROVE -> DONE + review log; REJECT then APPROVE
-    -> fix iteration; self_review=False -> no review call, no review log."""
+    -> fix iteration; self_review=False -> no review call, no review log.
+
+    Also covers the gate going through slop_churner.review.parse_verdict: a
+    verdict buried under prose still approves, a buried REJECT still fails the
+    stage, and a review that speaks with no verdict token at all re-runs
+    instead of rubber-stamping (a reviewer that produced no output at all stays
+    advisory, like an agent that cannot run)."""
 
     def one_case(verdicts, self_review=True):
         tmp = Path(tempfile.mkdtemp(prefix="slop-churner-smoke-review-"))
@@ -528,6 +534,55 @@ def main_review() -> int:
         "no review log may be written when self_review is False"
     stages = [p["stage"] for n, p in seen if n == "step"]
     assert "review" not in stages, stages
+
+    # 4) Verdict buried under prose (the review-stage output that the old
+    #    first-line string match rubber-stamped): still an APPROVE, parsed out
+    #    of the whole output by slop_churner/review.py.
+    cfg, stub, seen, report = one_case([
+        "All checks done. Summary of findings:\n\n"
+        "- Completeness: subtract() added\n"
+        "- APPROVE\n"
+    ])
+    assert report.all_done and report.done[0].status.value == "done", report
+    assert stub.review_calls == 1, stub.review_calls
+    stages = [p["stage"] for n, p in seen if n == "step"]
+    assert stages[:4] == ["implement", "test", "review", "pr"], stages
+
+    # 5) REJECT buried under prose/markdown also reaches the fix loop.
+    cfg, stub, seen, report = one_case([
+        "All tests pass and the diff matches the task spec. Final checks are:\n"
+        "\n"
+        "- one nit\n"
+        "- **REJECT** — no test was added\n",
+        "APPROVE",
+    ])
+    assert report.all_done and report.done[0].status.value == "done", report
+    assert report.done[0].iterations == 2, report.done[0].iterations
+    assert stub.review_calls == 2, stub.review_calls
+    assert any("PROBLEM: review" in p for p in stub.fix_prompts), stub.fix_prompts
+
+    # 6) No verdict token anywhere: fail closed, re-run the review rather than
+    #    approving an unreadable review.
+    cfg, stub, seen, report = one_case([
+        "I inspected the diff; everything seems reasonable and matches the spec.",
+        "APPROVE",
+    ])
+    assert report.all_done and report.done[0].status.value == "done", report
+    assert stub.review_calls == 2, stub.review_calls
+    assert report.done[0].iterations == 2, report.done[0].iterations
+    stages = [p["stage"] for n, p in seen if n == "step"]
+    assert stages[:6] == ["implement", "test", "review", "fix", "test",
+                          "review"], stages
+    assert any("PROBLEM: review" in p and "no APPROVE/REJECT verdict line" in p
+               for p in stub.fix_prompts), stub.fix_prompts
+
+    # 7) A reviewer that produced nothing at all is not a review: the stage
+    #    stays advisory (like an agent that cannot run) instead of looping.
+    cfg, stub, seen, report = one_case([""])
+    assert report.all_done and report.done[0].status.value == "done", report
+    assert stub.review_calls == 1, stub.review_calls
+    stages = [p["stage"] for n, p in seen if n == "step"]
+    assert stages[:4] == ["implement", "test", "review", "pr"], stages
 
     print("\nSMOKE TEST (self-review) PASSED")
     return 0

@@ -217,27 +217,40 @@ def run_task(
                 # Hard infra failure (missing binary / timeout): review is
                 # advisory, so a broken agent must not block the run.
                 print(f"    review: agent unavailable ({agent.output.splitlines()[0] if agent.output else 'infra failure'}); skipping self-review", flush=True)
+            elif not agent.output.strip():
+                # The agent ran but produced nothing to read: that is the same
+                # advisory category as an unavailable reviewer — there is no
+                # review to gate on, as opposed to a review that declined to
+                # state a verdict (handled below).
+                print("    review: reviewer produced no output; skipping self-review",
+                      flush=True)
             else:
-                # The gate is a parsed verdict, not a match on the first line:
-                # reviewers put APPROVE/REJECT behind prose, bullets and markdown
-                # wrappers (see slop_churner/review.py).
+                # The gate is a parsed verdict, not a first-line string match:
+                # real reviewers bury APPROVE/REJECT under prose, bullets and
+                # markdown wrappers (slop_churner/review.py).
                 verdict = review.parse_verdict(agent.output)
-                if verdict.verdict_found and not verdict.approved:
+                if not verdict.verdict_found:
+                    # Fail closed: a review that states no verdict is not an
+                    # approval, so it re-runs like any other failed gate.
+                    print("    review: NO VERDICT — reviewer emitted no "
+                          "APPROVE/REJECT line; re-running", flush=True)
+                    last_error = ("review rejected: reviewer emitted no "
+                                  "APPROVE/REJECT verdict line\n\n"
+                                  f"{agent.output}")
+                    last_stage = "review"
+                    if attempt >= cfg.max_iterations:
+                        break
+                    continue
+                if not verdict.approved:
                     print(f"    review: REJECTED — {verdict.reason}", flush=True)
                     last_error = agent.output
                     last_stage = "review"
                     if attempt >= cfg.max_iterations:
                         break
                     continue
-                if verdict.verdict_found:
-                    noted = (f" ({len(verdict.issues)} issue(s) noted)"
-                             if verdict.issues else "")
-                    print(f"    review: APPROVE{noted} → proceeding", flush=True)
-                else:
-                    # Nothing in the output states a verdict. The stage stays
-                    # advisory, but the absence is reported instead of quietly
-                    # treated as an approval.
-                    print("    review: (no verdict line) → proceeding", flush=True)
+                noted = (f" ({len(verdict.issues)} issue(s) noted)"
+                         if verdict.issues else "")
+                print(f"    review: APPROVE{noted} → proceeding", flush=True)
 
         # 3) PR (local merge) ------------------------------------------------
         task.mark(Status.PR)
