@@ -43,6 +43,14 @@ def current_branch(cwd: Path) -> str:
     return _run(cwd, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
 
 
+def head_commit(cwd_or_repo: Path) -> str | None:
+    """Short sha of HEAD in `cwd_or_repo` (a repo or a worktree); None if unreadable."""
+    proc = _run(cwd_or_repo, "rev-parse", "--short", "HEAD", check=False)
+    if proc.returncode != 0:
+        return None
+    return proc.stdout.strip() or None
+
+
 def has_remote(cwd: Path) -> bool:
     proc = _run(cwd, "remote", check=False)
     return bool(proc.stdout.strip())
