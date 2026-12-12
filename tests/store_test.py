@@ -1,5 +1,10 @@
 """Offline test for slop_churner.store archive support and migration.
 
+Also covers the `steps.verdict` column: what the self-review stage decided
+('approve' / 'reject' / 'skipped') is part of the step record, and databases
+written before it existed must gain the column (see tests/review_db_test.py for
+the runner/API side of the same change).
+
 Run:  python3 tests/store_test.py
 """
 from __future__ import annotations
@@ -35,10 +40,23 @@ def make_old_schema_db(path: Path) -> None:
         updated_at  TEXT NOT NULL,
         finished_at TEXT
     );
+    CREATE TABLE steps (
+        id          INTEGER PRIMARY KEY AUTOINCREMENT,
+        run_id      INTEGER NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+        task_id     INTEGER NOT NULL,
+        iteration   INTEGER NOT NULL DEFAULT 0,
+        stage       TEXT NOT NULL,
+        ok          INTEGER,
+        output      TEXT,
+        duration    REAL,
+        created_at  TEXT NOT NULL
+    );
     INSERT INTO runs (repo, prompt, params, created_at, updated_at)
     VALUES ('repo', 'prompt', '{}', 't', 't');
     INSERT INTO runs (repo, prompt, params, created_at, updated_at)
     VALUES ('repo', 'prompt', '{}', 't', 't');
+    INSERT INTO steps (run_id, task_id, iteration, stage, ok, output, duration, created_at)
+    VALUES (1, 1, 1, 'review', 1, 'REJECT: missing tests', 0.5, 't');
     """)
     conn.commit()
     conn.close()
@@ -57,6 +75,22 @@ def main() -> None:
     check("migrated db has pr_url column", "pr_url" in cols)
     check("legacy runs retain empty PR metadata", s.get_run(1)["pr_url"] is None)
     check("migrated db keeps old rows", len(s.list_runs()) == 2)
+
+    # steps.verdict: an old steps table gains the column, its rows survive.
+    step_cols = {r[1] for r in s._conn.execute("PRAGMA table_info(steps)")}
+    check("migrated db has steps.verdict column", "verdict" in step_cols)
+    legacy = s.get_steps(1)
+    check("migrated db keeps old step rows", len(legacy) == 1)
+    check("legacy review step has no recorded verdict", legacy[0]["verdict"] is None)
+    check("legacy step rows keep their old ok", legacy[0]["ok"] == 1)
+    s.apply_event(1, "step", {"task_id": 1, "iteration": 2, "stage": "review",
+                              "ok": False, "output": "REJECT: missing tests",
+                              "duration": 0.5, "verdict": "reject",
+                              "reason": "missing tests",
+                              "issues": ["no test added"]})
+    check("rejected review round-trips the verdict",
+          s.get_steps(1)[-1]["verdict"] == "reject")
+    check("rejected review round-trips as a failed step", s.get_steps(1)[-1]["ok"] == 0)
 
     # list_runs() omits archived runs by default.
     s.set_run_archived(1, True)
@@ -84,6 +118,8 @@ def main() -> None:
     fresh = Store(tmp / "fresh.db")
     cols = {r[1] for r in fresh._conn.execute("PRAGMA table_info(runs)")}
     check("fresh db has archived column", "archived" in cols)
+    fresh_cols = {r[1] for r in fresh._conn.execute("PRAGMA table_info(steps)")}
+    check("fresh db has steps.verdict column", "verdict" in fresh_cols)
     fresh.close()
 
     print("STORE TEST PASSED")
