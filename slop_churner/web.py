@@ -116,6 +116,7 @@ def _pr_warning(cli: str) -> str:
     hint = {
         "gh": "set GITHUB_TOKEN or run gh auth login",
         "glab": "set GITLAB_TOKEN or run glab auth login",
+        "tgl": "run tgl auth login or set TGL_ACCOUNT and TGL_APP_PASSWORD",
     }.get(cli, f"run {cli} auth login")
     return f"{cli} not authenticated (no token?) — {hint}"
 
@@ -337,10 +338,13 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(200, {"ok": True, "version": __version__,
                                  "db": str(self.ctx.store.path)})
             elif path == "/api/forge":
+                q = parse_qs(urlparse(self.path).query)
+                target_repo = Path(q["repo"][0]).expanduser().resolve() if q.get("repo") else None
+                infos = forge.check_forge(target_repo) if target_repo else forge.check_forge()
                 self._json(200, {"forges": [
                     {"name": i.name, "available": i.available,
                      "authenticated": i.authenticated, "detail": i.detail}
-                    for i in forge.check_forge()
+                    for i in infos
                 ]})
             elif path == "/api/isolation":
                 self._isolation()
@@ -489,9 +493,15 @@ class Handler(BaseHTTPRequestHandler):
         # warning only (the run may still be useful, and auth can happen later).
         warnings: list[str] = []
         if b.get("pr_enabled"):
-            available = [i for i in forge.check_forge() if i.available]
+            infos = forge.check_forge(Path(repo).expanduser().resolve())
+            available = [i for i in infos if i.available]
             if not available:
-                self._json(400, {"error": "pr_enabled but no gh/glab CLI found on the server"})
+                detail = "no gh/glab/tgl CLI found on the server"
+                if len(infos) == 1:
+                    info = infos[0]
+                    detail = (f"{info.name} required for this repository: {info.detail}"
+                              if info.name else info.detail)
+                self._json(400, {"error": f"pr_enabled but {detail}"})
                 return
             if not any(i.authenticated for i in available):
                 warnings.append(_pr_warning(available[0].name))
@@ -669,6 +679,10 @@ class Handler(BaseHTTPRequestHandler):
             self._json(409, {"error": "run is not awaiting acceptance "
                                      f"(status: {row['status']})"})
             return
+        body = self._body()
+        if "pr_enabled" in body and not isinstance(body["pr_enabled"], bool):
+            self._json(400, {"error": "pr_enabled must be a boolean"})
+            return
         repo = row["repo"]
         # Another active run may have taken the repo in the meantime.
         conflict = self.ctx.claim_repo(repo, run_id)
@@ -686,6 +700,8 @@ class Handler(BaseHTTPRequestHandler):
                               pr_enabled=cfg.pr_enabled)
             else:
                 state.run_branch = cfg.run_branch
+            if "pr_enabled" in body:
+                state.pr_enabled = body["pr_enabled"]
             pr_url = engine.accept_run(cfg, state,
                                        sink=WebSink(self.ctx.store, self.ctx.hub, run_id))
         except (SlopChurnerError, gitutil.GitError, OSError) as exc:

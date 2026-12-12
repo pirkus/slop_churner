@@ -603,24 +603,38 @@ function diffReview(id, data) {
   err.className = "formerr";
   wrap.appendChild(err);
 
+  const prLabel = document.createElement("label");
+  const prBox = document.createElement("input");
+  prBox.type = "checkbox";
+  prBox.checked = (data.params || {}).pr_enabled !== false;
+  prLabel.append(prBox, " Open a PR/MR after acceptance (GitHub/GitLab/Tangled)");
+  wrap.appendChild(prLabel);
+
   const row = document.createElement("div");
   row.className = "startrow";
   const accept = document.createElement("button");
   accept.type = "button";
-  const createsPR = (data.params || {}).pr_enabled !== false;
-  accept.textContent = createsPR ? "Accept — create PR" : "Accept — push run branch";
+  const updateAccept = () => {
+    accept.textContent = prBox.checked ? "Accept — create PR" : "Accept — push run branch";
+  };
+  prBox.onchange = updateAccept;
+  updateAccept();
   const reject = document.createElement("button");
   reject.type = "button"; reject.className = "danger"; reject.textContent = "Reject — discard changes";
   row.append(accept, reject);
   wrap.appendChild(row);
 
-  const setBusy = (on) => { accept.disabled = reject.disabled = on; };
+  const setBusy = (on) => { accept.disabled = reject.disabled = prBox.disabled = on; };
 
   const doAction = async (action) => {
     err.textContent = "";
     setBusy(true);
     try {
-      await api(`/api/runs/${id}/${action}`, { method: "POST" });
+      await api(`/api/runs/${id}/${action}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(action === "accept" ? { pr_enabled: prBox.checked } : {}),
+      });
       await selectRun(id);
     } catch (e) {
       err.textContent = e.message;
@@ -628,7 +642,7 @@ function diffReview(id, data) {
     }
   };
   accept.onclick = () => {
-    if (confirm(createsPR
+    if (confirm(prBox.checked
       ? "Push the reviewed run branch and open a PR? The base branch stays unchanged."
       : "Publish the reviewed run branch? The base branch stays unchanged.")) doAction("accept");
   };
@@ -1386,19 +1400,22 @@ function providerChanged() {
   modelTimer = setTimeout(loadModels, 350);
 }
 
-// PR/MR availability: ask the server whether gh/glab exist and are
-// authenticated, then enable/disable the checkbox and show a hint or warning.
+// PR/MR availability: check the selected repository's CLI, including Tangled's tgl.
 async function loadForgeStatus() {
   const box = $("f-pr");
   const hint = $("f-pr-hint");
   let forges = null;
-  try { forges = (await api("/api/forge")).forges; }
+  try { forges = (await api(`/api/forge?repo=${encodeURIComponent($("f-repo").value.trim() || ".")}`)).forges; }
   catch { forges = null; }  // /api/forge missing or server hiccup
   if (!Array.isArray(forges) || !forges.some((f) => f.available)) {
     box.disabled = true;
     box.checked = false;
     hint.className = "formhint";
-    hint.textContent = "no gh/glab on PATH — acceptance will only push the run branch";
+    hint.textContent = Array.isArray(forges) && forges.length === 1
+      ? (forges[0].name
+        ? `${forges[0].name} is required for this repository but is not on PATH`
+        : forges[0].detail)
+      : "no gh/glab/tgl on PATH — acceptance will only push the run branch";
     return;
   }
   box.disabled = false;
@@ -1407,6 +1424,7 @@ async function loadForgeStatus() {
     const cli = avail[0].name;
     const tip = cli === "gh" ? "gh auth login or set GITHUB_TOKEN"
       : cli === "glab" ? "glab auth login or set GITLAB_TOKEN"
+      : cli === "tgl" ? "tgl auth login or set TGL_ACCOUNT and TGL_APP_PASSWORD"
       : `${cli} auth login`;
     hint.className = "formhint formwarn";
     hint.textContent = `${cli} found but no token detected (auth status failed) — the PR step will probably fail; run ${tip}`;
@@ -1446,6 +1464,7 @@ async function loadIsolationStatus() {
     $("dbpath").textContent = h.db;
   } catch {}
   await loadForgeStatus();
+  $("f-repo").addEventListener("change", loadForgeStatus);
   await loadIsolationStatus();
   for (const id of ["f-provider-url", "f-provider-key", "f-agent"]) {
     $(id).addEventListener("input", providerChanged);

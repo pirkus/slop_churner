@@ -246,13 +246,16 @@ or `slop-churner/run-<id>` in the web UI). Tasks and retries never push.
 The complete run is then shown as one reviewable diff against the base branch.
 
 **Accept** pushes the reviewed staging branch and opens a PR/MR by default.
-It never merges into or pushes the base branch. Merge the PR in GitHub/GitLab
+It never merges into or pushes the base branch. Merge the PR in GitHub/GitLab/Tangled
 when review and CI are complete. The staging branch remains available for PR
 review and updates. **Reject** discards the staged work without publishing it.
 
 If a push or PR creation fails, the run stays in `awaiting_acceptance`, the
 error is shown, and acceptance can be retried after fixing authentication or
-the reported problem. A successful acceptance returns `pr_url`, saved per run
+the reported problem. The acceptance screen lets you turn off **Open a PR/MR**
+and retry with just a branch push on hosts without a supported PR integration.
+The accept API also accepts
+`{"pr_enabled": false}` for this retry. A successful acceptance returns `pr_url`, saved per run
 and displayed as **Open pull request** in the web UI.
 
 Without a remote, acceptance keeps the staged branch locally. The base branch
@@ -265,12 +268,29 @@ available for compatibility; `--no-pr` (or unchecking **open a PR/MR after
 accepting the changes**) publishes only the run branch, never the base branch.
 The preference is saved for a later `slop-churner accept` invocation.
 
-Install and authenticate the GitHub CLI `gh` or GitLab CLI `glab` on the server.
-Use `gh auth login` / `glab auth login`, or set `GITHUB_TOKEN` / `GITLAB_TOKEN`
-for headless use. `gh` is preferred if both are available and authenticated.
-`GET /api/forge` reports availability and authentication status.
+Install and authenticate the CLI for the target forge on the server:
 
-The web form shows a warning when authentication is missing. If neither CLI
+- GitHub: `gh auth login`, or set `GITHUB_TOKEN`.
+- GitLab: `glab auth login`, or set `GITLAB_TOKEN`.
+- Tangled: install [tangled-cli (`tgl`)](https://tangled.org/oviiione.eu/tangled-cli),
+  then run `tgl auth login --handle your.handle` in a terminal and enter an app
+  password. For headless use, set `TGL_ACCOUNT` and `TGL_APP_PASSWORD` in the
+  server environment. Credentials belong in the user credential store or server
+  environment, never in repository files or Nix expressions.
+
+The target repository's push remote determines the CLI (`gh`, `glab`, or `tgl`),
+regardless of which other CLIs are authenticated. PR creation explicitly selects
+that repository, base branch and staging branch without switching the checkout.
+Tangled supports both repository DID remotes (for example,
+`user@tangled.org:did:plc:...`) and legacy `owner/repo` URLs. Its PRs capture the
+changes when created; later pushes require `tgl pr update` to update the PR.
+For self-hosted servers, set `GH_HOST` or `GITLAB_HOST` to the server hostname.
+Other hosts can publish branches with PR creation disabled.
+`GET /api/forge` reports availability and authentication status for all three
+clients; `GET /api/forge?repo=/path/to/repo` checks only the target repository's
+client. The web form refreshes this check when the repo field changes.
+
+The web form shows a warning when authentication is missing. If no supported CLI
 is installed, the PR checkbox is disabled and acceptance publishes only the
 run branch. An explicit API request with `pr_enabled: true` and no CLI is
 rejected before creating the run. Missing credentials can be fixed before

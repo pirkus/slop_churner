@@ -54,6 +54,10 @@ def remote_name(cwd: Path) -> str | None:
     return remotes[0] if remotes else None
 
 
+def remote_push_url(cwd: Path, remote: str) -> str:
+    return _run(cwd, "remote", "get-url", "--push", remote).stdout.strip()
+
+
 def is_clean(cwd: Path) -> bool:
     # Ignore slop-churner's own scratch dir so writing state never counts as dirty.
     return not _run(cwd, "status", "--porcelain", "--", ".", ":!.slop-churner").stdout.strip()

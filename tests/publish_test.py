@@ -1,6 +1,6 @@
 """Acceptance publishes a review branch and never changes either base ref."""
 import subprocess
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -158,3 +158,45 @@ def test_base_branch_cannot_be_published_as_run(staged):
         with pytest.raises(SlopChurnerError, match='refusing to publish the base'):
             engine.accept_run(cfg, state)
         push.assert_not_called()
+
+
+def test_web_accept_can_retry_without_pr(staged, tmp_path):
+    from slop_churner.web import Handler, ServerContext
+
+    repo, remote, initial, run = staged
+    cfg, state = run()
+    ctx = ServerContext(tmp_path / 'web.db')
+    try:
+        rid = ctx.store.create_run(str(repo), state.prompt,
+                                   {'repo': str(repo), 'base': 'main', 'pr_enabled': True})
+        branch = gitutil.run_branch_name(rid)
+        git(repo, 'branch', branch, state.run_branch)
+        state.run_branch = branch
+        state.save(cfg.state_path)
+        ctx.store.set_run_status(rid, 'awaiting_acceptance')
+        handler = Handler.__new__(Handler)
+        handler.ctx = ctx
+        handler._json = Mock()
+        handler._body = Mock(return_value={})
+        with patch.object(forge, 'create_pr', return_value=forge.PRResult(False, '', '', 'unsupported forge')):
+            handler._accept_run(rid)
+        assert handler._json.call_args.args[0] == 409
+        assert ctx.store.get_run(rid)['status'] == 'awaiting_acceptance'
+
+        handler._body.return_value = {'pr_enabled': 'false'}
+        with patch.object(gitutil, 'push') as push:
+            handler._accept_run(rid)
+            push.assert_not_called()
+        assert handler._json.call_args.args[0] == 400
+
+        handler._body.return_value = {'pr_enabled': False}
+        with patch.object(forge, 'create_pr') as create:
+            handler._accept_run(rid)
+            create.assert_not_called()
+        assert handler._json.call_args.args == (200, {'ok': True, 'status': 'accepted', 'pr_url': None})
+        assert ctx.store.get_run(rid)['status'] == 'accepted'
+        assert State.load(cfg.state_path).accepted_branch == branch
+        assert git(remote, 'rev-parse', branch) == git(repo, 'rev-parse', branch)
+        assert git(repo, 'rev-parse', 'main') == git(remote, 'rev-parse', 'main') == initial
+    finally:
+        ctx.store.close()

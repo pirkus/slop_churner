@@ -477,7 +477,7 @@ def main() -> int:
     real_check = forge_mod.check_forge
     try:
         # GET /api/forge returns the gh/glab status list (one entry per CLI).
-        forge_mod.check_forge = lambda: [
+        forge_mod.check_forge = lambda *_args: [
             ForgeInfo(name="gh", available=True, authenticated=True, detail="ok"),
             ForgeInfo(name="glab", available=False, authenticated=False,
                       detail="not on PATH"),
@@ -491,7 +491,7 @@ def main() -> int:
                    for f in fg["forges"]), fg
 
         # pr_enabled with no CLI on the machine -> 400, and no run is created.
-        forge_mod.check_forge = lambda: [
+        forge_mod.check_forge = lambda *_args: [
             ForgeInfo(name="gh", available=False, authenticated=False,
                       detail="not on PATH"),
             ForgeInfo(name="glab", available=False, authenticated=False,
@@ -504,11 +504,11 @@ def main() -> int:
         except urllib.error.HTTPError as e:
             assert e.code == 400, e.code
             assert json.loads(e.read().decode()) == {
-                "error": "pr_enabled but no gh/glab CLI found on the server"}
+                "error": "pr_enabled but no gh/glab/tgl CLI found on the server"}
 
         # pr_enabled with a CLI present but unauthenticated -> 201 + warnings
         # naming the first available CLI.
-        forge_mod.check_forge = lambda: [
+        forge_mod.check_forge = lambda *_args: [
             ForgeInfo(name="gh", available=True, authenticated=False,
                       detail="gh auth status failed (no token?)"),
             ForgeInfo(name="glab", available=False, authenticated=False,
@@ -525,6 +525,35 @@ def main() -> int:
         assert runfg["status"] == "awaiting_approval", runfg
         api_call("POST", f"{base}/api/runs/{ridfg}/reject")
         assert api_call("GET", f"{base}/api/runs/{ridfg}")["status"] == "cancelled"
+
+        # Repo-specific discovery and warnings must name Tangled's client.
+        probed_repos = []
+        def tangled_check(target=None):
+            probed_repos.append(target)
+            return [ForgeInfo(name="tgl", available=True, authenticated=False,
+                              detail="not logged in")]
+        forge_mod.check_forge = tangled_check
+        fg = api_call("GET", f"{base}/api/forge?" + urllib.parse.urlencode({"repo": str(repo)}))
+        assert [f["name"] for f in fg["forges"]] == ["tgl"], fg
+        assert probed_repos[-1] == repo.resolve(), probed_repos
+        rfg = api_call("POST", f"{base}/api/runs", {
+            "prompt": "add a subtract function", "repo": str(repo),
+            "base": "main", "test_cmd": "true", "pr_enabled": True})
+        assert any("tgl auth login" in w for w in rfg["warnings"]), rfg
+        assert probed_repos[-1] == repo.resolve(), probed_repos
+        ridfg = rfg["run_id"]
+        wait_for(f"{base}/api/runs/{ridfg}", "status", {"awaiting_approval"})
+        api_call("POST", f"{base}/api/runs/{ridfg}/reject")
+
+        forge_mod.check_forge = lambda *_args: [
+            ForgeInfo(name="tgl", available=False, authenticated=False, detail="not on PATH")]
+        try:
+            api_call("POST", f"{base}/api/runs", {
+                "prompt": "x", "repo": str(repo), "pr_enabled": True})
+        except urllib.error.HTTPError as exc:
+            assert exc.code == 400 and "tgl required" in json.loads(exc.read())["error"]
+        else:
+            raise AssertionError("missing target CLI must be reported before creating a run")
     finally:
         forge_mod.check_forge = real_check
 
@@ -710,7 +739,7 @@ def main() -> int:
     assert db.exists()
     import sqlite3
     conn = sqlite3.connect(str(db))
-    assert conn.execute("SELECT COUNT(*) FROM runs").fetchone()[0] == 6
+    assert conn.execute("SELECT COUNT(*) FROM runs").fetchone()[0] == 7
     assert conn.execute("SELECT COUNT(*) FROM steps").fetchone()[0] >= 11
     conn.close()
 
