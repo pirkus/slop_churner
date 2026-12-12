@@ -72,9 +72,15 @@ What happens:
    - **self-review** — a fresh agent inspects the diff against the task
      description (completeness, correctness, scope creep, leftover debug
 code) and must answer `APPROVE` or `REJECT: <reason>`. It's an *advisory*
-     gate: a `REJECT` feeds back into the fix loop like a failing test, and
-     if the reviewer agent is unavailable the stage is skipped rather than
-     blocking the run (disable entirely with `self_review = False` in
+     gate: a `REJECT` feeds back into the fix loop like a failing test. The
+     verdict is parsed out of the whole review output
+     (`slop_churner/review.py`), so `**REJECT** — …` or an `- APPROVE` buried
+     under a paragraph still counts, while `approved`/`approval`/`rejected` in
+     ordinary prose does not — and a review that speaks without ever stating a
+     verdict token fails the gate (`review: NO VERDICT`) instead of being
+     rubber-stamped as an approval. If the reviewer agent is unavailable, or it
+     ran but produced nothing at all, the stage is skipped rather than blocking
+     the run (disable entirely with `self_review = False` in
      `slop_churner/config.py`).
    - **PR** — commits and merges the branch into the staging branch
      (`slop-churner/run`, or `slop-churner/run-<id>` in the web UI). Best-effort push if a
@@ -310,7 +316,11 @@ acceptance; they do not affect local task execution.
   gates; failing any of them routes back to the `fix` agent with the
   captured failure log, up to `--max-iterations`. `self-review` is advisory
   in one extra sense: if the reviewer agent can't run at all (infra
-  failure), the stage is skipped instead of failing the task.
+  failure), the stage is skipped instead of failing the task. When it *does*
+  run, the verdict is parsed by `slop_churner/review.py` (bare `approve` /
+  `reject` on word boundaries, markdown wrappers and `Verdict:` prefixes
+  stripped, bullets collected as `issues`), and a review that states no verdict
+  is treated as a rejection.
 - **Failures are inspectable, not destructive.** A failed task's worktree is
   left in place and its last error is recorded in `state.json`.
 
