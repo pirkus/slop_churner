@@ -45,6 +45,9 @@ class StubAgent:
     def __init__(self):
         self.test_attempts = 0
         self.fail_always = False
+        # Scripted reviewer answers (oldest first) for the next runs; once the
+        # list runs out the reviewer approves as usual.
+        self.review_verdicts: list[str] = []
 
     def __call__(self, cfg, prompt, *, cwd, tools=None, timeout=None, **kw):
         time.sleep(0.2)  # give the SSE client a window to observe a live event
@@ -57,6 +60,8 @@ class StubAgent:
         if "planning stage" in prompt:
             return AgentResult(True, smoke.PLAN_JSON, 0, 0.2)
         if "self-review stage" in prompt:
+            if self.review_verdicts:
+                return AgentResult(True, self.review_verdicts.pop(0), 0, 0.2)
             return AgentResult(True, "APPROVE\n- looks complete", 0, 0.2)
         if "discuss stage" in prompt:
             return AgentResult(True, "**DISCUSS-REPLY**", 0, 0.2)
@@ -171,6 +176,8 @@ def main() -> int:
         'doAction("accept")', 'doAction("discard")', "Reject",
         # transcript pane (persisted history + live streaming) + SSE handler
         "transcript", "tstep", "/transcript", 'name === "agent_output"',
+        # review verdict shown on the step card chip (s.verdict from the DB/event)
+        "stageLabel", "s.verdict", '"rejected"',
         # PR/MR availability-aware checkbox (server-side gh/glab detection)
         'id="f-pr" checked', "Accept — create PR", "Open pull request", "open a PR/MR after accepting the changes", "f-pr-hint",
         "pr_enabled", "/api/forge", "loadForgeStatus", "formwarn",
@@ -719,6 +726,60 @@ def main() -> int:
         isolation.run = real_isolation_run
         runner.run_tests = flaky_tests
 
+    # -- run 6: a rejected review is on the record with its verdict -------------
+    # The review gate feeds a rejection back into the fix loop like a red test,
+    # and the step row says so: `verdict` is 'reject' with ok=0, while the
+    # approving retry records 'approve'. Without it every review row in history
+    # looks approved.
+    flaky_tests.n = 5  # tests stay green: the review is the only failing gate
+    stub.review_verdicts = ["REJECT: missing tests\n- no test added", "APPROVE"]
+    r6 = api_call("POST", f"{base}/api/runs", {
+        "prompt": "add a subtract function",
+        "repo": str(repo),
+        "base": "main",
+        "test_cmd": "true",
+        "max_iterations": 3,
+    })
+    rid6 = r6["run_id"]
+    run6 = wait_for(f"{base}/api/runs/{rid6}", "status", {"awaiting_approval", "error"})
+    assert run6["status"] == "awaiting_approval", run6
+    api_call("POST", f"{base}/api/runs/{rid6}/approve")
+    run6 = wait_for(f"{base}/api/runs/{rid6}", "status",
+                    {"awaiting_acceptance", "error", "failed"})
+    assert run6["status"] == "awaiting_acceptance", run6
+    assert run6["tasks"][0]["status"] == "done", run6["tasks"]
+
+    # Run-detail steps JSON: the verdict rides along with every step, and only
+    # the rejected review is a failed step.
+    task6 = api_call("GET", f"{base}/api/runs/{rid6}/tasks/1")
+    steps6 = task6["steps"]
+    assert [(s["stage"], bool(s["ok"]), s["verdict"]) for s in steps6] == [
+        ("implement", True, None),
+        ("test", True, None),
+        ("review", False, "reject"),
+        ("fix", True, None),
+        ("test", True, None),
+        ("review", True, "approve"),
+        ("pr", True, None),
+    ], steps6
+    rejected = next(s for s in steps6 if s["stage"] == "review" and not s["ok"])
+    assert rejected["verdict"] == "reject", rejected
+    assert rejected["iteration"] == 1, rejected
+    assert "REJECT: missing tests" in rejected["output"], rejected
+    assert rejected["duration"] is not None, rejected
+    approved = next(s for s in steps6 if s["stage"] == "review" and s["ok"])
+    assert approved["verdict"] == "approve" and approved["iteration"] == 2, approved
+    # 'How many reviews were rejected?' is answerable in SQL.
+    counts = dict(ctx.store._conn.execute(
+        "SELECT verdict, COUNT(*) FROM steps WHERE stage = 'review' AND run_id = ? "
+        "GROUP BY verdict", (rid6,)).fetchall())
+    assert counts == {"reject": 1, "approve": 1}, counts
+    # The rejection reached the fix agent, and the work landed after the retry.
+    assert "def subtract" in subprocess.check_output(
+        ["git", "-C", str(repo), "show", f"slop-churner/run-{rid6}:app.py"], text=True)
+    api_call("POST", f"{base}/api/runs/{rid6}/discard")
+    assert api_call("GET", f"{base}/api/runs/{rid6}")["status"] == "rejected"
+
     # -- cancel endpoint on a finished run must 409 ------------------------------
     try:
         api_call("POST", f"{base}/api/runs/{rid}/cancel")
@@ -739,7 +800,7 @@ def main() -> int:
     assert db.exists()
     import sqlite3
     conn = sqlite3.connect(str(db))
-    assert conn.execute("SELECT COUNT(*) FROM runs").fetchone()[0] == 7
+    assert conn.execute("SELECT COUNT(*) FROM runs").fetchone()[0] == 8
     assert conn.execute("SELECT COUNT(*) FROM steps").fetchone()[0] >= 11
     conn.close()
 

@@ -506,6 +506,12 @@ def main_review() -> int:
     * only a reviewer that cannot be consulted at all — an infra failure, or an
       agent that ran but produced nothing — skips the stage and lets the run
       continue into the PR stage.
+
+    Every review attempt is also reported as a `step` event carrying `verdict`
+    ('approve' / 'reject' / 'skipped'), `reason` and `issues`, with `ok` set to
+    the gate's decision — so history can tell a rejected review from an
+    approved one (see `steps.verdict` in slop_churner/store.py and
+    tests/review_db_test.py).
     """
 
     def one_case(verdicts, self_review=True, infra=False):
@@ -540,6 +546,11 @@ def main_review() -> int:
     assert "APPROVE" in logs[0].read_text()
     steps = [p for n, p in seen if n == "step"]
     assert any(p["stage"] == "review" and p["ok"] for p in steps), steps
+    # The step event records the gate verdict, not just that the reviewer ran.
+    review_steps = [p for p in steps if p["stage"] == "review"]
+    assert review_steps[0]["verdict"] == "approve", review_steps
+    assert review_steps[0]["ok"] is True, review_steps
+    assert review_steps[0]["issues"] == ["looks good"], review_steps
     assert any(n == "agent_output" and p["stage"] == "review" for n, p in seen)
     # The reviewer was given the evidence it needs to reject against: the
     # pre-task baseline commit and the test stage's output.
@@ -560,6 +571,12 @@ def main_review() -> int:
     assert stub.review_calls == 2, stub.review_calls
     stages = [p["stage"] for n, p in seen if n == "step"]
     assert stages[:6] == ["implement", "test", "review", "fix", "test", "review"], stages
+    # Both review attempts are on record with the verdict they produced.
+    review_steps = [p for n, p in seen if n == "step" and p["stage"] == "review"]
+    assert [(p["ok"], p["verdict"]) for p in review_steps] == [(False, "reject"),
+                                                               (True, "approve")], review_steps
+    assert review_steps[0]["reason"] == "subtract not added", review_steps
+    assert review_steps[0]["issues"] == ["missing subtract"], review_steps
     # The fix loop was really invoked, citing the failed review stage.
     assert any("PROBLEM: review" in p for p in stub.fix_prompts), stub.fix_prompts
     assert "review: REJECTED — subtract not added" in out, out
@@ -634,8 +651,11 @@ def main_review() -> int:
     assert stages[:6] == ["implement", "test", "review", "fix", "test",
                           "review"], stages
     review_steps = [p for n, p in seen if n == "step" and p["stage"] == "review"]
-    assert review_steps[0]["ok"] is True, \
-        f"the reviewer succeeded; it is the missing verdict that failed: {review_steps}"
+    assert review_steps[0]["ok"] is False and review_steps[0]["verdict"] == "reject", \
+        f"the gate failed, so the review step failed: {review_steps}"
+    assert review_steps[0]["reason"] == "reviewer emitted no APPROVE/REJECT verdict line", \
+        review_steps
+    assert review_steps[1]["verdict"] == "approve", review_steps
     assert "review: NO VERDICT — reviewer emitted no " \
            "APPROVE/REJECT line; re-running" in out, out
     assert "review: APPROVE" in out, out
@@ -658,6 +678,9 @@ def main_review() -> int:
     assert stages == ["implement", "test", "review", "pr"], stages
     assert "review: reviewer produced no output; skipping self-review" in out, out
     assert "NO VERDICT" not in out and "REJECTED" not in out, out
+    skipped = [p for n, p in seen if n == "step" and p["stage"] == "review"][0]
+    assert (skipped["verdict"], skipped["ok"]) == ("skipped", True), skipped
+    assert skipped["reason"] == "reviewer produced no output", skipped
 
     # 8) Reviewer unavailable (missing agent binary / timeout): unchanged
     #    advisory path — print the skip and fall through to the PR stage.
@@ -671,6 +694,9 @@ def main_review() -> int:
     assert "skipping self-review" in out, out
     assert "NO VERDICT" not in out and "REJECTED" not in out, out
     assert not stub.fix_prompts, stub.fix_prompts
+    skipped = [p for n, p in seen if n == "step" and p["stage"] == "review"][0]
+    assert (skipped["verdict"], skipped["ok"]) == ("skipped", True), skipped
+    assert skipped["reason"].startswith("reviewer unavailable: sh: pi"), skipped
 
     print("\nSMOKE TEST (self-review) PASSED")
     return 0

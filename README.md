@@ -186,7 +186,11 @@ Features:
 
 History is kept in a local SQLite database (`$SLOP_CHURNER_DB`, else
 `~/.slop-churner/slop-churner.db`) with `runs`, `tasks` and `steps` tables, so old runs and
-their logs stay available after a server restart. The UI and CLI share the
+their logs stay available after a server restart. Each self-review attempt is
+recorded in `steps.verdict` (`approve` / `reject` / `skipped`, NULL for the
+other stages and for rows written before the column existed), so history can
+tell a rejected review from an approved one — the step card shows it as
+`review · rejected`. The UI and CLI share the
 same engine; the CLI's `.slop-churner/` artifacts (state file, file logs, worktrees)
 are unchanged.
 
@@ -326,7 +330,8 @@ acceptance; they do not affect local task execution.
   run, the verdict is parsed by `slop_churner/review.py` (bare `approve` /
   `reject` on word boundaries, markdown wrappers and `Verdict:` prefixes
   stripped, bullets collected as `issues`), and a review that states no verdict
-  is treated as a rejection.
+  is treated as a rejection. The decision itself is part of the step record
+  (`ok` is the gate's verdict, `verdict` names it), not just the console line.
 - **Failures are inspectable, not destructive.** A failed task's worktree is
   left in place and its last error is recorded in `state.json`.
 
@@ -346,4 +351,6 @@ acceptance; they do not affect local task execution.
 python3 tests/smoke.py        # offline end-to-end test (agent is stubbed)
 python3 tests/web_smoke.py    # web API + store end-to-end test (agent stubbed)
 python3 tests/retry_test.py   # offline retry/failure-handling test (dirty base, auto-stash, retry-failed reset)
+python3 tests/review_db_test.py  # review verdict in the steps DB (event -> DB -> API, migration)
+python3 tests/store_test.py   # store archive support + schema migrations
 ```

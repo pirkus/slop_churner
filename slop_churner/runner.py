@@ -212,15 +212,26 @@ def run_task(
                                   "task_id": task.id, "stage": "review", "line": line}))
             _log(cfg, task, "review",
                  f"$ agent rc={agent.returncode}\n{agent.output}")
-            emit("step", {
-                "task_id": task.id, "iteration": attempt, "stage": "review",
-                "ok": agent.ok, "output": agent.output,
-                "duration": agent.duration,
-            })
+
+            def emit_review_step(ok: bool, verdict: str, reason: str,
+                                 issues: list[str]) -> None:
+                # What this stage *decided*, not merely whether the reviewer
+                # process ran: `ok` is the gate verdict and `verdict` names it,
+                # so a rejected review is distinguishable from an approved one
+                # in history (steps.verdict, see slop_churner/store.py).
+                emit("step", {
+                    "task_id": task.id, "iteration": attempt, "stage": "review",
+                    "ok": ok, "output": agent.output, "duration": agent.duration,
+                    "verdict": verdict, "reason": reason, "issues": list(issues),
+                })
+
             if not agent.ok and agent.returncode in (127, -1):
                 # Hard infra failure (missing binary / timeout): review is
                 # advisory, so a broken agent must not block the run.
-                print(f"    review: agent unavailable ({agent.output.splitlines()[0] if agent.output else 'infra failure'}); skipping self-review", flush=True)
+                note = (agent.output.splitlines()[0] if agent.output
+                        else "infra failure")
+                print(f"    review: agent unavailable ({note}); skipping self-review", flush=True)
+                emit_review_step(True, "skipped", f"reviewer unavailable: {note}", [])
             elif not agent.output.strip():
                 # The agent ran but produced nothing to read: that is the same
                 # advisory category as an unavailable reviewer — there is no
@@ -228,6 +239,7 @@ def run_task(
                 # state a verdict (handled below).
                 print("    review: reviewer produced no output; skipping self-review",
                       flush=True)
+                emit_review_step(True, "skipped", "reviewer produced no output", [])
             else:
                 # The gate is a parsed verdict, not a first-line string match:
                 # real reviewers bury APPROVE/REJECT under prose, bullets and
@@ -235,9 +247,13 @@ def run_task(
                 verdict = review.parse_verdict(agent.output)
                 if not verdict.verdict_found:
                     # Fail closed: a review that states no verdict is not an
-                    # approval, so it re-runs like any other failed gate.
+                    # approval, so it re-runs like any other failed gate. The
+                    # recorded reason is the same one the fix log gets.
                     print("    review: NO VERDICT — reviewer emitted no "
                           "APPROVE/REJECT line; re-running", flush=True)
+                    emit_review_step(False, "reject",
+                                     "reviewer emitted no APPROVE/REJECT verdict line",
+                                     verdict.issues)
                     last_error = ("review rejected: reviewer emitted no "
                                   "APPROVE/REJECT verdict line\n\n"
                                   f"{agent.output}")
@@ -247,6 +263,8 @@ def run_task(
                     continue
                 if not verdict.approved:
                     print(f"    review: REJECTED — {verdict.reason}", flush=True)
+                    emit_review_step(False, "reject", verdict.reason,
+                                     verdict.issues)
                     last_error = agent.output
                     last_stage = "review"
                     if attempt >= cfg.max_iterations:
@@ -255,6 +273,7 @@ def run_task(
                 noted = (f" ({len(verdict.issues)} issue(s) noted)"
                          if verdict.issues else "")
                 print(f"    review: APPROVE{noted} → proceeding", flush=True)
+                emit_review_step(True, "approve", verdict.reason, verdict.issues)
 
         # 3) PR (local merge) ------------------------------------------------
         task.mark(Status.PR)
