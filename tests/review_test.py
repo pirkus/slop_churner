@@ -359,6 +359,15 @@ def test_runner_gate_calls_parse_verdict() -> None:
     assert 'first_line.lower().startswith("reject")' not in src
     # A review with no verdict token must not fall through to the PR stage.
     assert "NO VERDICT" in src
+    # ... and its failure log must tell the fix agent why the stage re-ran.
+    assert "review rejected: reviewer emitted no " in src
+    assert "APPROVE/REJECT verdict line" in src
+    # The rejection the user sees carries the parsed reason, not the raw first
+    # line of the review.
+    assert 'review: REJECTED — {verdict.reason}' in src
+    # Both failed-gate paths (rejected / no verdict) hand the task to the fix
+    # loop with review as the failed stage.
+    assert src.count('last_stage = "review"') == 2, src
 
 
 def test_review_prompt_still_demands_a_verdict_line() -> None:
