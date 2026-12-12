@@ -114,6 +114,9 @@ def run_task(
         # Create (or reuse) a dedicated worktree + branch for this task,
         # branching off the staging tip so later tasks see earlier work.
         gitutil.worktree_add(cfg.repo, wt, task.branch, cfg.run_branch or state.base_branch)
+        # Record the pre-task baseline: the self-review stage diffs against it.
+        task.base_commit = gitutil.head_commit(wt)
+        _save(state, cfg)
     except (SlopChurnerError, gitutil.GitError) as exc:
         task.status = Status.FAILED
         task.last_error = _base_prep_error(cfg, exc)
@@ -202,7 +205,8 @@ def run_task(
                 print(f"    [dry-run] would run self-review")
                 return
             print(f"    review: self-review…", flush=True)
-            agent = run_agent(cfg, prompts.review_prompt(task), cwd=wt,
+            agent = run_agent(cfg, prompts.review_prompt(task, task.base_commit,
+                                                          tests.output), cwd=wt,
                               label=f"task {task.id}: self-review",
                               on_output=lambda line: emit("agent_output", {
                                   "task_id": task.id, "stage": "review", "line": line}))

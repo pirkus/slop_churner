@@ -35,6 +35,8 @@ class Task:
     iterations: int = 0
     branch: str | None = None
     worktree: str | None = None
+    # Commit the task's worktree was branched from: the reviewer's diff baseline.
+    base_commit: str | None = None
     last_error: str | None = None
     summary: str | None = None
     created_at: str = field(default_factory=_now)

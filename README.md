@@ -71,7 +71,12 @@ What happens:
    - **test** — slop-churner runs the test command in the worktree.
    - **self-review** — a fresh agent inspects the diff against the task
      description (completeness, correctness, scope creep, leftover debug
-code) and must answer `APPROVE` or `REJECT: <reason>`. It's an *advisory*
+code) and must answer `APPROVE` or `REJECT: <reason>`. It is handed real
+     evidence to reject against: the task's pre-task baseline commit
+     (`task.base_commit`, recorded when the worktree is created, so the prompt
+     can name `git diff <base>..HEAD`) and the test stage's own output, and it
+     must walk the acceptance criteria one by one (met / not met / partial) —
+     listing any concrete issue forces a `REJECT`. It's an *advisory*
      gate: a `REJECT` feeds back into the fix loop like a failing test. The
      verdict is parsed out of the whole review output
      (`slop_churner/review.py`), so `**REJECT** — …` or an `- APPROVE` buried
@@ -237,7 +242,8 @@ You can also set `SLOP_CHURNER_AGENT` instead of passing `--agent`.
 Everything slop-churner writes lives in two places, both easy to delete:
 
 - **`.slop-churner/`** inside the target repo (auto-added to `.git/info/exclude`):
-  - `state.json` — task list, statuses, iteration counts, last errors.
+  - `state.json` — task list, statuses, iteration counts, last errors, and each
+    task's pre-task baseline commit (the self-review stage's diff baseline).
   - `tasks.json` — the planner's raw output.
   - `logs/taskNN-<slug>/NN-<stage>.log` — every agent/test/PR transcript.
 - **`<repo>-slop-churner/`** as a sibling of the target repo: the per-task worktrees

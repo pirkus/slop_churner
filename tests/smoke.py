@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import contextlib
 import io
+import re
 import subprocess
 import sys
 import tempfile
@@ -55,12 +56,14 @@ class StubAgent:
     def __init__(self):
         self.calls = 0
         self.test_attempts = 0
+        self.review_prompts: list[str] = []
 
     def __call__(self, cfg, prompt, *, cwd, tools=None, timeout=None, **kw):
         self.calls += 1
         if "planning stage" in prompt:
             return AgentResult(True, PLAN_JSON, 0, 0.1)
         if "self-review stage" in prompt:
+            self.review_prompts.append(prompt)
             return AgentResult(True, "APPROVE\n- looks complete", 0, 0.1)
         # implement / fix
         app = cwd / "app.py"
@@ -124,6 +127,18 @@ def main() -> int:
     state = State.load(cfg.state_path)
     assert state is not None and state.run_branch == "slop-churner/run", \
         "state must record the staging branch"
+
+    # The reviewer must be handed real evidence: the pre-task baseline commit
+    # the runner recorded, and the test stage's own output.
+    base = state.tasks[0].base_commit
+    assert base and re.fullmatch(r"[0-9a-f]{4,40}", base), \
+        f"state must record the task's pre-task baseline commit: {state.tasks[0].to_dict()}"
+    assert stub.review_prompts, "expected a self-review prompt"
+    rp = stub.review_prompts[0]
+    assert f"BASE COMMIT: {base}" in rp, rp
+    assert f"git diff {base}..HEAD" in rp and f"git log --oneline {base}..HEAD" in rp, rp
+    assert "TEST RESULTS:" in rp and "2 passed" in rp, rp
+    assert "MUST emit REJECT" in rp, rp
     engine.accept_run(cfg, state)
     assert "def subtract" not in (repo / "app.py").read_text(), \
         "acceptance must not merge into main"
@@ -448,6 +463,7 @@ class ReviewStub:
     def __init__(self, verdicts, infra: bool = False):
         self.verdicts = list(verdicts)
         self.review_calls = 0
+        self.review_prompts: list[str] = []
         self.fix_prompts: list[str] = []
         self.infra = infra
 
@@ -458,6 +474,7 @@ class ReviewStub:
             self.fix_prompts.append(prompt)
         if "self-review stage" in prompt:
             self.review_calls += 1
+            self.review_prompts.append(prompt)
             if self.infra:
                 return AgentResult(False, "sh: pi: command not found", 127, 0.1)
             v = self.verdicts[min(self.review_calls - 1, len(self.verdicts) - 1)]
@@ -524,6 +541,14 @@ def main_review() -> int:
     steps = [p for n, p in seen if n == "step"]
     assert any(p["stage"] == "review" and p["ok"] for p in steps), steps
     assert any(n == "agent_output" and p["stage"] == "review" for n, p in seen)
+    # The reviewer was given the evidence it needs to reject against: the
+    # pre-task baseline commit and the test stage's output.
+    assert stub.review_prompts, stub.review_calls
+    rp = stub.review_prompts[0]
+    base = rp.split("BASE COMMIT: ", 1)[1].splitlines()[0].strip()
+    assert re.fullmatch(r"[0-9a-f]{4,40}", base), rp
+    assert f"git diff {base}..HEAD" in rp, rp
+    assert "TEST RESULTS:" in rp and "MUST emit REJECT" in rp, rp
 
     # 2) REJECT then APPROVE: one fix iteration (iterations == 2), then DONE.
     cfg, stub, seen, report, out = one_case([
@@ -653,7 +678,9 @@ def main_review() -> int:
 
 def main_state_review() -> int:
     """Status.REVIEW exists, is non-terminal, and Task round-trips it."""
-    from slop_churner.state import Status, Task, TERMINAL
+    import json
+
+    from slop_churner.state import State, Status, Task, TERMINAL
 
     assert Status.REVIEW.value == "review"
     assert Status.REVIEW not in TERMINAL, "REVIEW is a non-terminal status"
@@ -666,6 +693,14 @@ def main_state_review() -> int:
     assert t2.title == t.title and t2.description == t.description
     assert t2.iterations == 0 and t2.last_error is None
 
+    # The pre-task baseline round-trips through to_dict/from_dict, and a task
+    # written before the field existed still loads (with no baseline).
+    assert t.base_commit is None, "base_commit must default to None"
+    t.base_commit = "abc1234"
+    assert t.to_dict()["base_commit"] == "abc1234", t.to_dict()
+    assert Task.from_dict(t.to_dict()).base_commit == "abc1234"
+    assert Task.from_dict({k: v for k, v in d.items() if k != "base_commit"}).base_commit is None
+
     # Config: self_review defaults to True, can be turned off.
     tmp = Path(tempfile.mkdtemp(prefix="slop-churner-state-"))
     repo = tmp / "proj"
@@ -674,6 +709,20 @@ def main_state_review() -> int:
     assert Config(repo=repo, base_branch="main", agent_cmd="pi").self_review is True
     assert Config(repo=repo, base_branch="main", agent_cmd="pi",
                   self_review=False).self_review is False
+
+    # State.save/load keeps the baseline, and a state.json written before the
+    # key existed still loads.
+    st = State(prompt="p", base_branch="main", test_cmd="true", tasks=[t])
+    st.save(tmp / "state.json")
+    loaded = State.load(tmp / "state.json")
+    assert loaded is not None and loaded.tasks[0].base_commit == "abc1234", \
+        "state.json must round-trip base_commit"
+    raw = json.loads((tmp / "state.json").read_text())
+    raw["tasks"][0].pop("base_commit")
+    (tmp / "state.json").write_text(json.dumps(raw))
+    legacy = State.load(tmp / "state.json")
+    assert legacy is not None and legacy.tasks[0].base_commit is None, \
+        "an old state.json without base_commit must still load"
 
     print("\nSMOKE TEST (state/review) PASSED")
     return 0
