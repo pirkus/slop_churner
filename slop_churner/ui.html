@@ -959,8 +959,12 @@ function planReview(data) {
     stageRow.appendChild(caption);
     const stageErr = document.createElement("div");
     stageErr.className = "wferr";
+    // The gate is the run's own: this area *is* the awaiting-approval view, so
+    // its switches are writable here, and `wfToggleStage` hands them back after
+    // each PUT (see wfSyncPlanToggles for the ones a canvas edit moved).
+    const canEdit = data.status === "awaiting_approval";
     for (const stage of optional) {
-      stageRow.appendChild(wfToggleRow(stage, true, stageErr, data.id).row);
+      stageRow.appendChild(wfToggleRow(stage, canEdit, stageErr, data.id).row);
     }
     wrap.append(stageRow, stageErr);
   }
@@ -1480,6 +1484,11 @@ function wfToggleRow(stage, editable, errEl, runId) {
   const row = document.createElement("div");
   row.className = "wftoggle";
   row.dataset.stage = stage.stage_key;
+  // The gate this box was drawn with, kept on the row so `wfSyncPlanToggles` can
+  // hand the switch back to the user instead of guessing at the panel it lives
+  // in (a canvas node and the approve area are editable on the same terms, but
+  // only the node knows it by asking `wfEditable()`).
+  row.dataset.editable = editable ? "1" : "0";
   const label = document.createElement("label");
   const box = document.createElement("input");
   box.type = "checkbox";
@@ -1501,7 +1510,7 @@ function wfToggleRow(stage, editable, errEl, runId) {
 async function wfToggleStage(stage, box, editable, errEl, runId) {
   const wanted = box.checked;
   errEl.textContent = "";
-  box.disabled = true;
+  box.disabled = true;                  // one PUT at a time from one box
   try {
     wfAfterEdit(stage, await api(`/api/runs/${runId}/workflow`, {
       method: "PUT",
@@ -1513,8 +1522,15 @@ async function wfToggleStage(stage, box, editable, errEl, runId) {
     // 400 (this stage has no switch to flip) or 409 (this run is past plan
     // review): the box goes back to the switch the server actually has.
     box.checked = !wanted;
-    box.disabled = !editable;
     esc(errEl, e.message);
+  } finally {
+    // A switch has to survive being used. The lock above is only for the request
+    // in flight: the canvas node this box sits on is redrawn from the server's
+    // copy (so its box is a fresh one either way), but the approve-area box is
+    // outside `#workflow` and stays exactly where it was. Handing it back here
+    // is what keeps `off` reversible from next to Approve — otherwise the user
+    // could only turn the stage back on by reselecting the run.
+    box.disabled = !editable;
   }
 }
 
@@ -1569,6 +1585,10 @@ function wfAfterEdit(stage, r, savedText) {
   // is gone by the time the answer arrives.
   wfSaved = { key: stage.stage_key, text: savedText };
   refreshWorkflow();
+  // `refreshWorkflow` replaces the canvas and nothing else: the approve-area row
+  // is outside `#workflow`, so the same server copy has to re-check the box next
+  // to Approve (and, from there, re-check the node's own box on the next draw).
+  wfSyncPlanToggles(selectedWorkflow);
 }
 
 // Replace the panel in place: a full `selectRun` would rebuild the detail and
@@ -1589,9 +1609,15 @@ function refreshWorkflow() {
 function wfSyncPlanToggles(workflow) {
   const row = document.querySelector(".planwf");
   if (!row) return;
-  for (const stage of wfOptionalStages(workflow)) {
-    const box = row.querySelector(`[data-stage="${stage.stage_key}"] .wfcheck`);
-    if (box) box.checked = !!stage.enabled;
+  const byKey = new Map(wfOptionalStages(workflow).map((s) => [s.stage_key, s]));
+  for (const toggle of row.querySelectorAll(".wftoggle")) {
+    const stage = byKey.get(toggle.dataset.stage);
+    const box = toggle.querySelector(".wfcheck");
+    if (!stage || !box) continue;
+    // Both halves of a switch: the value the server holds, and whether the box
+    // is still allowed to change it (a toggle rolls back, it does not remove).
+    box.checked = !!stage.enabled;
+    box.disabled = toggle.dataset.editable !== "1";
   }
 }
 

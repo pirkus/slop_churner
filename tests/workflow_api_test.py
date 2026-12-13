@@ -28,7 +28,10 @@ Covered here, over HTTP with a stubbed agent (the `tests/web_smoke.py` style):
 * only the `optional` stage (self-review) can be toggled, and switching it off
   really does take it out of the approved run: the step history has no review
   row, the reviewer agent is never called, and `state.json` holds the graph
-  `_worker` handed to the engine — which a later retry walks too;
+  `_worker` handed to the engine — which a later retry walks too; and the same
+  `PUT` switches it back on, so the run approved after the way back does call
+  the reviewer again (a checkbox the UI cannot re-check would strand a user with
+  a one-way switch — `tests/workflow_canvas_test.js` holds the UI end of that);
 * the toggle survives everything between flipping it and approving: `GET` reports
   the review stage with `enabled` 0 (the stored column, not a coerced flag),
   editing the plan through `PUT /api/runs/{id}/plan` leaves the run's workflow
@@ -819,6 +822,61 @@ def test_toggle_off_survives_plan_edits_and_approval(tmp: Path) -> None:
         api_call("POST", f"{s.base}/api/runs/{rid}/discard")
 
 
+def test_toggling_the_stage_back_on_puts_it_back_in_the_run(tmp: Path) -> None:
+    """The switch is two-way all the way down to the run that gets approved.
+
+    The same `PUT …/workflow` that turns self-review off turns it back on: one
+    stage entry, `enabled: true`, writing the stored column back to 1. That is
+    the direction a UI can strand a user in (a checkbox left `disabled` after a
+    successful toggle is a switch that only flips one way), so it is checked here
+    end to end as well as in `tests/workflow_canvas_test.js`: the run approved
+    after the way back *on* really does call the reviewer again.
+    """
+    with served(tmp) as s:
+        rid = planned_run(s)
+        url = f"{s.base}/api/runs/{rid}/workflow"
+        api_call("PUT", url, {"stages": [{"stage_key": REVIEW, "enabled": False}]})
+        check("the stage starts off",
+              s.ctx.store.load_workflow(rid).stage(REVIEW).enabled is False,
+              raw_stage_flags(s.ctx.store, rid))
+
+        api_call("PUT", url, {"stages": [{"stage_key": REVIEW, "enabled": True}]})
+        wf = api_call("GET", url)
+        check("the same PUT turns it back on",
+              stage(wf, REVIEW)["enabled"] is True, wf["stages"])
+        check("...by writing the stored column back to 1",
+              raw_stage_flags(s.ctx.store, rid)[REVIEW] == 1,
+              raw_stage_flags(s.ctx.store, rid))
+        check("and every stage of the shipped pipeline is enabled again",
+              all(stage(wf, k)["enabled"] for k in
+                  (IMPLEMENT, TEST, REVIEW, PR, FIX, DONE)),
+              [stage(wf, k)["enabled"] for k in (IMPLEMENT, TEST, REVIEW, PR, FIX, DONE)])
+
+        params = api_call("GET", f"{s.base}/api/runs/{rid}")["params"]
+        cfg = _build_cfg({**params, "repo": str(s.repo)}, s.ctx.store.get_workflow(rid))
+        check("so the Config _worker builds says self-review again",
+              cfg.self_review is True, cfg.self_review)
+
+        api_call("POST", f"{s.base}/api/runs/{rid}/approve")
+        run = wait_for(f"{s.base}/api/runs/{rid}", "status",
+                       {"awaiting_acceptance", "error", "failed"})
+        check("the run approved after the way back on finished",
+              run["status"] == "awaiting_acceptance", run["status"])
+
+        stages = [step["stage"] for step in
+                  api_call("GET", f"{s.base}/api/runs/{rid}/tasks/1")["steps"]]
+        check("the review stage it was switched back on for really ran",
+              stages == [IMPLEMENT, TEST, REVIEW, PR], stages)
+        check("which is to say the reviewer agent was called",
+              len(s.stub.review_prompts) == 1, s.stub.review_prompts)
+
+        saved = State.load(Config(repo=s.repo, base_branch="main").state_path)
+        check("state.json holds the graph with review back in it",
+              saved is not None and Workflow.from_dict(saved.workflow)
+              .stage(REVIEW).enabled is True, saved.workflow if saved else None)
+        api_call("POST", f"{s.base}/api/runs/{rid}/discard")
+
+
 def test_retry_reuses_the_stored_workflow(tmp: Path) -> None:
     with served(tmp) as s:
         rid = planned_run(s)
@@ -942,6 +1000,7 @@ def main() -> int:
         test_two_runs_keep_their_own_prompts_and_their_own_graphs,
         test_approved_run_walks_the_edited_graph,
         test_toggle_off_survives_plan_edits_and_approval,
+        test_toggling_the_stage_back_on_puts_it_back_in_the_run,
         test_retry_reuses_the_stored_workflow,
         test_workflow_edits_close_once_the_run_leaves_approval,
         test_workflow_endpoints_answer_over_http2_too,

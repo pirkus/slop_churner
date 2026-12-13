@@ -213,9 +213,13 @@ Features:
   no text to send — and the same checkbox row is drawn in the plan review area,
   so which stages the run will run is decided where the plan is approved. A
   refused switch (a stage that is not optional, a run past plan review) leaves the
-  checkbox on the stored value and shows the server's message on the node. The
-  node keeps its place in the graph, so the stage can be switched back on, and the
-  approved run then records `implement`, `test`, `pr` with no review step.
+  checkbox on the stored value and shows the server's message where it was clicked.
+  Either checkbox is locked only while its own PUT is in flight and handed back
+  when the answer lands, and a switch moved on a node is mirrored in the plan
+  review area (and vice versa) off the server's copy — so the stage is a toggle,
+  not a removal: the node keeps its place in the graph, the approved run of an off
+  stage records `implement`, `test`, `pr` with no review step, and switching it
+  back on before approving puts the reviewer agent back in that run.
 
 History is kept in a local SQLite database (`$SLOP_CHURNER_DB`, else
 `~/.slop-churner/slop-churner.db`) with `runs`, `tasks` and `steps` tables, so old runs and
@@ -451,14 +455,18 @@ acceptance; they do not affect local task execution.
 - No cost/token budgeting yet (only wall-clock timeouts and iteration caps).
 - The planner is a single agent call; a critic/refine pass could improve task
   quality.
-- The workflow API edits what a stage says and whether the optional stage runs,
-  not the graph's *shape*: `edges`, `entry`, `terminal`, `add_stage` and
-  `remove_stage` are refused with 400 by `PUT /api/runs/<id>/workflow` and
-  `POST /api/runs/<id>/workflow/reset` alike. Every body they do save is the
+- The workflow API and the canvas both edit what a stage says and whether the
+  optional stage runs, not the graph's *shape*: `edges`, `entry`, `terminal`,
+  `add_stage` and `remove_stage` are refused with 400 by
+  `PUT /api/runs/<id>/workflow` and `POST /api/runs/<id>/workflow/reset` alike,
+  and the canvas offers no control that the API refuses — it draws the nodes and
+  arrows, edits each stage's prompt and carries the optional stage's **enabled**
+  checkbox (on the node and in the plan review area), but nothing adds a stage,
+  reorders them or moves an edge. So turning self-review off is a flag on the
+  stage row, never a deletion from the graph. Every body they do save is the
   run's own (see the workflow endpoints above); what is not done yet is having
-  the runner send those saved bodies instead of `prompts.DEFAULT_TEMPLATES`; and
-  the web canvas draws the graph and edits its stage prompts, without being able
-  to redraw the graph or flip a stage on and off (that stays an API call).
+  the runner send those saved bodies instead of `prompts.DEFAULT_TEMPLATES`, and
+  making the stage set itself editable.
 
 ## Development
 

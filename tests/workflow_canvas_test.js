@@ -206,6 +206,11 @@ const context = vm.createContext({
   document: {
     createElement: (name) => element(name),
     createElementNS: (ns, name) => element(name, ns),
+    // A canvas edit reaches outside `#workflow`: `wfSyncPlanToggles` asks the
+    // document for the approve-area row, so the fake document resolves selectors
+    // over the detail element it owns (the panel is refreshed into `detail`).
+    querySelector: (sel) => detail.querySelector(sel),
+    querySelectorAll: (sel) => detail.querySelectorAll(sel),
   },
   $: (id) => findById(detail, id),
   esc: (el, text) => { el.textContent = text ?? ''; },
@@ -628,6 +633,8 @@ async function liveFlagChecks() {
     'the redraw drops the review prompt editor');
   assert.equal(findOne(flippedReview, 'wfcheck').checked, false,
     'the redrawn box reads the switch back off the server copy');
+  assert.equal(findOne(flippedReview, 'wfcheck').disabled, false,
+    'and it is still writable: switching a stage off is a move, not a removal');
   const offNote = findOne(flippedReview, 'wfnote');
   assert.equal(offNote.className, 'wfnote saved');
   assert.match(offNote.textContent, /switched off/);
@@ -642,6 +649,7 @@ async function liveFlagChecks() {
   context.calls.length = 0;
   context.apiResult = { ok: true, workflow };
   const back = findOne(nodeOf(flippedPanel, 'review'), 'wfcheck');
+  assert.equal(back.disabled, false, 'the box the redraw drew is in the user\'s hands');
   back.checked = true;
   await back.onchange();
   assert.deepEqual(JSON.parse(context.calls[context.calls.length - 1].opts.body),
@@ -704,12 +712,18 @@ async function liveFlagChecks() {
   assert.ok(planFrom > 0 && planTo > planFrom, 'ui.html has a plan review section');
   vm.runInContext(html.slice(planFrom, planTo), context);
   vm.runInContext('selectedWorkflow = workflow', context);
+  // The approve area is the awaiting-approval view, and it is the one place the
+  // task says the choice should be made: put the context in that state so the
+  // switches it draws are drawn under the same gate the canvas uses.
+  vm.runInContext('selectedStatus = "awaiting_approval"', context);
   context.__plan = {
     id: 7, status: 'awaiting_approval', plan_test_cmd: 'pytest -q', params: {},
     tasks: [{ task_id: 1, title: 'add the flag', description: 'and a test',
               status: 'pending', iterations: 0 }],
   };
   const plan = vm.runInContext('planReview(__plan)', context);
+  // A canvas edit syncs this row through the document, which is what it lives in.
+  detail.appendChild(plan);
   assert.equal(findAll(plan, 'planwf').length, 1,
     'the plan-review/approve area carries the optional stages row');
   const planToggles = findAll(plan, 'wftoggle');
@@ -742,6 +756,82 @@ async function liveFlagChecks() {
     'and the canvas is redrawn with the review stage off before approving');
   assert.equal(findAll(canvas, 'wfprompt').length, workflow.stages.length - 1,
     'every stage that still runs keeps its editor, the switched-off one loses it');
+
+  // The switch next to Approve has to still be a switch after it is used. The
+  // canvas box is thrown away by the redraw that answers its PUT, but this box
+  // is outside `#workflow`: a box left disabled here would make review a stage
+  // the user can only turn off from the approve area, and could only turn back
+  // on by reloading the run.
+  assert.equal(approveBox.checked, false, 'it keeps the value the user set');
+  assert.equal(approveBox.disabled, false,
+    'a successful switch leaves the approve-area box writable, not spent');
+
+  // So review can be switched back on from where it was switched off.
+  context.calls.length = 0;
+  context.apiResult = { ok: true, workflow };   // the server's copy has review back on
+  approveBox.checked = true;
+  await approveBox.onchange();
+  assert.deepEqual(JSON.parse(context.calls[context.calls.length - 1].opts.body),
+    { stages: [{ stage_key: 'review', enabled: true }] },
+    'switching it back on PUTs the same {stage_key, enabled} edit');
+  const backOn = findById(detail, 'workflow');
+  assert.ok(!hasClass(nodeOf(backOn, 'review'), 'off'),
+    'the canvas node comes back into the pipeline');
+  assert.equal(findAll(nodeOf(backOn, 'review'), 'wfprompt').length, 1,
+    'with its prompt editor back');
+  assert.equal(approveBox.checked, true);
+  assert.equal(approveBox.disabled, false, 'and the approve-area switch is still in hand');
+
+  // A refusal in the approve area: say why, roll back, and keep the switch usable.
+  context.calls.length = 0;
+  context.apiError = new Error(
+    'run 7 is past plan review (status running): the workflow is fixed');
+  approveBox.checked = false;
+  await approveBox.onchange();
+  const planErr = findOne(plan, 'wferr');
+  assert.equal(planErr.className, 'wferr');
+  assert.equal(planErr.textContent,
+    'run 7 is past plan review (status running): the workflow is fixed',
+    'the approve area shows the server\'s refusal');
+  assert.equal(approveBox.checked, true, 'a refused approve-area switch rolls back');
+  assert.equal(approveBox.disabled, false, 'and stays usable after the refusal');
+  assert.equal(findAll(nodeOf(findById(detail, 'workflow'), 'review'), 'wfprompt').length, 1,
+    'a refused approve-area switch does not redraw the canvas');
+  context.apiError = null;
+
+  // The lock is only for the request in flight: the box is the same one, handed
+  // back when the answer lands.
+  let settle;
+  context.apiResult = new Promise((resolve) => { settle = resolve; });
+  context.calls.length = 0;
+  approveBox.checked = false;
+  const pending = approveBox.onchange();
+  assert.equal(approveBox.disabled, true, 'one PUT at a time from one box');
+  const offAgain = JSON.parse(JSON.stringify(workflow));
+  offAgain.stages[2].enabled = false;
+  settle({ ok: true, workflow: offAgain });
+  await pending;
+  assert.equal(approveBox.disabled, false, 'and unlocked when the answer lands');
+  assert.equal(approveBox.checked, false, 'with the switch the server took');
+  context.apiResult = { ok: true, workflow };
+
+  // The other end of the same switch: flipping the node's box has to re-check
+  // the approve-area box off the server's copy (that is `wfSyncPlanToggles`),
+  // rather than leave the two boxes disagreeing while the plan is approved.
+  const nodeNow = nodeOf(findById(detail, 'workflow'), 'review');
+  const nodeBox = findOne(nodeNow, 'wfcheck');
+  assert.equal(nodeBox.checked, false, 'the node shows the switch the approve area moved');
+  nodeBox.checked = true;
+  context.calls.length = 0;
+  await nodeBox.onchange();
+  assert.deepEqual(JSON.parse(context.calls[context.calls.length - 1].opts.body),
+    { stages: [{ stage_key: 'review', enabled: true }] },
+    'the node box PUTs the same edit the approve area does');
+  assert.equal(approveBox.checked, true,
+    'a switch moved on the canvas is mirrored next to Approve from the server copy');
+  assert.equal(approveBox.disabled, false, 'mirrored, not left disabled');
+  assert.ok(!hasClass(nodeOf(findById(detail, 'workflow'), 'review'), 'off'),
+    'and the canvas is redrawn with review back in the pipeline');
 
   console.log('Workflow canvas checks passed.');
 })().catch((error) => { console.error(error); process.exitCode = 1; });
