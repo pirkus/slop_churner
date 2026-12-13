@@ -62,7 +62,8 @@ def _apply_workflow(state: State, cfg: Config, workflow: dict | None) -> None:
     if workflow is not None:
         state.workflow = workflow
     elif state.workflow is None:
-        state.workflow = default_workflow(self_review=cfg.self_review).to_dict()
+        state.workflow = default_workflow(
+            self_review=cfg.self_review, thinking=cfg.thinking).to_dict()
     state.save(cfg.state_path)
 
 
