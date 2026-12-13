@@ -213,7 +213,7 @@ POST /api/runs/<id>/accept            # publish the staged branch and create a P
 POST /api/runs/<id>/discard           # discard the staged run (branch + worktrees)
 GET  /api/runs/<id>/plan              # the run's plan: tasks + test_cmd
 PUT  /api/runs/<id>/plan              # edit it while the run awaits approval
-GET  /api/runs/<id>/workflow          # the run's stage graph + its prompt templates
+GET  /api/runs/<id>/workflow          # the run's stage graph + its own prompt bodies
 PUT  /api/runs/<id>/workflow          # edit prompts / turn the optional stage off
 POST /api/runs/<id>/workflow/reset    # one stage back to its built-in prompt
 ```
@@ -231,10 +231,31 @@ and `POST …/workflow/reset` `{"stage_key": …}`, both only while the run is
 stage's `prompts.REQUIRED_PLACEHOLDERS` (400 naming the ones that are missing),
 `enabled` is refused for a stage that is not `optional` — today only the
 self-review stage is — and a request that tries to reshape the graph (`edges`,
-`entry`, `terminal`, `add_stage`, `remove_stage`) is refused with 400:
-stage order and edges are not editable through the API yet. What is saved here
-is what the run walks: `_worker` hands the stored graph to the engine, so an
-approved run — and a retry of its failed task — executes the edited pipeline.
+`entry`, `terminal`, `add_stage`, `remove_stage`) is refused with 400 by
+*both* endpoints, a reset being an edit like any other rather than an edit that
+accepts the keys it cannot apply and drops them: stage order and edges are not
+editable through the API yet.
+
+What is stored here is the run's own, in both halves. The stage graph lives in
+`workflow_stages` / `workflow_edges`, seeded when the run is created: turning one
+run's self-review off leaves every other run's on. A saved prompt body lives on
+the stage row of the run that saved it (`workflow_stages.prompt_body`), and while
+a run has saved none its stage sends the shipped body of the `prompt_templates`
+row its `template_key` names. So "the review prompt of run 7" is a body only run 7
+reads: `GET /workflow` on another run still reports its own, a run created after
+the edit gets the shipped text, and resetting one run's stage undoes that run's
+edit instead of overwriting a body other runs are sending. (A database written by
+a build that kept prompt edits in the shared template row is migrated into the
+same shape: each of its runs is given its own copy of the body it was already
+sending, and the shared row goes back to the shipped text.)
+
+What the graph decides is already honoured: on approval `web._worker` hands the
+stored workflow to `engine.run`, `engine._apply_workflow` writes it to
+`state.json`, and `runner.run_task` walks it — so an approved run, and a retry of
+one of its failed tasks, executes the edited pipeline. The prompt bodies a run
+saves are exposed and edited through these endpoints, and stored per run for the
+stage that reads them; rendering each agent stage from the run's saved body,
+instead of from `prompts.DEFAULT_TEMPLATES`, is the next step.
 
 `POST /api/runs` also accepts `isolation` (`none` or `firecracker`, default
 `none`), validated exactly like the CLI's `--isolation`: an unknown mode is
@@ -363,6 +384,11 @@ acceptance; they do not affect local task execution.
   The optional self-review stage is skipped when the graph leaves it out or marks
   it disabled, and `--no-self-review` stays the single switch that seeds the
   default graph rather than a second flag the runner also honours.
+  What each agent stage *says* is data too, stored per run next to the graph
+  (`workflow_stages.prompt_body`, edited through `PUT /api/runs/{id}/workflow`):
+  `GET`/`reset` already read and restore that run's own body, and having the
+  runner render a stage from it instead of from `prompts.DEFAULT_TEMPLATES` is
+  the step that follows.
 - **The fix loop is the inner loop.** `test`, `self-review` and `PR` are
   gates; failing any of them routes back to the `fix` agent with the
   captured failure log, up to `--max-iterations`. `self-review` is advisory
@@ -391,10 +417,12 @@ acceptance; they do not affect local task execution.
 - No cost/token budgeting yet (only wall-clock timeouts and iteration caps).
 - The planner is a single agent call; a critic/refine pass could improve task
   quality.
-- Each run's stage graph is stored per run and its prompts are editable through
-  the web API, but the graph's *shape* is not yet: `PUT /api/runs/<id>/workflow`
-  changes what a stage says and whether the optional one runs, not which stages
-  exist or how they are wired.
+- The workflow API edits what a stage says and whether the optional stage runs,
+  not the graph's *shape*: `edges`, `entry`, `terminal`, `add_stage` and
+  `remove_stage` are refused with 400 by `PUT /api/runs/<id>/workflow` and
+  `POST /api/runs/<id>/workflow/reset` alike. Every body they do save is the
+  run's own (see the workflow endpoints above); what is not done yet is having
+  the runner send those saved bodies instead of `prompts.DEFAULT_TEMPLATES`.
 
 ## Development
 
@@ -405,8 +433,8 @@ python3 tests/retry_test.py   # offline retry/failure-handling test (dirty base,
 python3 tests/review_db_test.py  # review verdict in the steps DB (event -> DB -> API, migration)
 python3 tests/review_report_test.py  # final-iteration review rejection: reported findings
 python3 tests/store_test.py   # store archive support + schema migrations
-python3 tests/workflow_db_test.py  # per-run stage graph + seeded prompt templates in the DB
+python3 tests/workflow_db_test.py  # per-run stage graph + per-run prompt bodies in the DB
 python3 tests/workflow_state_test.py  # the stage graph in state.json: build/save/load/resume
 python3 tests/workflow_runner_test.py  # the runner walking the stage graph: order, fix routing, review on/off, attempt cap
-python3 tests/workflow_api_test.py  # the /workflow endpoints: read, edit prompts, toggle review, reset, refusals
+python3 tests/workflow_api_test.py  # the /workflow endpoints: read, edit prompts, per-run isolation, toggle review, reset, refusals
 ```

@@ -163,11 +163,14 @@ def _isolation_mode(params: dict[str, Any]) -> str:
     return mode
 
 
-#: Body keys that would reshape the graph itself. The workflow endpoints edit
-#: what a stage *says* (and whether an optional stage runs), not which stages
-#: exist or in which order they run; a request that asks for the latter is
-#: refused outright rather than half-applied, so nobody loses the half they
-#: did get without noticing the other half was dropped.
+#: Body keys that would reshape the graph itself. The workflow endpoints —
+#: `PUT /api/runs/{id}/workflow` and `POST /api/runs/{id}/workflow/reset` alike —
+#: edit what a stage *says* (and whether an optional stage runs), not which stages
+#: exist or in which order they run; a request that asks for the latter is refused
+#: outright rather than half-applied, so nobody loses the half they did get without
+#: noticing the other half was dropped. Checked for both endpoints because a reset
+#: is an edit too, and accepting the key while dropping it is exactly the
+#: half-applied answer this rule exists to avoid.
 _GRAPH_EDIT_KEYS: tuple[str, ...] = (
     "edges", "entry", "terminal", "add_stage", "remove_stage",
 )
@@ -176,13 +179,14 @@ _GRAPH_EDIT_KEYS: tuple[str, ...] = (
 def _api_workflow(wf: dict[str, Any]) -> dict[str, Any]:
     """``Store.get_workflow`` rows in the shape the workflow endpoints answer with.
 
-    The store keeps prompt bodies in their own ``prompts`` map because
-    ``prompt_templates`` is shared by every run; the API puts each body on the
-    stage it belongs to — next to the ``template_key`` it came from — plus
-    ``default_prompt``, the shipped text ``POST /api/runs/{id}/workflow/reset``
-    puts back. A stage with no template at all (``done`` runs nothing) answers
-    ``None`` for both instead of being left out, so a UI renders every stage it
-    was handed.
+    The store reports the bodies in their own ``prompts`` map — each one already
+    this run's own text, either the body ``PUT /api/runs/{id}/workflow`` saved on
+    the run's stage row or the shipped body that row falls back to (see
+    ``store.get_workflow``); the API puts each body on the stage it belongs to —
+    next to the ``template_key`` it came from — plus ``default_prompt``, the
+    shipped text ``POST /api/runs/{id}/workflow/reset`` puts back. A stage with no
+    template at all (``done`` runs nothing) answers ``None`` for both instead of
+    being left out, so a UI renders every stage it was handed.
     """
     return {
         "entry": wf["entry"],
@@ -714,6 +718,23 @@ class Handler(BaseHTTPRequestHandler):
         self.ctx.hub.publish(run_id, {"name": "workflow_updated", "data": wf})
         self._json(200, {"ok": True, "workflow": wf})
 
+    def _refuse_graph_edit(self, body: dict[str, Any]) -> bool:
+        """Refuse a workflow request that asks to reshape the graph; True if refused.
+
+        Called by both `PUT /api/runs/{id}/workflow` and
+        `POST /api/runs/{id}/workflow/reset`: the keys are named, and what *is*
+        editable is spelled out. Answering 200 while silently ignoring them would
+        tell the caller their pipeline changed when it did not.
+        """
+        reshaping = [key for key in _GRAPH_EDIT_KEYS if key in body]
+        if not reshaping:
+            return False
+        self._json(400, {"error": f"{', '.join(reshaping)} not supported: stage "
+                                 "order/edges are not editable yet (a workflow "
+                                 "request can change a stage's 'prompt' and, for "
+                                 "an optional stage, its 'enabled' switch)"})
+        return True
+
     def _update_workflow(self, run_id: int) -> None:
         """Edit this run's stage prompts (and the optional stage's switch).
 
@@ -733,12 +754,7 @@ class Handler(BaseHTTPRequestHandler):
         if wf is None:
             return
         b = self._body()
-        reshaping = [key for key in _GRAPH_EDIT_KEYS if key in b]
-        if reshaping:
-            self._json(400, {"error": f"{', '.join(reshaping)} not supported: stage "
-                                     "order/edges are not editable yet (a workflow "
-                                     "request can change a stage's 'prompt' and, for "
-                                     "an optional stage, its 'enabled' switch)"})
+        if self._refuse_graph_edit(b):
             return
         raw = b.get("stages")
         if not isinstance(raw, list) or not raw:
@@ -834,15 +850,20 @@ class Handler(BaseHTTPRequestHandler):
         """Put one stage's prompt back to its shipped `prompts.DEFAULT_TEMPLATES` body.
 
         Body: ``{'stage_key': 'review'}``. Same status gate as the edit, and the
-        same refusals: a stage the run does not have is a 404, a stage that sends
-        no prompt (400 — `run_tests` and `open_pr` ship an empty body) has no
-        built-in text to go back to. A reset is an edit, just to the shipped text
-        instead of the caller's own.
+        same refusals: a request that asks to reshape the graph is refused before
+        anything is reset (see `_GRAPH_EDIT_KEYS`), a stage the run does not have is
+        a 404, and a stage that sends no prompt (400 — `run_tests` and `open_pr`
+        ship an empty body) has no built-in text to go back to. A reset is an edit,
+        just to the shipped text instead of the caller's own, so it is refused on
+        the same grounds as one.
         """
         wf = self._workflow_edit_gate(run_id)
         if wf is None:
             return
-        stage_key = self._body().get("stage_key")
+        b = self._body()
+        if self._refuse_graph_edit(b):
+            return
+        stage_key = b.get("stage_key")
         if not isinstance(stage_key, str) or not stage_key.strip():
             self._json(400, {"error": "'stage_key' must name a stage of this run"})
             return

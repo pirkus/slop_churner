@@ -4,7 +4,9 @@
 shipped prompt bodies, `slop_churner/workflow.py` is that graph, and
 `slop_churner/engine.py` takes it as `workflow=`. What was missing is the door a
 user walks through: `GET`/`PUT /api/runs/{id}/workflow` and
-`POST /api/runs/{id}/workflow/reset` in `slop_churner/web.py`.
+`POST /api/runs/{id}/workflow/reset` in `slop_churner/web.py` — endpoints for
+*this run's* workflow, in the sense that nothing one run edits through them is
+any other run's.
 
 Covered here, over HTTP with a stubbed agent (the `tests/web_smoke.py` style):
 
@@ -20,12 +22,20 @@ Covered here, over HTTP with a stubbed agent (the `tests/web_smoke.py` style):
   placeholders), when it turns a non-optional stage on or off, when it carries
   `edges`/`entry`/`terminal`/`add_stage`/`remove_stage`, or when it names a
   stage the run does not have;
+* `POST …/workflow/reset` is refused the same way for the same keys — a reset is
+  an edit, so a body asking to reshape the graph is a 400 there too and nothing
+  is reset, rather than 200 with the stage reset and the graph keys dropped;
 * only the `optional` stage (self-review) can be toggled, and switching it off
   really does take it out of the approved run: the step history has no review
   row, the reviewer agent is never called, and `state.json` holds the graph
   `_worker` handed to the engine — which a later retry walks too;
 * `POST …/workflow/reset` puts the shipped text back, and both edits are 409
   once the run leaves `awaiting_approval`;
+* two runs parked at once keep their own copy of everything these endpoints
+  edit: each has its own graph (toggling one run's self-review leaves the
+  other's on) and its own saved prompt bodies — a `PUT` on one run leaves the
+  other, the stage it did not name, and a run created afterwards on the shipped
+  text, and a reset through one run undoes that run's edit only;
 * all of it over the same port's cleartext HTTP/2 as over HTTP/1.1, since the
   routes are dispatch-level (`tests/http2_smoke.py`'s h2c client).
 
@@ -169,6 +179,21 @@ def wait_for(url: str, key: str, values: set[str], timeout: float = 30) -> dict:
             return d
         time.sleep(0.1)
     raise TimeoutError(f"{key} never reached {values}")
+
+
+def wait_for_claim(s: SimpleNamespace, run_id: int, timeout: float = 30) -> None:
+    """Wait until ``run_id``'s worker has let go of the repo.
+
+    The claim is what makes "one active run per repo" true, and a parked run
+    only gives it up in the worker's own cleanup — which lands a moment after
+    its status does. A test that wants a *second* run on the same repo has to
+    wait for that, or its `POST /api/runs` is a 409 about the first run.
+    """
+    deadline = time.time() + timeout
+    while run_id in s.ctx.workers:
+        time.sleep(0.05)
+        if time.time() > deadline:
+            raise TimeoutError(f"run {run_id} never released the repo claim")
 
 
 def planned_run(s: SimpleNamespace) -> int:
@@ -521,6 +546,153 @@ def test_put_refuses_reshaping_the_graph(tmp: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
+# POST /api/runs/{id}/workflow/reset refuses the same reshaping `PUT` refuses
+# ---------------------------------------------------------------------------
+
+def test_reset_refuses_reshaping_the_graph(tmp: Path) -> None:
+    """A reset is an edit, so it is refused on the same grounds as one.
+
+    The rule exists so a request is never half-applied: `PUT` refuses outright,
+    and `POST …/workflow/reset` must answer the same way rather than reset the
+    stage it understood and silently drop the `edges`/`entry`/`terminal`/
+    `add_stage`/`remove_stage` it was also handed.
+    """
+    with served(tmp) as s:
+        rid = planned_run(s)
+        url = f"{s.base}/api/runs/{rid}/workflow"
+        api_call("PUT", url, {"stages": [{"stage_key": REVIEW, "prompt": CUSTOM_REVIEW}]})
+        before = api_call("GET", url)
+
+        bodies = [
+            {"stage_key": REVIEW,
+             "edges": [{"source": TEST, "outcome": "pass", "target": PR}]},
+            {"stage_key": REVIEW, "entry": FIX},
+            {"stage_key": REVIEW, "terminal": REVIEW},
+            {"stage_key": REVIEW, "add_stage": {"stage_key": "lint", "handler": "run_tests"}},
+            {"stage_key": REVIEW, "remove_stage": REVIEW},
+            # A body that asks only to reshape: refused as a graph edit, before
+            # the missing 'stage_key' it also has.
+            {"remove_stage": REVIEW},
+        ]
+        for body in bodies:
+            detail = expect_error("POST", f"{url}/reset", 400, body)
+            named = sorted(k for k in body if k != "stage_key")
+            check(f"reset refuses {named[0]} the way PUT does",
+                  "stage order/edges are not editable yet" in detail["error"], detail)
+
+        check("nothing was reset: the edited prompt is still saved",
+              s.ctx.store.stage_prompt(rid, REVIEW) == CUSTOM_REVIEW,
+              s.ctx.store.stage_prompt(rid, REVIEW)[:60])
+        check("and nothing was reshaped: the graph is byte for byte what it was",
+              api_call("GET", url) == before, api_call("GET", url))
+        check("the stored graph is still the seeded one",
+              s.ctx.store.load_workflow(rid) == default_workflow(),
+              s.ctx.store.load_workflow(rid))
+        check("a body that both reshapes and names an unknown stage is refused as a graph edit",
+              "not editable yet" in expect_error(
+                  "POST", f"{url}/reset", 400,
+                  {"stage_key": "polish", "remove_stage": REVIEW})["error"])
+
+
+# ---------------------------------------------------------------------------
+# Every half of a workflow edit belongs to the run it was made for
+# ---------------------------------------------------------------------------
+
+#: Run B's own edit to the same stage: the same placeholder contract, text a test
+#: can tell apart from run A's edit and from the shipped body.
+CUSTOM_REVIEW_B = (
+    "SELF-REVIEW {task_id}: {title}\n\n{description}\n\n"
+    "BASE COMMIT: {base}\nTEST RESULTS: {test_output}\n\n"
+    "Reject whatever the tests do not demonstrate.\n"
+)
+
+
+def test_two_runs_keep_their_own_prompts_and_their_own_graphs(tmp: Path) -> None:
+    """Two runs parked at once: nothing one of them edits is the other's.
+
+    `Store` seeds every run with its own copy of the stage graph, and
+    `PUT /api/runs/{id}/workflow` saves a prompt body on *that run's* stage row
+    (`workflow_stages.prompt_body`), falling back to the shipped template body only
+    while the run has saved none. A prompt edit is therefore as much this run's
+    business as a stage switch is — which is what a test with only one run could
+    never tell. Both directions are checked: an edit must not reach a run that was
+    already parked, a run created afterwards, or a run's own other stages; and a
+    reset must undo one run's edit rather than the body everybody reads.
+    """
+    with served(tmp) as s:
+        a = planned_run(s)
+        wait_for_claim(s, a)
+        b = planned_run(s)
+        wait_for_claim(s, b)
+        url_a, url_b = f"{s.base}/api/runs/{a}/workflow", f"{s.base}/api/runs/{b}/workflow"
+
+        check("both runs hold a copy of the graph of their own",
+              [st["stage_key"] for st in api_call("GET", url_a)["stages"]]
+              == [st["stage_key"] for st in api_call("GET", url_b)["stages"]]
+              and (len(api_call("GET", url_b)["stages"]),
+                   len(api_call("GET", url_b)["edges"])) == (6, 8),
+              api_call("GET", url_b))
+        check("both start on the shipped bodies",
+              all(stage(api_call("GET", url), key)["prompt"]
+                  == prompts.DEFAULT_TEMPLATES[key]
+                  for url in (url_a, url_b) for key in (IMPLEMENT, REVIEW)),
+              stage(api_call("GET", url_b), REVIEW)["prompt"][:60])
+
+        api_call("PUT", url_a, {"stages": [{"stage_key": REVIEW, "enabled": False}]})
+        check("turning run A's self-review off leaves run B's on",
+              stage(api_call("GET", url_b), REVIEW)["enabled"] is True
+              and s.ctx.store.load_workflow(b).stage(REVIEW).enabled is True
+              and s.ctx.store.load_workflow(a).stage(REVIEW).enabled is False,
+              (stage(api_call("GET", url_a), REVIEW), stage(api_call("GET", url_b), REVIEW)))
+
+        api_call("PUT", url_a, {"stages": [{"stage_key": REVIEW, "prompt": CUSTOM_REVIEW}]})
+        check("run A reports the body it saved",
+              stage(api_call("GET", url_a), REVIEW)["prompt"] == CUSTOM_REVIEW
+              and s.ctx.store.stage_prompt(a, REVIEW) == CUSTOM_REVIEW,
+              stage(api_call("GET", url_a), REVIEW)["prompt"][:60])
+        check("run B still reads the shipped body: run A's edit did not become its prompt",
+              stage(api_call("GET", url_b), REVIEW)["prompt"]
+              == prompts.DEFAULT_TEMPLATES[REVIEW]
+              and s.ctx.store.stage_prompt(b, REVIEW) == prompts.DEFAULT_TEMPLATES[REVIEW],
+              s.ctx.store.stage_prompt(b, REVIEW)[:60])
+        check("what run B would reset to is the shipped body as well",
+              stage(api_call("GET", url_b), REVIEW)["default_prompt"]
+              == prompts.DEFAULT_TEMPLATES[REVIEW],
+              stage(api_call("GET", url_b), REVIEW)["default_prompt"][:60])
+        check("run B's stage switch stayed its own through all of that",
+              stage(api_call("GET", url_b), REVIEW)["enabled"] is True
+              and stage(api_call("GET", url_a), REVIEW)["enabled"] is False,
+              (stage(api_call("GET", url_a), REVIEW), stage(api_call("GET", url_b), REVIEW)))
+
+        api_call("PUT", url_b, {"stages": [{"stage_key": REVIEW, "prompt": CUSTOM_REVIEW_B}]})
+        check("each run holds a copy of its own, not two names for one body",
+              s.ctx.store.stage_prompt(a, REVIEW) == CUSTOM_REVIEW
+              and s.ctx.store.stage_prompt(b, REVIEW) == CUSTOM_REVIEW_B,
+              [s.ctx.store.stage_prompt(r, REVIEW)[:40] for r in (a, b)])
+        check("the stage neither run edited is still the shipped body for both",
+              all(s.ctx.store.stage_prompt(r, IMPLEMENT)
+                  == prompts.DEFAULT_TEMPLATES[IMPLEMENT] for r in (a, b)),
+              [s.ctx.store.stage_prompt(r, IMPLEMENT)[:40] for r in (a, b)])
+
+        check("a reset through run B puts the shipped body back for run B alone",
+              stage(api_call("POST", f"{url_b}/reset", {"stage_key": REVIEW})["workflow"],
+                    REVIEW)["prompt"] == prompts.DEFAULT_TEMPLATES[REVIEW]
+              and s.ctx.store.stage_prompt(a, REVIEW) == CUSTOM_REVIEW,
+              s.ctx.store.stage_prompt(a, REVIEW)[:60])
+
+        c = planned_run(s)  # created after every edit above, on the same repo
+        check("a run created afterwards gets the shipped body, so the edits never "
+              "landed in the template row runs share",
+              stage(api_call("GET", f"{s.base}/api/runs/{c}/workflow"), REVIEW)["prompt"]
+              == prompts.DEFAULT_TEMPLATES[REVIEW]
+              and s.ctx.store.stage_prompt(c, REVIEW) == prompts.DEFAULT_TEMPLATES[REVIEW],
+              s.ctx.store.stage_prompt(c, REVIEW)[:60])
+        check("and run A is still the only one holding its edit",
+              s.ctx.store.stage_prompt(a, REVIEW) == CUSTOM_REVIEW,
+              s.ctx.store.stage_prompt(a, REVIEW)[:60])
+
+
+# ---------------------------------------------------------------------------
 # The edited graph is what the run (and a retry) walks
 # ---------------------------------------------------------------------------
 
@@ -669,6 +841,8 @@ def main() -> int:
         test_put_refuses_a_prompt_that_drops_a_placeholder,
         test_put_turns_only_the_optional_stage_off,
         test_put_refuses_reshaping_the_graph,
+        test_reset_refuses_reshaping_the_graph,
+        test_two_runs_keep_their_own_prompts_and_their_own_graphs,
         test_approved_run_walks_the_edited_graph,
         test_retry_reuses_the_stored_workflow,
         test_workflow_edits_close_once_the_run_leaves_approval,
