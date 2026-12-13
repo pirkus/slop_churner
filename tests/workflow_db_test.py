@@ -9,6 +9,10 @@ build-time constants: `create_run` writes today's graph into
 runs a database already had), and `prompt_templates` is seeded once from
 `prompts.DEFAULT_TEMPLATES` — only while the table is empty, which is what makes
 "saved into the DB on first run" mean *saved*, not re-shipped on every restart.
+What a stage actually sends is its own row's `prompt_body`: the body the run it
+belongs to saved, or, while it saved none, the body of the template row its
+`template_key` names. Prompt bodies therefore belong to a run, not to a template
+everybody shares.
 
 What is covered:
 
@@ -23,16 +27,23 @@ What is covered:
   `workflow.default_workflow()` exactly, `Workflow.from_dict(wf.to_dict())`
   equals it, and `get_workflow`'s rows carry the same content
   `Workflow.to_dict()` does;
-* an edited prompt is stored, marked not-builtin, and survives a re-open
-  untouched (the seed did not overwrite it), including as the body
-  `prompts.render_template` is handed; a stage that does not belong to the run
-  raises `SlopChurnerError` instead of storing a prompt nothing will read;
+* an edited prompt is stored on the editing run's own stage row and survives a
+  re-open untouched (the seed did not overwrite it), including as the body
+  `prompts.render_template` is handed; the shared template row keeps the shipped
+  text, and another run of the same database — old or created after the edit —
+  still reports its own body; a stage that does not belong to the run raises
+  `SlopChurnerError` instead of storing a prompt nothing will read;
 * `set_stage_enabled` turns `review` off (rows kept, `enabled = 0`, still
   there on reopen) and refuses to turn off `implement` / `test` / `pr` / `done`;
 * `seed_run_workflow` re-seeds a run that has no rows of its own and leaves a
   run that has them (and its edits) exactly as they were;
-* `reset_stage_prompt` puts the shipped body back and marks it builtin again,
-  and refuses a stage that has no shipped body (`done`);
+* `reset_stage_prompt` drops that run's saved body so its stage sends the shipped
+  one again (leaving every other run's edit alone), and refuses a stage that has
+  no shipped body (`done`);
+* a database written by a build that kept prompt edits in the shared template row
+  (`is_builtin = 0`) gets those edits copied onto the stage rows that were sending
+  them and the shared row back to the shipped text, so the same bodies are sent
+  afterwards and each run's copy is its own to edit (see `_carry_over_template_edits`);
 * a database written before these tables existed gains them, its pre-existing
   runs gain the default graph on the next open, a pre-existing `prompt_templates`
   table gains the missing columns and keeps its rows (no re-seed), and deleting a
@@ -116,6 +127,19 @@ def stage_rows(store: Store, run_id: int) -> list[tuple[str, bool, bool, int]]:
             (run_id,),
         ).fetchall()
     ]
+
+
+def saved_body(store: Store, run_id: int, stage_key: str) -> str | None:
+    """What `workflow_stages.prompt_body` holds for one run's stage.
+
+    The run's own saved edit, or None while it saved none — read straight off the
+    column so a test can tell "this run saved it" from "somebody's edit leaked
+    into the template row every run reads".
+    """
+    return store._conn.execute(
+        "SELECT prompt_body FROM workflow_stages WHERE run_id = ? AND stage_key = ?",
+        (run_id, stage_key),
+    ).fetchone()["prompt_body"]
 
 
 def edge_rows(store: Store, run_id: int) -> list[tuple[str, str, str]]:
@@ -308,23 +332,36 @@ def test_get_workflow_round_trips_through_workflow(tmp: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# A prompt edit is persisted, not re-shipped
+# A prompt edit belongs to the run that made it, and is persisted
 # ---------------------------------------------------------------------------
 
-def test_prompt_edit_survives_reopening(tmp: Path) -> None:
+def test_prompt_edit_is_the_run_s_own_and_survives_reopening(tmp: Path) -> None:
+    """`set_stage_prompt` edits one run's stage, not the body every run reads.
+
+    The stored text has to be read back after a restart (it is history, not a
+    cache), and it has to stay this run's: an API that let run A's prompt edit show
+    up in run B's workflow — and in the prompt run B's reviewer is sent — is the
+    leak the per-run `prompt_body` column exists to stop.
+    """
     store = Store(tmp / "edit.db")
+    before_edit = new_run(store)  # a run that was parked before the edit happened
     rid = new_run(store)
 
     updated = store.set_stage_prompt(rid, REVIEW, CUSTOM_REVIEW)
     check("set_stage_prompt returns the updated workflow",
           updated["prompts"][REVIEW] == CUSTOM_REVIEW, updated["prompts"][REVIEW])
     check("the stored body is the edit", store.stage_prompt(rid, REVIEW) == CUSTOM_REVIEW)
+    check("the edit is saved on this run's own stage row",
+          saved_body(store, rid, REVIEW) == CUSTOM_REVIEW,
+          saved_body(store, rid, REVIEW))
     rows = template_rows(store)
-    check("the edited template is marked not-builtin", rows[REVIEW]["is_builtin"] == 0,
-          rows[REVIEW]["is_builtin"])
-    check("editing one stage leaves the others builtin",
-          all(rows[k]["is_builtin"] == 1 for k in rows if k != REVIEW),
-          {k: r["is_builtin"] for k, r in rows.items()})
+    check("the edit leaves the shared template row shipping its built-in body",
+          rows[REVIEW]["body"] == prompts.DEFAULT_TEMPLATES[REVIEW]
+          and rows[REVIEW]["is_builtin"] == 1, rows[REVIEW])
+    check("the run that only existed before the edit still sends the shipped body",
+          store.stage_prompt(before_edit, REVIEW) == prompts.DEFAULT_TEMPLATES[REVIEW]
+          and saved_body(store, before_edit, REVIEW) is None,
+          store.stage_prompt(before_edit, REVIEW)[:60])
     check("no template row was added by the edit", set(rows) == BUILTIN_KEYS, set(rows))
 
     store.close()
@@ -336,6 +373,9 @@ def test_prompt_edit_survives_reopening(tmp: Path) -> None:
           and prompts.DEFAULT_TEMPLATES[REVIEW] not in store.get_workflow(rid)["prompts"][REVIEW])
     check("the seed did not re-add or duplicate rows",
           set(template_rows(store)) == BUILTIN_KEYS)
+    check("reopening leaves the other run on the shipped body",
+          store.stage_prompt(before_edit, REVIEW) == prompts.DEFAULT_TEMPLATES[REVIEW],
+          store.stage_prompt(before_edit, REVIEW)[:60])
     rendered = prompts.render_template(REVIEW, store.stage_prompt(rid, REVIEW), REVIEW_VALUES)
     check("the edit is the body the renderer is handed",
           "Review the diff, not the promises." in rendered
@@ -345,11 +385,13 @@ def test_prompt_edit_survives_reopening(tmp: Path) -> None:
           all(store.stage_prompt(rid, key) == prompts.DEFAULT_TEMPLATES[key]
               for key in (IMPLEMENT, FIX, TEST, PR)))
 
-    # An edit is per template, so both runs of this database read the same body
-    # — and one run's stage label must not rename the template the others read.
+    # A run created after the edit reads the template row too — so an edit made
+    # for one run must not have gone there. One run's stage label is its own
+    # bookkeeping and never renames the template other runs read.
     second = new_run(store)
-    check("the edit shows up in a run created after it",
-          store.get_workflow(second)["prompts"][REVIEW] == CUSTOM_REVIEW)
+    check("a run created after the edit sends the shipped body, not the edit",
+          store.get_workflow(second)["prompts"][REVIEW] == prompts.DEFAULT_TEMPLATES[REVIEW],
+          store.get_workflow(second)["prompts"][REVIEW][:60])
     store._conn.execute(
         "UPDATE workflow_stages SET label = 'Reviewer' WHERE run_id = ? AND stage_key = ?",
         (second, REVIEW),
@@ -361,6 +403,42 @@ def test_prompt_edit_survives_reopening(tmp: Path) -> None:
           wf["stages"])
     check("the shared template keeps the label the seed gave it",
           template_rows(store)[REVIEW]["label"] == default_workflow().stage(REVIEW).label,
+          template_rows(store)[REVIEW])
+    check("editing the second run leaves the first run's edit alone",
+          store.stage_prompt(rid, REVIEW) == CUSTOM_REVIEW
+          and store.get_workflow(rid)["prompts"][REVIEW] == CUSTOM_REVIEW,
+          store.stage_prompt(rid, REVIEW)[:60])
+    check("the second run's edit is its own copy",
+          store.stage_prompt(second, REVIEW) == CUSTOM_REVIEW + "Be picky.\n",
+          store.stage_prompt(second, REVIEW)[:80])
+    store.close()
+
+
+def test_a_run_reset_leaves_other_runs_edits_alone(tmp: Path) -> None:
+    """A reset is one run undoing its own edit, not editing the shared body.
+
+    Both runs edited the same stage; resetting one must put that run back to the
+    shipped text while the other keeps its own.
+    """
+    store = Store(tmp / "reset.db")
+    a, b = new_run(store), new_run(store)
+    store.set_stage_prompt(a, REVIEW, CUSTOM_REVIEW)
+    other = CUSTOM_REVIEW.replace("Review the diff, not the promises.",
+                                  "Review it line by line.")
+    store.set_stage_prompt(b, REVIEW, other)
+
+    restored = store.reset_stage_prompt(a, REVIEW)
+    check("reset_stage_prompt restores the shipped body exactly",
+          restored["prompts"][REVIEW] == prompts.DEFAULT_TEMPLATES[REVIEW],
+          restored["prompts"][REVIEW][:40])
+    check("the reset clears this run's saved body",
+          saved_body(store, a, REVIEW) is None, saved_body(store, a, REVIEW))
+    check("the other run keeps its own edit through it",
+          store.stage_prompt(b, REVIEW) == other
+          and saved_body(store, b, REVIEW) == other,
+          store.stage_prompt(b, REVIEW)[:60])
+    check("the shared template row still holds the shipped body",
+          template_rows(store)[REVIEW]["body"] == prompts.DEFAULT_TEMPLATES[REVIEW],
           template_rows(store)[REVIEW])
     store.close()
 
@@ -385,7 +463,7 @@ def test_prompt_edits_reject_stages_the_run_does_not_have(tmp: Path) -> None:
     check("reset_stage_prompt restores the shipped body exactly",
           restored["prompts"][REVIEW] == prompts.DEFAULT_TEMPLATES[REVIEW],
           restored["prompts"][REVIEW][:40])
-    check("a reset template is builtin again",
+    check("a reset leaves the template row builtin, as seeded",
           template_rows(store)[REVIEW]["is_builtin"] == 1)
     check("the stage's label is kept across an edit and a reset",
           template_rows(store)[REVIEW]["label"] == default_workflow().stage(REVIEW).label)
@@ -676,8 +754,13 @@ def test_old_template_table_gains_its_columns_and_keeps_its_rows(tmp: Path) -> N
     check("a stage with no template row reports its stored prompt as absent",
           store.stage_prompt(rid, REVIEW) is None and REVIEW not in wf["prompts"],
           sorted(wf["prompts"]))
-    check("a missing template row is created by editing it",
-          "review" in store.set_stage_prompt(rid, REVIEW, CUSTOM_REVIEW)["prompts"])
+    store.set_stage_prompt(rid, REVIEW, CUSTOM_REVIEW)
+    check("a stage whose template row is missing still gets its run's own body",
+          CUSTOM_REVIEW in store.get_workflow(rid)["prompts"].values()
+          and store.stage_prompt(rid, REVIEW) == CUSTOM_REVIEW,
+          store.stage_prompt(rid, REVIEW)[:60])
+    check("and editing it does not write a template row every run would read",
+          REVIEW not in template_rows(store), set(template_rows(store)))
     store.close()
 
     fresh = Store(tmp / "fresh.db")
@@ -687,11 +770,92 @@ def test_old_template_table_gains_its_columns_and_keeps_its_rows(tmp: Path) -> N
     check("a fresh workflow_stages table has every column",
           {r[1] for r in fresh._conn.execute("PRAGMA table_info(workflow_stages)")}
           == {"run_id", "stage_key", "label", "handler", "template_key", "optional",
-              "enabled", "position"})
+              "enabled", "position", "prompt_body"})
     check("a fresh workflow_edges table has every column",
           {r[1] for r in fresh._conn.execute("PRAGMA table_info(workflow_edges)")}
           == {"run_id", "source", "outcome", "target"})
     fresh.close()
+
+
+# ---------------------------------------------------------------------------
+# A database that shared one edited body between its runs
+# ---------------------------------------------------------------------------
+
+def make_shared_prompt_edit_db(path: Path) -> tuple[int, int]:
+    """A database as a build before per-run bodies would have written it.
+
+    Two runs, and the prompt edit stored the way that build stored it: in the one
+    `prompt_templates` row both runs' review stages read (marked not-builtin so
+    the seed would not ship over it), with no `workflow_stages.prompt_body` column
+    to hold an edit per run. Returns the two run ids.
+    """
+    store = Store(path)
+    a, b = new_run(store), new_run(store)
+    store.close()
+
+    conn = sqlite3.connect(str(path))
+    conn.execute("ALTER TABLE workflow_stages DROP COLUMN prompt_body")
+    conn.execute("UPDATE prompt_templates SET body = ?, is_builtin = 0 WHERE key = 'review'",
+                 (CUSTOM_REVIEW,))
+    conn.commit()
+    conn.close()
+    return a, b
+
+
+def test_an_old_shared_template_edit_is_copied_onto_the_runs_that_sent_it(tmp: Path) -> None:
+    """The per-run column must not change what a migrated run sends.
+
+    A run whose review prompt was the edited shared body was *sending* that text.
+    Opening the database with the new column copies it onto each run's own stage
+    row and only then puts the shipped text back in the shared row, so nothing a
+    run was doing changes — and what was shared stops being shared.
+    """
+    db = tmp / "shared.db"
+    a, b = make_shared_prompt_edit_db(db)
+    store = Store(db)
+
+    check("the migrated stage rows gain the per-run body column",
+          "prompt_body" in {r[1] for r in store._conn.execute(
+              "PRAGMA table_info(workflow_stages)")},
+          [r[1] for r in store._conn.execute("PRAGMA table_info(workflow_stages)")])
+    for run_id in (a, b):
+        check(f"run {run_id} keeps the body it was already sending",
+              store.stage_prompt(run_id, REVIEW) == CUSTOM_REVIEW
+              and store.get_workflow(run_id)["prompts"][REVIEW] == CUSTOM_REVIEW,
+              store.stage_prompt(run_id, REVIEW)[:60])
+        check(f"run {run_id} now holds that body on its own stage row",
+              saved_body(store, run_id, REVIEW) == CUSTOM_REVIEW,
+              saved_body(store, run_id, REVIEW)[:60])
+        check(f"run {run_id} keeps the shipped body for the stages it never edited",
+              store.stage_prompt(run_id, IMPLEMENT) == prompts.DEFAULT_TEMPLATES[IMPLEMENT],
+              store.stage_prompt(run_id, IMPLEMENT)[:40])
+    check("the shared row is the shipped text again, marked builtin",
+          template_rows(store)[REVIEW]["body"] == prompts.DEFAULT_TEMPLATES[REVIEW]
+          and template_rows(store)[REVIEW]["is_builtin"] == 1,
+          template_rows(store)[REVIEW])
+
+    # The point of the copy: a run created afterwards is not handed the edit.
+    later = new_run(store)
+    check("a run created after the migration sends the shipped body",
+          store.stage_prompt(later, REVIEW) == prompts.DEFAULT_TEMPLATES[REVIEW]
+          and saved_body(store, later, REVIEW) is None,
+          store.stage_prompt(later, REVIEW)[:60])
+    check("and editing that run leaves the two migrated ones alone",
+          store.set_stage_prompt(later, REVIEW, "TASK {task_id} {title} {description} "
+                                 "{base} {test_output} mine.\n")["prompts"][REVIEW]
+          != CUSTOM_REVIEW
+          and store.stage_prompt(a, REVIEW) == CUSTOM_REVIEW
+          and store.stage_prompt(b, REVIEW) == CUSTOM_REVIEW,
+          [store.stage_prompt(r, REVIEW)[:40] for r in (a, b, later)])
+    store.close()
+
+    store = Store(db)
+    check("reopening does not re-copy or re-ship anything",
+          store.stage_prompt(a, REVIEW) == CUSTOM_REVIEW
+          and store.stage_prompt(b, REVIEW) == CUSTOM_REVIEW
+          and template_rows(store)[REVIEW]["body"] == prompts.DEFAULT_TEMPLATES[REVIEW],
+          [store.stage_prompt(r, REVIEW)[:40] for r in (a, b)])
+    store.close()
 
 
 # ---------------------------------------------------------------------------
@@ -702,12 +866,14 @@ def main() -> int:
         test_fresh_db_is_seeded_with_the_builtin_templates,
         test_create_run_seeds_the_default_workflow,
         test_get_workflow_round_trips_through_workflow,
-        test_prompt_edit_survives_reopening,
+        test_prompt_edit_is_the_run_s_own_and_survives_reopening,
+        test_a_run_reset_leaves_other_runs_edits_alone,
         test_prompt_edits_reject_stages_the_run_does_not_have,
         test_stage_enabled_takes_only_the_optional_stage_off,
         test_seed_run_workflow_fills_a_run_that_has_none,
         test_old_db_gains_the_workflow_tables_and_its_runs_get_seeded,
         test_old_template_table_gains_its_columns_and_keeps_its_rows,
+        test_an_old_shared_template_edit_is_copied_onto_the_runs_that_sent_it,
     ):
         with tempfile.TemporaryDirectory(prefix="slop-churner-workflow-db-") as d:
             fn(Path(d))
