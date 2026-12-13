@@ -328,6 +328,21 @@ acceptance; they do not affect local task execution.
   staging branch before the next starts, and each new task branches off that
   tip — so task N+1 is implemented against a repo that already contains 1..N.
   That matches the planner's contract and avoids cross-task merge tangles.
+- **The pipeline is data, and the runner walks it.** `slop_churner/workflow.py`
+  writes the per-task pipeline down as a stage graph, and `runner.run_task`
+  executes that graph: it starts at the graph's entry stage, runs the handler its
+  `HANDLERS` registry maps that stage key to (`implement`, `fix`, `test`,
+  `review`, `pr`, `done`), and asks `Workflow.next_stage(key, 'pass'|'fail')`
+  what to run next. The graph is the run's own — `state.workflow`, so a resume or
+  a retry walks the pipeline it was planned with — falling back to
+  `default_workflow(self_review=cfg.self_review)` when a state carries none, which
+  is the loop the runner used to hardcode. One implement-or-fix run is one
+  attempt, and `--max-iterations` bounds attempts exactly as it bounded loop
+  iterations before; the stage names, step events, logs and statuses are the
+  graph's stage keys, so a UI reading the step history cannot tell the two apart.
+  The optional self-review stage is skipped when the graph leaves it out or marks
+  it disabled, and `--no-self-review` stays the single switch that seeds the
+  default graph rather than a second flag the runner also honours.
 - **The fix loop is the inner loop.** `test`, `self-review` and `PR` are
   gates; failing any of them routes back to the `fix` agent with the
   captured failure log, up to `--max-iterations`. `self-review` is advisory
@@ -368,4 +383,5 @@ python3 tests/review_report_test.py  # final-iteration review rejection: reporte
 python3 tests/store_test.py   # store archive support + schema migrations
 python3 tests/workflow_db_test.py  # per-run stage graph + seeded prompt templates in the DB
 python3 tests/workflow_state_test.py  # the stage graph in state.json: build/save/load/resume
+python3 tests/workflow_runner_test.py  # the runner walking the stage graph: order, fix routing, review on/off, attempt cap
 ```
