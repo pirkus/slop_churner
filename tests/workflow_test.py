@@ -17,13 +17,20 @@ What is covered:
 * ``successors`` / ``predecessors`` / ``stages_in_order`` (BFS, deterministic), and
   the ``gates()`` / ``iteration_starts()`` split that says which stages have to be
   able to fail;
+* the per-stage thinking level: ``THINKING_LEVELS`` is the vocabulary ``pi
+  --thinking`` accepts, ``DEFAULT_THINKING`` (``low``) is what every stage of
+  ``default_workflow`` carries, ``normalize_thinking`` reads a level (blank →
+  default, unknown → ``SlopChurnerError`` naming the allowed ones),
+  ``default_workflow(thinking=…)`` seeds it everywhere, and a stage dict that
+  predates the field loads at the default;
 * ``to_dict`` / ``from_dict`` round-trip equality through real JSON, which is
   what a persisted workflow in state.json or the DB depends on;
 * ``validate()`` accepting both default graphs and rejecting: an unknown edge
   target, a missing ``fail`` edge at *every* gate of both graphs, a missing
   ``pass`` edge, a stage with no way onward, an unreachable stage, a missing entry
-  or terminal, an unknown outcome, and a cycle that bypasses ``fix`` — while
-  accepting the cycles the fix loop is allowed to form;
+  or terminal, an unknown outcome, a cycle that bypasses ``fix``, and a stage
+  whose thinking level is outside ``THINKING_LEVELS`` — while accepting the cycles
+  the fix loop is allowed to form and every level in the vocabulary;
 * the prose that lists the graph agreeing with the graph itself — the edges
   ``default_workflow`` spells out and the order ``stages_in_order`` names;
 * the graph's plumbing stays pure and its handler/template names are the ones
@@ -39,11 +46,13 @@ import json
 import re
 import sys
 from pathlib import Path
+from typing import Callable
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from slop_churner.errors import SlopChurnerError  # noqa: E402
 from slop_churner.workflow import (  # noqa: E402
+    DEFAULT_THINKING,
     DONE,
     FAIL,
     FIX,
@@ -53,10 +62,12 @@ from slop_churner.workflow import (  # noqa: E402
     PR,
     REVIEW,
     TEST,
+    THINKING_LEVELS,
     Edge,
     Stage,
     Workflow,
     default_workflow,
+    normalize_thinking,
 )
 
 
@@ -87,6 +98,27 @@ def _doc_edges(doc: str) -> list[tuple[str, str, str]]:
             r"(\w+)\s+--(pass|fail)-->\s*(\w+)", doc
         )
     ]
+
+
+def _levels(wf: Workflow) -> dict[str, str]:
+    """``stage_key -> thinking level``, for comparing a whole graph's levels."""
+    return {key: stage.thinking for key, stage in wf.stages.items()}
+
+
+def _raised(action: Callable[[], object]) -> str:
+    """The message ``action()`` raises as ``SlopChurnerError``, or '' if it raises nothing."""
+    try:
+        action()
+    except SlopChurnerError as exc:
+        return str(exc)
+    return ""
+
+
+def _bad_level_graph(*, self_review: bool = True) -> Workflow:
+    """A default graph with one stage whose thinking level is nonsense."""
+    wf = _graph(self_review=self_review)
+    wf.stage(PR).thinking = "whenever"
+    return wf
 
 
 def _error_message(wf: Workflow) -> str:
@@ -150,6 +182,8 @@ def test_default_graph_shape() -> None:
           [k for k, s in wf.stages.items() if s.optional])
     check("every stage the default graph builds is enabled",
           all(s.enabled for s in wf.stages.values()))
+    check("every stage the default graph builds asks for the default thinking level",
+          _levels(wf) == dict.fromkeys(wf.stages, DEFAULT_THINKING), _levels(wf))
 
 
 def test_default_graph_edges() -> None:
@@ -526,8 +560,9 @@ def test_to_dict_from_dict_round_trip() -> None:
             back = restored.stage(key)
             check(f"round-trip keeps stage fields ({key})",
                   (back.label, back.handler, back.template_key, back.optional,
-                   back.enabled) == (stage.label, stage.handler, stage.template_key,
-                                     stage.optional, stage.enabled), back)
+                   back.enabled, back.thinking)
+                  == (stage.label, stage.handler, stage.template_key,
+                      stage.optional, stage.enabled, stage.thinking), back)
 
 
 def test_to_dict_is_json_safe_and_shape_is_stable() -> None:
@@ -542,14 +577,173 @@ def test_to_dict_is_json_safe_and_shape_is_stable() -> None:
           payload["edges"])
     check("stage entries carry every field",
           all(set(s) == {"key", "label", "handler", "template_key", "optional",
-                         "enabled"} for s in payload["stages"].values()),
+                         "enabled", "thinking"} for s in payload["stages"].values()),
           list(payload["stages"].values()))
-    stage = Stage("lint", "Lint", "run_cmd", None, optional=True, enabled=False)
+    check("a stage serialises its fields in the order it declares them",
+          [list(s) for s in payload["stages"].values()]
+          == [["key", "label", "handler", "template_key", "optional", "enabled",
+               "thinking"]] * len(payload["stages"]),
+          [list(s) for s in payload["stages"].values()])
+    stage = Stage("lint", "Lint", "run_cmd", None, optional=True, enabled=False,
+                  thinking="medium")
     check("Stage round-trips on its own", Stage.from_dict(stage.to_dict()) == stage)
+    check("to_dict carries the level as written",
+          stage.to_dict()["thinking"] == "medium", stage.to_dict())
+    check("from_dict reads that level back",
+          Stage.from_dict(stage.to_dict()).thinking == "medium",
+          Stage.from_dict(stage.to_dict()))
     edge = Edge(TEST, FAIL, FIX)
     check("Edge round-trips on its own", Edge.from_dict(edge.to_dict()) == edge)
     check("Stage defaults are enabled and template-less",
           Stage("x", "X", "h") == Stage("x", "X", "h", None, False, True))
+    check("Stage defaults to the default thinking level too",
+          Stage("x", "X", "h").thinking == DEFAULT_THINKING
+          and Stage("x", "X", "h") == Stage("x", "X", "h", None, False, True,
+                                            DEFAULT_THINKING),
+          Stage("x", "X", "h"))
+
+
+# ---------------------------------------------------------------------------
+# How hard each stage thinks
+# ---------------------------------------------------------------------------
+
+def test_thinking_levels_are_the_ones_pi_accepts() -> None:
+    check("THINKING_LEVELS is pi's own vocabulary",
+          THINKING_LEVELS == ("off", "minimal", "low", "medium", "high",
+                              "xhigh", "max"), THINKING_LEVELS)
+    check("THINKING_LEVELS is a tuple of strings",
+          isinstance(THINKING_LEVELS, tuple)
+          and all(isinstance(level, str) for level in THINKING_LEVELS),
+          THINKING_LEVELS)
+    check("no level is listed twice",
+          len(set(THINKING_LEVELS)) == len(THINKING_LEVELS), THINKING_LEVELS)
+    check("the default is one of the levels",
+          DEFAULT_THINKING in THINKING_LEVELS, DEFAULT_THINKING)
+    check("the default is 'low'", DEFAULT_THINKING == "low", DEFAULT_THINKING)
+    check("every level reads back as itself",
+          [normalize_thinking(level) for level in THINKING_LEVELS]
+          == list(THINKING_LEVELS),
+          [normalize_thinking(level) for level in THINKING_LEVELS])
+
+
+def test_normalize_thinking_is_the_one_place_a_level_is_read() -> None:
+    for blank, name in ((None, "None"), ("", "an empty string"), ("   ", "blanks"),
+                        ("\n\t ", "whitespace only")):
+        check(f"{name} means the default",
+              normalize_thinking(blank) == DEFAULT_THINKING, blank)
+    for written, wanted in (("low", "low"), ("HIGH", "high"), ("  high  ", "high"),
+                            ("Off", "off"), ("XHigh", "xhigh"), (" MAX ", "max"),
+                            ("Minimal", "minimal"), ("medium", "medium")):
+        check(f"'{written}' reads as '{wanted}'",
+              normalize_thinking(written) == wanted, written)
+    for bad in ("turbo", "ultra", "nothink", "maximum", "auto"):
+        try:
+            normalize_thinking(bad)
+        except SlopChurnerError as exc:
+            message = str(exc)
+            check(f"'{bad}' is refused by name", f"'{bad}'" in message, message)
+            check(f"the refusal of '{bad}' names every allowed level",
+                  all(level in message for level in THINKING_LEVELS), message)
+        else:
+            raise AssertionError(f"normalize_thinking accepted '{bad}'")
+    check("a level that is not even a string is refused the same way",
+          "3" in _raised(lambda: normalize_thinking(3)),
+          _raised(lambda: normalize_thinking(3)))
+
+
+def test_default_workflow_thinks_at_the_run_default_everywhere() -> None:
+    for self_review in (True, False):
+        wf = default_workflow(self_review=self_review)
+        check(f"every stage of the default graph is at the default level "
+              f"(self_review={self_review})",
+              _levels(wf) == dict.fromkeys(wf.stages, DEFAULT_THINKING)
+              and len(wf.stages) == (6 if self_review else 5), _levels(wf))
+    for level in THINKING_LEVELS:
+        wf = default_workflow(thinking=level)
+        check(f"thinking='{level}' seeds every stage of the default graph",
+              _levels(wf) == dict.fromkeys(wf.stages, level), _levels(wf))
+        check(f"thinking='{level}' is a graph that validates", wf.validate() is None,
+              _levels(wf))
+        check(f"thinking='{level}' survives the JSON round trip",
+              Workflow.from_dict(json.loads(json.dumps(wf.to_dict()))) == wf,
+              _levels(Workflow.from_dict(wf.to_dict())))
+    check("the review-disabled graph gets it too",
+          _levels(default_workflow(self_review=False, thinking="max"))
+          == dict.fromkeys(default_workflow(self_review=False).stages, "max"),
+          _levels(default_workflow(self_review=False, thinking="max")))
+    check("the level is read through normalize_thinking",
+          _levels(default_workflow(thinking="  High "))
+          == dict.fromkeys(default_workflow().stages, "high"),
+          _levels(default_workflow(thinking="  High ")))
+    check("no opinion (None or blank) means the default",
+          _levels(default_workflow(thinking=None)) == _levels(default_workflow())
+          and _levels(default_workflow(thinking="")) == _levels(default_workflow()),
+          (_levels(default_workflow(thinking=None)), _levels(default_workflow())))
+    refused = _raised(lambda: default_workflow(thinking="turbo"))
+    check("an unusable run default is refused before a graph is built",
+          refused != "" and all(level in refused for level in THINKING_LEVELS),
+          refused)
+
+
+def test_from_dict_reads_a_graph_that_predates_the_field_as_the_default() -> None:
+    """An old state.json / an old workflow_stages row had no thinking to report."""
+    legacy = Stage.from_dict({"key": REVIEW, "label": "Self-review",
+                              "handler": "run_agent", "template_key": REVIEW,
+                              "optional": True, "enabled": True})
+    check("a stage dict with no thinking loads at the default",
+          legacy.thinking == DEFAULT_THINKING, legacy)
+    for value in (None, "", "   "):
+        check(f"a stored thinking of {value!r} loads at the default",
+              Stage.from_dict({"key": REVIEW, "thinking": value}).thinking
+              == DEFAULT_THINKING, value)
+    check("a stored level that only differs in case still round-trips",
+          Stage.from_dict({"key": REVIEW, "thinking": " High "}).thinking == "high",
+          Stage.from_dict({"key": REVIEW, "thinking": " High "}))
+    check("a stored level the vocabulary does not have is refused, not guessed",
+          _raised(lambda: Stage.from_dict({"key": REVIEW, "thinking": "turbo"})) != "",
+          _raised(lambda: Stage.from_dict({"key": REVIEW, "thinking": "turbo"})))
+
+    aged = default_workflow().to_dict()
+    for stage in aged["stages"].values():
+        stage.pop("thinking")
+    restored = Workflow.from_dict(json.loads(json.dumps(aged)))
+    check("a whole graph saved before the field existed loads as the default graph",
+          restored == default_workflow() and restored.validate() is None,
+          _levels(restored))
+    check("and it is the default level everywhere it restored one",
+          _levels(restored) == dict.fromkeys(restored.stages, DEFAULT_THINKING),
+          _levels(restored))
+
+
+def test_thinking_survives_to_dict_and_from_dict() -> None:
+    for level in ("high", "off", "max"):
+        wf = _graph()
+        for stage in wf.stages.values():
+            stage.thinking = level
+        payload = wf.to_dict()
+        restored = Workflow.from_dict(json.loads(json.dumps(payload)))
+        check(f"to_dict carries '{level}' for every stage",
+              all(entry["thinking"] == level for entry in payload["stages"].values()),
+              payload["stages"])
+        check(f"'{level}' round-trips through JSON",
+              restored == wf and _levels(restored) == _levels(wf),
+              (_levels(restored), _levels(wf)))
+        check(f"'{level}' is still a level validate() accepts",
+              wf.validate() is None and restored.validate() is None, _levels(restored))
+
+    mixed = {IMPLEMENT: "high", TEST: "off", REVIEW: "max", PR: "low",
+             FIX: "xhigh", DONE: "minimal"}
+    wf = _graph()
+    for key, level in mixed.items():
+        wf.stage(key).thinking = level
+    restored = Workflow.from_dict(json.loads(json.dumps(wf.to_dict())))
+    check("stages can disagree about their level and keep the disagreement",
+          _levels(restored) == mixed and restored.validate() is None,
+          _levels(restored))
+    check("a per-stage edit of one graph does not touch another",
+          _levels(default_workflow())
+          == dict.fromkeys(default_workflow().stages, DEFAULT_THINKING),
+          _levels(default_workflow()))
 
 
 # ---------------------------------------------------------------------------
@@ -686,6 +880,55 @@ def test_validate_rejects_an_unusable_edge_or_stage_key() -> None:
     expect_error("mismatched stage key rejected", wf2, REVIEW, "self-review")
 
 
+def test_validate_rejects_a_stage_outside_the_thinking_levels() -> None:
+    """A level ``pi --thinking`` would not take is a graph that cannot be run.
+
+    ``thinking`` is a raw ``Stage`` constructor argument like every other field,
+    so a graph someone built or edited by hand is where the vocabulary is
+    enforced: ``normalize_thinking`` guards the levels that arrive as data, and
+    this guards the ones that arrive as objects.
+    """
+    for bad in ("turbo", "ultra", "maximum", "medium-high", ""):
+        wf = _graph()
+        wf.stage(FIX).thinking = bad
+        expect_error(f"thinking level {bad!r} rejected", wf, FIX, "thinking",
+                     *THINKING_LEVELS)
+
+    wf = _graph()
+    wf.stages[REVIEW].thinking = "always_on"
+    expect_error("the refusal names the stage whose level it found", wf,
+                 REVIEW, "always_on")
+
+    wf_two = _graph()
+    wf_two.stages[TEST].thinking = "turbo"
+    wf_two.stages[PR].thinking = "whenever"
+    expect_error("one bad level is enough to refuse the graph", wf_two, "turbo")
+
+    wf2 = _graph()
+    wf2.stage(PR).thinking = "HIGH"
+    expect_error("validate() does not fold a level normalize_thinking would",
+                 wf2, PR, "HIGH", *THINKING_LEVELS)
+
+    for level in THINKING_LEVELS:
+        wf3 = _graph()
+        for stage in wf3.stages.values():
+            stage.thinking = level
+        check(f"a graph whose stages all ask for '{level}' validates",
+              wf3.validate() is None, _levels(wf3))
+    mixed = _graph()
+    mixed.stage(IMPLEMENT).thinking = "max"
+    mixed.stage(TEST).thinking = "off"
+    mixed.stage(FIX).thinking = "xhigh"
+    check("stages disagreeing about their level is not a broken graph",
+          mixed.validate() is None, _levels(mixed))
+
+    for self_review in (True, False):
+        expect_error(f"both default graphs are held to the rule "
+                     f"(self_review={self_review})",
+                     _bad_level_graph(self_review=self_review),
+                     PR, "whenever", *THINKING_LEVELS)
+
+
 def test_a_valid_custom_graph_is_accepted() -> None:
     """The graph is data: a reshuffled pipeline validates as long as it is sound."""
     stages = {
@@ -696,6 +939,9 @@ def test_a_valid_custom_graph_is_accepted() -> None:
         FIX: Stage(FIX, "Fix", "run_agent", FIX),
         DONE: Stage(DONE, "Done", "", None),
     }
+    check("a hand-built graph defaults to the default level everywhere",
+          _levels(Workflow(stages=stages))
+          == dict.fromkeys(stages, DEFAULT_THINKING), _levels(Workflow(stages=stages)))
     # Review before the test gate, and the PR stage fixing straight back to
     # implement: reshuffled, still fix-guarded, so validate() accepts it.
     wf = Workflow(
@@ -793,6 +1039,11 @@ def main() -> int:
         test_docs_describe_the_graph_they_build,
         test_to_dict_from_dict_round_trip,
         test_to_dict_is_json_safe_and_shape_is_stable,
+        test_thinking_levels_are_the_ones_pi_accepts,
+        test_normalize_thinking_is_the_one_place_a_level_is_read,
+        test_default_workflow_thinks_at_the_run_default_everywhere,
+        test_from_dict_reads_a_graph_that_predates_the_field_as_the_default,
+        test_thinking_survives_to_dict_and_from_dict,
         test_validate_rejects_an_unknown_target,
         test_validate_rejects_a_missing_fail_edge,
         test_validate_rejects_a_stage_with_no_way_onward,
@@ -801,6 +1052,7 @@ def main() -> int:
         test_validate_allows_the_cycles_the_fix_loop_forms,
         test_validate_rejects_a_missing_entry_or_terminal,
         test_validate_rejects_an_unusable_edge_or_stage_key,
+        test_validate_rejects_a_stage_outside_the_thinking_levels,
         test_a_valid_custom_graph_is_accepted,
         test_module_is_pure,
         test_default_handlers_are_the_ones_runner_exposes,

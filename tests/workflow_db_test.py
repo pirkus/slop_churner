@@ -26,7 +26,8 @@ What is covered:
 * the stored graph round-trips: `load_workflow` answers
   `workflow.default_workflow()` exactly, `Workflow.from_dict(wf.to_dict())`
   equals it, and `get_workflow`'s rows carry the same content
-  `Workflow.to_dict()` does;
+  `Workflow.to_dict()` does — bar the stage's thinking level, which the table has
+  no column for yet, so a stage loaded from a row reads `DEFAULT_THINKING`;
 * an edited prompt is stored on the editing run's own stage row and survives a
   re-open untouched (the seed did not overwrite it), including as the body
   `prompts.render_template` is handed; the shared template row keeps the shipped
@@ -65,6 +66,7 @@ from slop_churner import prompts  # noqa: E402
 from slop_churner.errors import SlopChurnerError  # noqa: E402
 from slop_churner.store import Store  # noqa: E402
 from slop_churner.workflow import (  # noqa: E402
+    DEFAULT_THINKING,
     DONE,
     FAIL,
     FIX,
@@ -295,10 +297,19 @@ def test_get_workflow_round_trips_through_workflow(tmp: Path) -> None:
           loaded.to_dict() == expected.to_dict(), (loaded.to_dict(), expected.to_dict()))
     reported = {s["stage_key"]: {k: v for k, v in s.items() if k != "position"}
                 for s in wf["stages"]}
-    stored = {key: {**{k: v for k, v in stage.items() if k != "key"}, "stage_key": key}
+    # `workflow_stages` has no thinking column yet, so the level to_dict carries is
+    # the graph's own rather than a stored value: every stage rebuilt from these
+    # rows reads DEFAULT_THINKING, and the rows are compared on the columns the
+    # table has.
+    stored = {key: {**{k: v for k, v in stage.items()
+                       if k not in ("key", "thinking")}, "stage_key": key}
               for key, stage in loaded.to_dict()["stages"].items()}
     check("get_workflow's stages are to_dict's stages plus position",
           reported == stored, (reported, stored))
+    check("a graph seeded from thinking-less rows loads at the default level",
+          all(stage.thinking == DEFAULT_THINKING for stage in loaded.stages.values())
+          and loaded.to_dict()["stages"][REVIEW]["thinking"] == DEFAULT_THINKING,
+          {key: stage.thinking for key, stage in loaded.stages.items()})
     check("get_workflow's positions are stages_in_order's",
           [s["stage_key"] for s in wf["stages"]]
           == [stage.key for stage in loaded.stages_in_order()],
