@@ -1,6 +1,63 @@
+"""The stage prompt templates, addressable by stage key.
+
+Every prompt an agent is sent lives here as a named template body, keyed by the
+same stage key ``workflow.Stage`` uses (``implement`` / ``test`` / ``fix`` /
+``review`` / ``pr``, the values ``Stage.template_key`` carries and the steps DB
+records in its ``stage`` column). ``DEFAULT_TEMPLATES`` is the shipped set; a
+later step can hand ``render_template`` a user-edited body loaded from the DB
+instead and the builders keep working, because rendering is the only thing that
+knows how a body becomes a prompt.
+
+Which placeholders a body must contain is spelled out in ``REQUIRED_PLACEHOLDERS``
+so a broken edit is caught at validation time rather than surfacing as a subtly
+wrong prompt: ``implement`` needs the task, ``fix`` needs the failure it is
+repairing and the iteration it is on, ``review`` needs the change plus the test
+evidence. Every name listed really does appear in the shipped body — the check
+exists for the user-edited body that drops one. ``test`` and ``pr`` run no
+agent, so they have no prompt: they map to ``''`` and to no required
+placeholders, which keeps "every stage key is a key in the registry" true
+instead of inventing a prompt for a stage that sends none.
+
+Rendering is ``str.replace``, never ``str.format``: a user-edited body is text,
+not a format string, so stray braces (markdown scaffolding, a literal JSON
+example like the planner's) must not crash the run. Only the placeholders a
+stage actually supplies are substituted, each one replaced wherever it appears;
+any other ``{token}`` the body invented is dropped rather than left in front of
+the agent or rejected outright, which is also what guarantees the rendered
+prompt carries no unsubstituted required placeholder. Substitution happens in
+two passes, so a value's own text is never re-read as template the way a single
+loop of ``str.replace`` calls would re-read it: a task title quoting ``{title}``,
+a test log printing ``{'a': 1}``. A required placeholder missing from the body is
+the one case that raises: ``SlopChurnerError``, the same fatal-configuration
+error a bad stage graph raises, because the prompt the agent would otherwise get
+is missing the task, the failure or the evidence it exists to work from.
+"""
 from __future__ import annotations
 
+import re
 import textwrap
+
+from .errors import SlopChurnerError
+
+#: A single ``{placeholder}`` token in a template body: braces around a plain
+#: name. Braces that are not shaped like a name (a stray ``{``, a JSON example,
+#: markdown scaffolding) are text, not tokens, and are left exactly as written.
+_PLACEHOLDER_RE = re.compile(r"\{[A-Za-z_][A-Za-z0-9_]*\}")
+
+
+def _marker(index: int) -> str:
+    """Stand-in for a token that is waiting for its value.
+
+    ``render_template`` fills a body in two passes, and this is what the first
+    pass leaves behind: a name no prompt text can contain (NUL-delimited) that
+    the second pass swaps for the real value. Without it, a loop of
+    ``str.replace`` calls would re-scan the text it had just inserted, so a task
+    title quoting ``{title}`` or a test log printing braces would be treated as
+    part of the template — not what ``str.format`` did, and not what someone
+    editing a body should get.
+    """
+    return f"\x00slop-churner-placeholder-{index}\x00"
+
 
 PLANNER_SYSTEM = textwrap.dedent(
     """\
@@ -151,6 +208,80 @@ DISCUSS = textwrap.dedent(
 )
 
 
+#: The shipped prompt for each stage key. ``test`` and ``pr`` have no agent
+#: prompt (``run_tests`` and ``open_pr`` run no agent), so their body is empty;
+#: ``done``, which runs nothing at all, is not a template at all.
+DEFAULT_TEMPLATES: dict[str, str] = {
+    "implement": IMPLEMENT,
+    "fix": FIX,
+    "review": REVIEW,
+    "test": "",
+    "pr": "",
+}
+
+#: The placeholders a stage's body must contain for its agent to have the
+#: information the stage exists to give it. A user-edited body that drops one
+#: is rejected by ``render_template`` rather than silently degrading the prompt.
+REQUIRED_PLACEHOLDERS: dict[str, tuple[str, ...]] = {
+    "implement": ("{task_id}", "{title}", "{description}"),
+    "fix": ("{task_id}", "{title}", "{stage}", "{iteration}", "{error}"),
+    "review": ("{task_id}", "{title}", "{description}", "{base}", "{test_output}"),
+    "test": (),
+    "pr": (),
+}
+
+
+def render_template(stage_key: str, body: str, values: dict[str, str]) -> str:
+    """Fill one stage's template body with that stage's values.
+
+    ``stage_key`` selects the stage whose placeholder contract ``body`` has to
+    satisfy — an unknown key, or a body missing one of that stage's required
+    placeholders (``REQUIRED_PLACEHOLDERS``), is a configuration error and raises
+    ``SlopChurnerError``: the prompt the agent would have received is missing the
+    task, or the failure, or the evidence it is meant to work from.
+
+    Substitution is ``str.replace`` for exactly the placeholders this stage
+    supplies, because ``body`` is user-edited text rather than a format string:
+    braces the body carries for other reasons (an unclosed ``{``, markdown
+    scaffolding, a literal JSON example) stay as written instead of crashing the
+    run the way ``str.format`` would. Each supplied placeholder is replaced
+    wherever it appears, so a body can repeat it. A ``{token}`` the body invents
+    that this stage does not supply is dropped rather than raising — and because
+    the stripping happens between the two substitution passes, the only tokens
+    removed are the body's own, never a brace that arrived inside a task title
+    or a test log. That is also why no required placeholder can survive
+    rendering: either ``values`` filled it, or it was stripped.
+    """
+    if stage_key not in DEFAULT_TEMPLATES:
+        raise SlopChurnerError(
+            f"unknown stage key {stage_key!r} for prompt template — known stages: "
+            f"{', '.join(sorted(DEFAULT_TEMPLATES))}"
+        )
+    required = REQUIRED_PLACEHOLDERS[stage_key]
+    missing = [name for name in required if name not in body]
+    if missing:
+        raise SlopChurnerError(
+            f"prompt template for stage {stage_key!r} is missing required "
+            f"placeholder(s): {', '.join(missing)}"
+        )
+
+    # Pass one: every token this stage supplies becomes a marker, so the
+    # stripping in between cannot re-read a value's own text and the values can
+    # still be dropped in with plain str.replace.
+    filled = list(values.items())
+    out = body
+    for index, (name, _value) in enumerate(filled):
+        out = out.replace(name, _marker(index))
+
+    # The body's own `{token}`s that no value fills: dropped rather than shown
+    # to the agent raw, and not fatal.
+    out = _PLACEHOLDER_RE.sub("", out)
+
+    for index, (_name, value) in enumerate(filled):
+        out = out.replace(_marker(index), str(value))
+    return out
+
+
 def _plan_listing(tasks) -> str:
     return "\n".join(f"{t.id}. {t.title}\n   {t.description}" for t in tasks)
 
@@ -173,10 +304,14 @@ def plan_system(cfg) -> str:
 
 
 def implement_prompt(task) -> str:
-    return IMPLEMENT.format(
-        task_id=task.id,
-        title=task.title,
-        description=task.description,
+    return render_template(
+        "implement",
+        DEFAULT_TEMPLATES["implement"],
+        {
+            "{task_id}": task.id,
+            "{title}": task.title,
+            "{description}": task.description,
+        },
     )
 
 
@@ -209,12 +344,16 @@ def _review_test_block(test_output: str | None) -> str:
 
 def review_prompt(task, base_commit: str | None = None,
                   test_output: str | None = None) -> str:
-    return REVIEW.format(
-        task_id=task.id,
-        title=task.title,
-        description=task.description,
-        base=_review_base_block(base_commit),
-        test_output=_review_test_block(test_output),
+    return render_template(
+        "review",
+        DEFAULT_TEMPLATES["review"],
+        {
+            "{task_id}": task.id,
+            "{title}": task.title,
+            "{description}": task.description,
+            "{base}": _review_base_block(base_commit),
+            "{test_output}": _review_test_block(test_output),
+        },
     )
 
 
@@ -222,10 +361,14 @@ def fix_prompt(task, stage: str, error: str) -> str:
     error = (error or "").strip()
     if len(error) > 12000:
         error = "...[truncated]...\n" + error[-12000:]
-    return FIX.format(
-        task_id=task.id,
-        title=task.title,
-        stage=stage,
-        iteration=task.iterations,
-        error=error or "(no log captured)",
+    return render_template(
+        "fix",
+        DEFAULT_TEMPLATES["fix"],
+        {
+            "{task_id}": task.id,
+            "{title}": task.title,
+            "{stage}": stage,
+            "{iteration}": task.iterations,
+            "{error}": error or "(no log captured)",
+        },
     )
