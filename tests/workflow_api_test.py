@@ -29,6 +29,12 @@ Covered here, over HTTP with a stubbed agent (the `tests/web_smoke.py` style):
   really does take it out of the approved run: the step history has no review
   row, the reviewer agent is never called, and `state.json` holds the graph
   `_worker` handed to the engine — which a later retry walks too;
+* the toggle survives everything between flipping it and approving: `GET` reports
+  the review stage with `enabled` 0 (the stored column, not a coerced flag),
+  editing the plan through `PUT /api/runs/{id}/plan` leaves the run's workflow
+  rows untouched, and the Config `_worker` builds — `self_review` read off the
+  stored graph — says the same "no" the graph says, so the approved run records
+  exactly implement/test/pr;
 * `POST …/workflow/reset` puts the shipped text back, and both edits are 409
   once the run leaves `awaiting_approval`;
 * two runs parked at once keep their own copy of everything these endpoints
@@ -45,6 +51,7 @@ Run:  python3 -m pytest -q tests/workflow_api_test.py
 from __future__ import annotations
 
 import json
+import sqlite3
 import sys
 import tempfile
 import threading
@@ -63,7 +70,7 @@ import tests.smoke as smoke  # reuse repo fixture + plan JSON + stub agent  # no
 from slop_churner import agent, planner, prompts, runner  # noqa: E402
 from slop_churner.config import Config  # noqa: E402
 from slop_churner.state import State  # noqa: E402
-from slop_churner.web import Handler, ServerContext, _H2  # noqa: E402
+from slop_churner.web import Handler, ServerContext, _H2, _build_cfg  # noqa: E402
 from slop_churner.workflow import (  # noqa: E402
     DONE,
     FIX,
@@ -244,6 +251,20 @@ def collect_sse(s: SimpleNamespace, run_id: int, want: str, fire,
 def stage(wf: dict, key: str) -> dict:
     """The ``workflow`` entry for one stage key."""
     return next(s for s in wf["stages"] if s["stage_key"] == key)
+
+
+def raw_stage_flags(store, run_id: int) -> dict[str, int]:
+    """``workflow_stages.enabled`` exactly as the DB stores it (0/1).
+
+    The API reports a stage's switch as a JSON boolean; reading the column itself
+    is how a test can say the switch really is the stored 0 rather than something
+    a caller inferred.
+    """
+    with sqlite3.connect(str(store.path), timeout=10) as con:
+        con.row_factory = sqlite3.Row
+        return {r["stage_key"]: int(r["enabled"]) for r in con.execute(
+            "SELECT stage_key, enabled FROM workflow_stages WHERE run_id = ?",
+            (run_id,))}
 
 
 def as_workflow(wf: dict) -> Workflow:
@@ -722,6 +743,82 @@ def test_approved_run_walks_the_edited_graph(tmp: Path) -> None:
         api_call("POST", f"{s.base}/api/runs/{rid}/discard")
 
 
+def test_toggle_off_survives_plan_edits_and_approval(tmp: Path) -> None:
+    """A toggled stage stays toggled until the run that was approved with it runs.
+
+    `PUT /api/runs/{id}/workflow` writes one column — `workflow_stages.enabled` —
+    and everything between that write and the run is a reader of it: `_update_plan`
+    (which rewrites the task list and must not re-seed the graph on the way),
+    `_approve` (which re-reads the *stored* run row rather than whatever a browser
+    posted), `_worker` (which hands the stored graph to the engine) and
+    `_build_cfg`'s `self_review`, the flag that seeds a default graph in
+    `planner.build_state` / `engine._apply_workflow` and so the one place a stored
+    workflow could still be overridden by a Config.
+    """
+    with served(tmp) as s:
+        rid = planned_run(s)
+        url = f"{s.base}/api/runs/{rid}/workflow"
+        api_call("PUT", url, {"stages": [{"stage_key": REVIEW, "enabled": False}]})
+
+        wf = api_call("GET", url)
+        check("GET reports the review stage as not enabled",
+              stage(wf, REVIEW)["enabled"] is False, wf["stages"])
+        check("...in the stored column it reports from, which is 0",
+              raw_stage_flags(s.ctx.store, rid)[REVIEW] == 0,
+              raw_stage_flags(s.ctx.store, rid))
+
+        api_call("PUT", f"{s.base}/api/runs/{rid}/plan", {
+            "tasks": [{"task_id": 1, "title": "add subtract",
+                       "description": "subtract(a, b), plus a test for it"}],
+            "test_cmd": "true"})
+        after_plan = api_call("GET", url)
+        check("editing the plan does not hand the run a fresh pipeline",
+              after_plan == wf, [stage(after_plan, REVIEW)["enabled"]])
+        check("the stored graph still has the stage off",
+              s.ctx.store.load_workflow(rid).stage(REVIEW).enabled is False,
+              s.ctx.store.load_workflow(rid).stage(REVIEW))
+
+        params = api_call("GET", f"{s.base}/api/runs/{rid}")["params"]
+        cfg = _build_cfg({**params, "repo": str(s.repo)}, s.ctx.store.get_workflow(rid))
+        check("_build_cfg reads self_review off the stored workflow",
+              cfg.self_review is False, cfg.self_review)
+        check("so the pipeline a self_review-off Config seeds has no review stage "
+              "either — the web run and a CLI run off by flag describe the same loop",
+              REVIEW not in default_workflow(self_review=cfg.self_review).stages,
+              sorted(default_workflow(self_review=cfg.self_review).stages))
+        check("while a run with no stored graph keeps Config's own default",
+              _build_cfg({"repo": str(s.repo)}).self_review is True)
+
+        api_call("POST", f"{s.base}/api/runs/{rid}/approve")
+        run = wait_for(f"{s.base}/api/runs/{rid}", "status",
+                       {"awaiting_acceptance", "error", "failed"})
+        check("the edited plan is what got approved",
+              run["status"] == "awaiting_acceptance"
+              and run["tasks"][0]["title"] == "add subtract", run["tasks"])
+
+        stages = [step["stage"] for step in
+                  api_call("GET", f"{s.base}/api/runs/{rid}/tasks/1")["steps"]]
+        check("the approved run ran implement/test/pr, in that order",
+              stages == [IMPLEMENT, TEST, PR], stages)
+        recorded = [step["stage"] for step in s.ctx.store.get_steps(rid)]
+        check("its recorded step rows hold no review row either",
+              recorded == [IMPLEMENT, TEST, PR], recorded)
+        check("the reviewer agent was never called", not s.stub.review_prompts,
+              s.stub.review_prompts)
+
+        saved = State.load(Config(repo=s.repo, base_branch="main").state_path)
+        check("the approved run wrote a state file", saved is not None, saved)
+        graph = Workflow.from_dict(saved.workflow)
+        check("state.json holds the graph the run was approved with, review off",
+              saved is not None and graph.stage(REVIEW).enabled is False,
+              saved.workflow if saved else None)
+        check("and a Config built from that graph is off too, so a retry cannot "
+              "re-derive a stage the user removed",
+              _build_cfg({**params, "repo": str(s.repo)}, saved.workflow).self_review
+              is False)
+        api_call("POST", f"{s.base}/api/runs/{rid}/discard")
+
+
 def test_retry_reuses_the_stored_workflow(tmp: Path) -> None:
     with served(tmp) as s:
         rid = planned_run(s)
@@ -844,6 +941,7 @@ def main() -> int:
         test_reset_refuses_reshaping_the_graph,
         test_two_runs_keep_their_own_prompts_and_their_own_graphs,
         test_approved_run_walks_the_edited_graph,
+        test_toggle_off_survives_plan_edits_and_approval,
         test_retry_reuses_the_stored_workflow,
         test_workflow_edits_close_once_the_run_leaves_approval,
         test_workflow_endpoints_answer_over_http2_too,

@@ -16,6 +16,11 @@ routing *is* the graph's:
   test stage's own output;
 * a graph with the review stage left out — or present but `enabled=False` — runs
   `implement, test, pr` and sends no review prompt at all;
+* and the two ways of getting there are the same pipeline: a `state.workflow`
+  restated from a `Store`-seeded run whose review stage was switched off (what a
+  web run hands the engine) walks `implement, test, pr` just as a config with
+  `self_review=False` and no stored graph does — and the stored graph wins over a
+  `cfg.self_review` that still says yes;
 * `cfg.max_iterations` bounds *attempts* (one implement-or-fix run each) exactly as
   before, and a task that runs out fails with `last_error` still leading with
   `stage=<the stage that last failed>`;
@@ -48,6 +53,8 @@ from slop_churner.agent import AgentResult  # noqa: E402
 from slop_churner.config import Config  # noqa: E402
 from slop_churner.errors import SlopChurnerError  # noqa: E402
 from slop_churner.state import State, Status, Task  # noqa: E402
+from slop_churner.store import Store  # noqa: E402
+from slop_churner.web import _build_cfg, _workflow_graph  # noqa: E402
 from slop_churner.workflow import (  # noqa: E402
     DONE,
     FIX,
@@ -396,6 +403,64 @@ def test_disabled_review_stage_runs_nothing(tmp: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
+# The graph a web run stores is the graph a CLI run derives
+# ---------------------------------------------------------------------------
+
+def test_store_seeded_workflow_with_review_off_walks_the_cli_loop(tmp: Path) -> None:
+    """A run whose review stage was switched off in the store walks the no-review loop.
+
+    Two runs, one pipeline. The web one has a graph in the database: `Store` seeds
+    a run with today's stage graph, `PUT /api/runs/{id}/workflow` flips the
+    optional stage's `enabled`, and `_worker` hands the engine those rows restated
+    as `state.workflow` (`web._workflow_graph`). The CLI one has no stored graph at
+    all: `cfg.self_review=False` seeds `default_workflow(self_review=False)`, which
+    says the same thing by leaving the review stage out. The runner must answer
+    both with `implement, test, pr` — and a stored graph must not be second-guessed
+    by a `cfg.self_review` that still says yes.
+    """
+    store = Store(tmp / "runs.db")
+    try:
+        run_id = store.create_run(str(tmp / "proj"), "add a subtract function", {})
+        stored = store.set_stage_enabled(run_id, REVIEW, False)
+    finally:
+        store.close()
+
+    graph = _workflow_graph(stored)          # exactly what `_worker` passes to the engine
+    check("the store's rows restate as a graph the runner can walk",
+          Workflow.from_dict(graph).validate() is None)
+    check("the review stage is still a stage of the graph, switched off",
+          REVIEW in graph["stages"]
+          and graph["stages"][REVIEW]["enabled"] is False,
+          graph["stages"].get(REVIEW))
+
+    w = Walk(tmp, workflow=graph, self_review=True)   # the config flag still says yes
+    check("the Config a web run gets from those stored rows answers the same 'no'",
+          _build_cfg({"repo": str(tmp / "proj")}, stored).self_review is False)
+    check("state.workflow is the graph the store seeded", w.state.workflow == graph)
+    check("the stored graph decides, not cfg.self_review",
+          w.stages == [IMPLEMENT, TEST, PR], w.stages)
+    check("the review stage sent no prompt", not any(s == REVIEW for s, _ in w.agent.calls),
+          [s for s, _ in w.agent.calls])
+    check("the review stage ran no step and the task never carried its status",
+          all(d.get("stage") != REVIEW for _, d in w.events)
+          and all(d.get("status") != REVIEW for name, d in w.events if name == "task_updated"),
+          [d.get("status") for name, d in w.events if name == "task_updated"])
+    check("a green test stage hands over to the PR stage directly",
+          [d["stage"] for d in w.steps()] == [IMPLEMENT, TEST, PR]
+          and w.pr.calls == 1, w.pr.calls)
+    check("task is done", w.task.status == Status.DONE, w.task.status)
+
+    cli = Walk(tmp / "cli", self_review=False)   # no stored graph: the flag alone
+    check("a CLI run with self_review off walks the same stages",
+          cli.stages == w.stages, cli.stages)
+    check("...because the graph its config seeds has no review stage to skip",
+          REVIEW not in default_workflow(self_review=False).stages,
+          sorted(default_workflow(self_review=False).stages))
+    check("and it sent no review prompt either",
+          not any(s == REVIEW for s, _ in cli.agent.calls), [s for s, _ in cli.agent.calls])
+
+
+# ---------------------------------------------------------------------------
 # Attempts, and running out of them
 # ---------------------------------------------------------------------------
 
@@ -520,6 +585,8 @@ def main() -> int:
         ("graph without review stage skips review",
          test_graph_without_review_stage_skips_review),
         ("disabled review stage runs nothing", test_disabled_review_stage_runs_nothing),
+        ("store-seeded workflow with review off walks the cli loop",
+         test_store_seeded_workflow_with_review_off_walks_the_cli_loop),
         ("exhausting max_iterations names the last stage",
          test_exhausting_max_iterations_names_the_last_stage),
         ("pr failure walks back to fix", test_pr_failure_walks_back_to_fix),

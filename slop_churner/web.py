@@ -53,7 +53,7 @@ except ImportError:  # h2 not installed -> HTTP/1.1 only
     _H2 = False
 
 from . import (__version__, agent, engine, events, forge, gitutil, isolation, md,
-               planner, prompts)
+               planner, prompts, workflow)
 from .config import Config
 from .errors import SlopChurnerError
 from .state import State
@@ -124,12 +124,58 @@ def _pr_warning(cli: str) -> str:
     return f"{cli} not authenticated (no token?) — {hint}"
 
 
-def _build_cfg(params: dict[str, Any]) -> Config:
+def _stored_self_review(wf: dict[str, Any] | None) -> bool | None:
+    """What a run's stored graph says about self-review; None when it says nothing.
+
+    ``PUT /api/runs/{id}/workflow`` turns the optional stage off by flipping
+    ``workflow_stages.enabled`` (and only that: the node and its edges stay), so
+    the stored graph — not the run's params — is the record of whether this run
+    self-reviews. A graph that leaves the review stage out altogether (what
+    ``workflow.default_workflow(self_review=False)`` writes) answers the same
+    question the same way: it does not.
+
+    Two shapes are read, because both are a run's own graph: ``Store.get_workflow``
+    reports its stages as a positioned list of rows, while ``Workflow.to_dict()``
+    — what ``State.workflow`` holds, and what a retry re-reads — has them keyed by
+    stage key.
+
+    None when the caller has no stored graph to ask, which is the one case left
+    to fall back on ``Config``'s own default.
+    """
+    if not wf:
+        return None
+    stages = wf.get("stages") or {}
+    if isinstance(stages, dict):
+        review = stages.get(workflow.REVIEW)
+        return bool(review and review.get("enabled"))
+    for stage in stages:
+        if stage.get("stage_key") == workflow.REVIEW:
+            return bool(stage.get("enabled"))
+    return False
+
+
+def _build_cfg(params: dict[str, Any],
+               stored_workflow: dict[str, Any] | None = None) -> Config:
+    """The Config for one run's params, with self-review read off its graph.
+
+    ``stored_workflow`` is that run's ``Store.get_workflow`` dict (its own copy of
+    the stage graph, as ``PUT /api/runs/{id}/workflow`` may have edited it). It
+    decides ``self_review`` whenever the caller has one, so an approval — a diff,
+    an acceptance, a retry — cannot rebuild a Config that contradicts the pipeline
+    the run was approved with. ``cfg.self_review`` is what seeds the default graph
+    (``planner.build_state`` / ``engine._apply_workflow``), which is exactly the
+    flag a toggled workflow must not be overridden by.
+    """
     def _int(key: str, default: int | None) -> int | None:
         v = params.get(key)
         if v in (None, ""):
             return default
         return int(v)
+
+    self_review = _stored_self_review(stored_workflow)
+    if self_review is None:
+        # No stored graph to ask (a run being created): Config's own default.
+        self_review = params.get("self_review") is not False
 
     return Config(
         repo=Path(params.get("repo") or "."),
@@ -147,6 +193,7 @@ def _build_cfg(params: dict[str, Any]) -> Config:
         test_timeout=_int("test_timeout", 900),
         auto_stash=bool(params.get("auto_stash", True)),
         isolation=params.get("isolation") or "none",
+        self_review=self_review,
     )
 
 
@@ -245,7 +292,9 @@ def _planning_worker(ctx: "ServerContext", run_id: int, params: dict[str, Any]) 
     ctx.workers[run_id] = threading.Event()
     try:
         ctx.store.set_run_status(run_id, "planning")
-        cfg = _build_cfg(params)
+        # The run's own seeded graph decides self_review too: a run replanned
+        # after an edit keeps the pipeline its graph describes.
+        cfg = _build_cfg(params, ctx.store.get_workflow(run_id))
         # Stream the planner's live output to the UI over SSE; each line is
         # also persisted (transcript table) so it survives a page reload.
         sink = WebSink(ctx.store, ctx.hub, run_id)
@@ -286,7 +335,11 @@ def _worker(ctx: "ServerContext", run_id: int, params: dict[str, Any],
 
     try:
         ctx.store.set_run_status(run_id, "running")
-        cfg = _build_cfg(params)
+        # Read the run's stored graph once, and let it answer twice: as the
+        # pipeline the engine walks, and as the `self_review` the Config is built
+        # with (so nothing downstream re-derives a stage the user turned off).
+        stored_wf = ctx.store.get_workflow(run_id)
+        cfg = _build_cfg(params, stored_wf)
         # This run's work is staged on its own branch; the base branch is
         # left unchanged when acceptance publishes the reviewed branch.
         cfg.run_branch = gitutil.run_branch_name(run_id)
@@ -315,7 +368,7 @@ def _worker(ctx: "ServerContext", run_id: int, params: dict[str, Any],
             # it to state.json before any task runs, so an approved run — and a
             # retry of one of its tasks — walks the pipeline the user approved
             # rather than today's hardcoded one.
-            workflow=_workflow_graph(ctx.store.get_workflow(run_id)),
+            workflow=_workflow_graph(stored_wf),
             sink=sink,
             is_cancelled=cancel.is_set,
         )
@@ -604,7 +657,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         # Validate config early (repo must be a git repo etc.) without running.
         try:
-            _build_cfg({**(b or {}), "repo": repo})
+            _build_cfg({**(b or {}), "repo": repo}, self.ctx.store.get_workflow(run_id))
         except SlopChurnerError as exc:
             self.ctx.store.finish_run(run_id, "error", str(exc))
             self._json(400, {"error": str(exc), "run_id": run_id})
@@ -627,6 +680,14 @@ class Handler(BaseHTTPRequestHandler):
         self._json(201, payload)
 
     def _update_plan(self, run_id: int) -> None:
+        """Replace the run's task list (and its test cmd) while it awaits approval.
+
+        Tasks and the test command are all this writes: `replace_tasks` rewrites
+        `tasks` rows and the run's stage-graph rows are left exactly as they are.
+        A self-review stage switched off through `PUT /api/runs/{id}/workflow` is
+        therefore still off when the edited plan is approved — editing a plan is
+        not a reason to hand the run a fresh default pipeline.
+        """
         row = self.ctx.store.get_run(run_id)
         if row is None:
             self._json(404, {"error": "no such run"})
@@ -894,6 +955,10 @@ class Handler(BaseHTTPRequestHandler):
         params = {**row["params"], "prompt": row["prompt"]}
         if not self._require_available_model(params):
             return
+        # What gets approved is what the store holds: the edited plan *and* the
+        # edited workflow. `_approve` re-reads the run row (not the params a
+        # browser posted) and `_worker` re-reads the run's stage graph, so a
+        # stage the user switched off here is still off in the run that starts.
         # Re-claim the repo for execution (the planning worker released it).
         conflict = self.ctx.claim_repo(params.get("repo") or ".", run_id)
         if conflict is not None and conflict != run_id:
@@ -951,7 +1016,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         params = {**row["params"], "prompt": row["prompt"]}
         try:
-            cfg = _build_cfg(params)
+            cfg = _build_cfg(params, self.ctx.store.get_workflow(run_id))
         except SlopChurnerError as exc:
             self._json(400, {"error": str(exc)})
             return
@@ -992,7 +1057,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         params = {**row["params"], "prompt": row["prompt"]}
         try:
-            cfg = _build_cfg(params)
+            cfg = _build_cfg(params, self.ctx.store.get_workflow(run_id))
             cfg.run_branch = gitutil.run_branch_name(run_id)
             state = State.load(cfg.state_path)
             if state is None or not state.run_branch:
@@ -1031,7 +1096,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         params = {**row["params"], "prompt": row["prompt"]}
         try:
-            cfg = _build_cfg(params)
+            cfg = _build_cfg(params, self.ctx.store.get_workflow(run_id))
             cfg.run_branch = gitutil.run_branch_name(run_id)
             state = State.load(cfg.state_path)
             if state is None or not state.run_branch:
@@ -1095,7 +1160,7 @@ class Handler(BaseHTTPRequestHandler):
         if not self._require_available_model(params):
             return
         try:
-            cfg = _build_cfg(params)
+            cfg = _build_cfg(params, self.ctx.store.get_workflow(run_id))
         except SlopChurnerError as exc:
             self._json(400, {"error": str(exc)})
             return

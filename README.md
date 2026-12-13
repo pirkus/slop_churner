@@ -89,8 +89,9 @@ code) and must answer `APPROVE` or `REJECT: <reason>`. It is handed real
      so the run report says *what was missing* instead of quoting the tail of the
      review's prose. If the reviewer agent is unavailable, or it
      ran but produced nothing at all, the stage is skipped rather than blocking
-     the run (disable entirely with `self_review = False` in
-     `slop_churner/config.py`).
+     the run (disable it for every run with `self_review = False` in
+     `slop_churner/config.py`, or for one run in the web UI by switching its
+     **Self-review** stage off before approving).
    - **PR** — commits and merges the branch into the staging branch
      (`slop-churner/run`, or `slop-churner/run-<id>` in the web UI). Best-effort push if a
      remote exists. **Your base branch is not touched yet.**
@@ -205,6 +206,16 @@ Features:
   `workflow_updated` event). Like the plan itself, the editors are open only
   while the run is `awaiting_approval` and read-only afterwards; stage order and
   edges are drawn, not editable.
+- **Optional stages are switchable** — a stage the graph marks `optional` (today:
+  self-review) carries an **enabled** checkbox on its node, PUTting
+  `{"stages": [{"stage_key": "review", "enabled": false}]}`. Turning it off redraws
+  the node as `.off` and drops its prompt editor — a stage that runs nothing has
+  no text to send — and the same checkbox row is drawn in the plan review area,
+  so which stages the run will run is decided where the plan is approved. A
+  refused switch (a stage that is not optional, a run past plan review) leaves the
+  checkbox on the stored value and shows the server's message on the node. The
+  node keeps its place in the graph, so the stage can be switched back on, and the
+  approved run then records `implement`, `test`, `pr` with no review step.
 
 History is kept in a local SQLite database (`$SLOP_CHURNER_DB`, else
 `~/.slop-churner/slop-churner.db`) with `runs`, `tasks` and `steps` tables, so old runs and
@@ -400,8 +411,13 @@ acceptance; they do not affect local task execution.
   iterations before; the stage names, step events, logs and statuses are the
   graph's stage keys, so a UI reading the step history cannot tell the two apart.
   The optional self-review stage is skipped when the graph leaves it out or marks
-  it disabled, and `--no-self-review` stays the single switch that seeds the
-  default graph rather than a second flag the runner also honours.
+  it disabled, and `cfg.self_review` stays the single switch that seeds the
+  default graph rather than a second flag the runner also honours — which is why
+  the web worker builds its Config from the run's stored graph too
+  (`_build_cfg(params, store.get_workflow(run_id))` reads `self_review` off the
+  review stage's `enabled`): a run switched off in the canvas and a run started
+  with `self_review = False` describe the same pipeline, and neither a plan edit
+  nor an approval re-derives the stage the user removed.
   What each agent stage *says* is data too, stored per run next to the graph
   (`workflow_stages.prompt_body`, edited through `PUT /api/runs/{id}/workflow`):
   `GET`/`reset` already read and restore that run's own body, and having the

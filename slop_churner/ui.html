@@ -224,6 +224,20 @@
   .wfnode .wfbuttons { display: flex; gap: 6px; margin-top: 6px; }
   .wfnode .wfbuttons button { padding: 4px 10px; font-size: 12px; }
   .wfnode .wfbuttons button.wfsave { background: var(--accent); color: #06121f; }
+  /* An optional stage's switch: the same PUT /workflow the prompt editors use,
+     so "does this run self-review?" is a box, not an API call the user has to
+     know the shape of. */
+  .wftoggle { display: flex; align-items: center; gap: 6px; margin-top: 6px; }
+  .wftoggle label { display: flex; align-items: center; gap: 5px; }
+  .wftoggle input.wfcheck { accent-color: var(--accent); }
+  .wftoggle .wfopt { font: 11px var(--mono); }
+  .wfnode .wftoggle .wfname { margin-left: auto; color: var(--dim); font: 11px var(--mono); }
+  /* The same switches, drawn in the plan-review area so the choice is made
+     where the plan is approved rather than discovered on the canvas. */
+  .planwf { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; margin-top: 10px; }
+  .planwf .planwfhint { color: var(--dim); font-size: 12px; }
+  .planwf .wftoggle { margin-top: 0; }
+  .planwf .wfname { color: var(--dim); font: 12px var(--mono); }
   .wferr { color: var(--red); font-size: 11px; margin-top: 4px; white-space: pre-wrap; }
   .wfnote { color: var(--dim); font-size: 11px; margin-top: 4px; white-space: pre-wrap; }
   .wfnote.saved { color: var(--green); }
@@ -931,6 +945,26 @@ function planReview(data) {
   tc.value = data.plan_test_cmd || ((data.params || {}).test_cmd) || "";
   wrap.append(lc, tc);
 
+  // The optional stages' switches, the same row the canvas node carries (see
+  // wfToggleRow): which stages run is part of what is being approved, so the
+  // box belongs next to Approve and not only on the graph below. Flipping it
+  // here PUTs the same workflow edit and redraws the canvas through it.
+  const optional = wfOptionalStages(selectedWorkflow);
+  if (optional.length) {
+    const stageRow = document.createElement("div");
+    stageRow.className = "planwf";
+    const caption = document.createElement("span");
+    caption.className = "planwfhint";
+    esc(caption, "optional stages:");
+    stageRow.appendChild(caption);
+    const stageErr = document.createElement("div");
+    stageErr.className = "wferr";
+    for (const stage of optional) {
+      stageRow.appendChild(wfToggleRow(stage, true, stageErr, data.id).row);
+    }
+    wrap.append(stageRow, stageErr);
+  }
+
   const err = document.createElement("div");
   err.className = "formerr";
   wrap.appendChild(err);
@@ -1106,7 +1140,9 @@ function ensureErrorBlock(row, tid, text) {
 // the editors care about the status, because the server refuses a workflow edit
 // once the run has left `awaiting_approval` (409) and refuses a prompt that
 // drops one of the stage's required placeholders (400). Stage order and edges
-// are not editable through the API yet, so the canvas draws them and says so.
+// are not editable through the API yet, so the canvas draws them and says so —
+// but whether an *optional* stage runs is: a stage the store marks `optional`
+// gets an 'enabled' checkbox on its node, PUTing `{stage_key, enabled}`.
 
 const WF_STATUS_STAGE = {            // task status -> the stage doing it
   implementing: "implement",
@@ -1117,11 +1153,17 @@ const WF_STATUS_STAGE = {            // task status -> the stage doing it
   done: "done",
 };
 
+// The stages of a run that carry a switch: `Store.set_stage_enabled` refuses any
+// other stage, so these (and only these) are drawn as checkboxes.
+function wfOptionalStages(workflow) {
+  return ((((workflow || {}).stages) || []).filter((s) => s && s.optional));
+}
+
 // The canvas is a grid the SVG arrows are aimed at: node boxes have a fixed
 // size, so an edge can leave the side of a node that faces its target.
 const WF_COLS = 3;       // stages per canvas row before the rows wrap
 const WF_NODE_W = 212;   // px
-const WF_NODE_H = 172;   // px
+const WF_NODE_H = 186;   // px (room for an optional stage's enabled switch)
 const WF_GAP_X = 66;     // px between two nodes in a row: room for an arrow
 const WF_GAP_Y = 58;     // px between two rows
 const WF_PITCH_X = WF_NODE_W + WF_GAP_X;
@@ -1339,6 +1381,10 @@ function wfArc(svg, a, b, edge) {
 function wfNode(cell, workflow, activeKey, isFailed, editable) {
   const s = cell.stage;
   const isTerminal = s.stage_key === workflow.terminal;
+  // A stage the store marks optional carries a switch; a run that flipped it off
+  // keeps its node (the graph keeps its shape, only the switch moved) but has
+  // nothing to send there.
+  const off = !!s.optional && !s.enabled;
   const classes = ["wfnode"];
   if (isTerminal) classes.push("terminal");
   if (!s.enabled) classes.push("off");
@@ -1365,6 +1411,27 @@ function wfNode(cell, workflow, activeKey, isFailed, editable) {
   top.append(label, key, state);
   node.appendChild(top);
 
+  const err = document.createElement("div");
+  err.className = "wferr";
+  const note = document.createElement("div");
+  note.className = "wfnote";
+  // The confirmation of the edit that rebuilt this panel (see wfSaved), or why
+  // this stage has nothing to edit.
+  const saved = wfSaved && wfSaved.key === s.stage_key ? wfSaved.text : null;
+
+  // The switch itself: only an optional stage gets one, because only an optional
+  // stage has a switch the server will flip.
+  if (s.optional) node.appendChild(wfToggleRow(s, editable, err, selectedRun).row);
+
+  if (off) {
+    // No prompt editor on a stage this run switched off: nothing is sent there,
+    // so there is no text to edit (and the node's .off class already says why).
+    if (saved) { note.className = "wfnote saved"; esc(note, saved); }
+    else esc(note, "switched off: this stage runs nothing");
+    node.append(err, note);
+    return node;
+  }
+
   // A stage with no prompt runs a command, not an agent: `run_tests` and
   // `open_pr` ship an empty body and `done` runs nothing, so their textarea is
   // empty and disabled — the server refuses text for them (400).
@@ -1388,13 +1455,6 @@ function wfNode(cell, workflow, activeKey, isFailed, editable) {
   reset.textContent = "Reset to default";
   buttons.append(save, reset);
 
-  const err = document.createElement("div");
-  err.className = "wferr";
-  const note = document.createElement("div");
-  note.className = "wfnote";
-  // The confirmation of the edit that rebuilt this panel (see wfSaved), or why
-  // this stage has nothing to edit.
-  const saved = wfSaved && wfSaved.key === s.stage_key ? wfSaved.text : null;
   if (saved) {
     note.className = "wfnote saved";
     esc(note, saved);
@@ -1409,6 +1469,53 @@ function wfNode(cell, workflow, activeKey, isFailed, editable) {
   save.onclick = () => wfSaveStage(s, editors, err);
   reset.onclick = () => wfResetStage(s, editors, err);
   return node;
+}
+
+// One optional stage's switch: a checkbox labelled "enabled", wired to
+// `PUT /api/runs/<id>/workflow` with one stage entry carrying `enabled` — the
+// graph edit that is not a prompt edit. The answer goes through `wfAfterEdit`,
+// so what the node is redrawn as (`.off`, no prompt editor) is the server's
+// switch rather than this box's.
+function wfToggleRow(stage, editable, errEl, runId) {
+  const row = document.createElement("div");
+  row.className = "wftoggle";
+  row.dataset.stage = stage.stage_key;
+  const label = document.createElement("label");
+  const box = document.createElement("input");
+  box.type = "checkbox";
+  box.className = "wfcheck";
+  box.checked = !!stage.enabled;
+  box.disabled = !editable;             // read-only panel, or a run being executed
+  const word = document.createElement("span");
+  word.className = "wfopt";
+  esc(word, "enabled");
+  label.append(box, word);
+  const name = document.createElement("span");
+  name.className = "wfname";
+  esc(name, stage.label || stage.stage_key);
+  row.append(label, name);
+  box.onchange = () => wfToggleStage(stage, box, editable, errEl, runId);
+  return { row, box };
+}
+
+async function wfToggleStage(stage, box, editable, errEl, runId) {
+  const wanted = box.checked;
+  errEl.textContent = "";
+  box.disabled = true;
+  try {
+    wfAfterEdit(stage, await api(`/api/runs/${runId}/workflow`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ stages: [{ stage_key: stage.stage_key, enabled: wanted }] }),
+    }), wanted ? `enabled: ${stage.stage_key} runs in the pipeline`
+               : `switched off: ${stage.stage_key} runs nothing`);
+  } catch (e) {
+    // 400 (this stage has no switch to flip) or 409 (this run is past plan
+    // review): the box goes back to the switch the server actually has.
+    box.checked = !wanted;
+    box.disabled = !editable;
+    esc(errEl, e.message);
+  }
 }
 
 // Save/Reset work only for a stage that has text to edit, only while the run
@@ -1473,6 +1580,18 @@ function refreshWorkflow() {
   else {
     const detail = $("detail");
     if (detail) detail.appendChild(panel);
+  }
+}
+
+// The plan-review area draws the same switches the canvas nodes carry (see
+// planReview), so a workflow edit made anywhere else has to re-check them from
+// the server's copy: the box next to Approve must not be the odd one out.
+function wfSyncPlanToggles(workflow) {
+  const row = document.querySelector(".planwf");
+  if (!row) return;
+  for (const stage of wfOptionalStages(workflow)) {
+    const box = row.querySelector(`[data-stage="${stage.stage_key}"] .wfcheck`);
+    if (box) box.checked = !!stage.enabled;
   }
 }
 
@@ -1565,7 +1684,8 @@ function workflowPanel(workflow, task) {
 
   const hint = document.createElement("div");
   hint.className = "wfhint";
-  hint.textContent = "Stage order and edges are fixed for now — a stage's own instructions are what Save changes.";
+  hint.textContent = "Stage order and edges are fixed for now — Save changes a "
+    + "stage's own instructions, the enabled box whether an optional stage runs.";
   wrap.appendChild(hint);
   wfSaved = null;   // the confirmation was drawn on the node that was edited
   return wrap;
@@ -1764,11 +1884,13 @@ function openSSE(id) {
       // including the update that fails it (see wfFollowTask).
       if (selectedRun === id) wfFollowTask(data);
     } else if (name === "workflow_updated") {
-      // A stage prompt was saved — here or in another tab. Rebuild the panel
-      // from the server's copy rather than trusting the local textareas.
+      // A stage prompt was saved, or an optional stage switched off — here or in
+      // another tab. Rebuild the panel from the server's copy rather than
+      // trusting the local textareas.
       if (selectedRun === id) {
         selectedWorkflow = data;
         refreshWorkflow();
+        wfSyncPlanToggles(data);
       }
     } else if (name === "agent_output") {
       if (selectedRun !== id) return;
