@@ -189,6 +189,50 @@
   .planrow .discuss .dresp.md pre { margin: 8px 0; padding: 8px 10px; background: var(--panel); border: 1px solid var(--border); border-radius: 6px; overflow-x: auto; font: 12px var(--mono); }
   .planrow .discuss .dresp.md code { font: 12px var(--mono); background: var(--panel2); border-radius: 4px; padding: 1px 4px; }
   .planrow .discuss .dresp.md pre code { background: none; padding: 0; }
+
+  /* workflow canvas: the run's stage graph, with a prompt editor on each node */
+  .workflow { border: 1px solid var(--border); border-radius: 10px; background: var(--panel); padding: 12px 14px 14px; margin-bottom: 14px; }
+  .workflow h2 { margin-bottom: 0; }
+  .wfhead { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
+  .wfmeta { color: var(--dim); font: 12px var(--mono); }
+  .wfscroll { overflow-x: auto; }
+  .wfcanvas { position: relative; margin-top: 12px; }
+  .wfsvg { position: absolute; left: 0; top: 0; overflow: visible; pointer-events: none; }
+  .wfsvg .wfarc .wfpath { fill: none; stroke-width: 1.5; }
+  .wfsvg .wfarc .wfelabel { font: 11px var(--mono); paint-order: stroke; stroke: var(--panel); stroke-width: 4px; }
+  .wfsvg .wfarc.pass .wfpath, .wfsvg .wfarc.pass .wfhead { stroke: var(--green); }
+  .wfsvg .wfarc.pass .wfhead { fill: var(--green); }
+  .wfsvg .wfarc.fail .wfpath, .wfsvg .wfarc.fail .wfhead { stroke: var(--red); }
+  .wfsvg .wfarc.fail .wfhead { fill: var(--red); }
+  .wfsvg .wfarc.pass .wfelabel { fill: var(--green); }
+  .wfsvg .wfarc.fail .wfelabel { fill: var(--red); }
+  .wfnode { position: absolute; box-sizing: border-box; border: 1px solid var(--border); border-radius: 8px; background: var(--panel2); padding: 7px 8px; display: flex; flex-direction: column; }
+  .wfnode .wfnodehead { display: flex; align-items: baseline; gap: 6px; }
+  .wfnode .wflabel { font-weight: 600; }
+  .wfnode .wfkey { color: var(--dim); font: 11px var(--mono); }
+  .wfnode .wfstate { margin-left: auto; color: var(--dim); font: 11px var(--mono); }
+  /* The terminal stage is where a task is finished, not another gate. */
+  .wfnode.terminal { border-style: dashed; background: var(--bg); }
+  .wfnode.terminal .wflabel { color: var(--green); }
+  .wfnode.off { border-style: dashed; opacity: .55; }
+  .wfnode.active { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+  .wfnode.active .wflabel { color: var(--accent); }
+  body.live .wfnode.active { animation: pulse 1.4s ease-in-out infinite; }
+  .wfnode.failed { border-color: var(--red); box-shadow: 0 0 0 1px var(--red); }
+  .wfnode.failed .wflabel { color: var(--red); }
+  .wfnode textarea.wfprompt { flex: 1; min-height: 52px; font: 12px/1.45 var(--mono); margin-top: 6px; }
+  .wfnode .wfbuttons { display: flex; gap: 6px; margin-top: 6px; }
+  .wfnode .wfbuttons button { padding: 4px 10px; font-size: 12px; }
+  .wfnode .wfbuttons button.wfsave { background: var(--accent); color: #06121f; }
+  .wferr { color: var(--red); font-size: 11px; margin-top: 4px; white-space: pre-wrap; }
+  .wfnote { color: var(--dim); font-size: 11px; margin-top: 4px; white-space: pre-wrap; }
+  .wfnote.saved { color: var(--green); }
+  .wfedges { margin-top: 14px; }
+  .wfedge { display: flex; align-items: center; gap: 8px; font: 12px var(--mono); color: var(--dim); }
+  .wfedge .wfout { font-size: 11px; padding: 1px 9px; border-radius: 999px; border: 1px solid var(--dim); }
+  .wfedge.pass .wfout { color: var(--green); border-color: var(--green); }
+  .wfedge.fail .wfout { color: var(--red); border-color: var(--red); }
+  .wfhint { color: var(--dim); font-size: 11px; margin-top: 10px; }
 </style>
 </head>
 <body>
@@ -296,6 +340,7 @@ let live = false;              // is the selected run actively running?
 let liveKey = null;            // key of the transcript step currently streaming
 let livePre = null;            // <pre> of the step currently streaming
 let lastResync = 0;            // throttles SSE error resyncs
+let selectedWorkflow = null;   // the selected run's stage graph (GET /workflow)
 
 async function api(path, opts) {
   const r = await fetch(path, opts);
@@ -391,14 +436,31 @@ async function loadRuns() {
 
 async function selectRun(id) {
   selectedRun = id;
-  const data = await api("/api/runs/" + id);
+  // The workflow panel rides along with the run: the graph is worth showing at
+  // every status (it is what the run was approved with), and the editors need
+  // it live. A missing workflow is no reason to lose the rest of the detail.
+  // The transcript rides along with the run for the same reason the workflow
+  // does: it is what the canvas flags a stage from before anything is rendered
+  // (see wfNoteTranscript), and it is what makes task output survive a reload.
+  const [data, wf, steps] = await Promise.all([
+    api("/api/runs/" + id),
+    api("/api/runs/" + id + "/workflow").catch(() => null),
+    api("/api/runs/" + id + "/transcript").then((r) => (r && r.steps) || [])
+      .catch(() => []),   // no transcript yet (or server hiccup)
+  ]);
   selectedStatus = data.status;
+  selectedWorkflow = wf;
+  selectedTasks = data.tasks || [];
+  // What the canvas flags, seeded from the server before the first render:
+  // the persisted transcript records which stage each task last ran, a failed
+  // task is refined from its own step rows, and the live task statuses say
+  // where a running task sits now. Task ids repeat across runs, so the memo is
+  // emptied first.
+  wfStageMemo.clear();
+  wfNoteTranscript(steps);
+  wfNoteStages(selectedTasks);
+  await wfNoteFailedStage(canvasTask(selectedTasks));
   renderRun(data);
-  // Rebuild from the persisted history (this is what makes the output
-  // survive a page reload), then stream new lines on top.
-  let steps = [];
-  try { steps = (await api("/api/runs/" + id + "/transcript")).steps; }
-  catch { /* no transcript yet (or server hiccup) */ }
   // Task output renders inside its task row; the transcript box only
   // carries run-level (planning) output.
   const topSteps = steps.filter((s) => !/^\d+:/.test(s.key));
@@ -508,10 +570,16 @@ function renderRun(data) {
   tr.style.display = "none";  // shown by renderTranscript once it has steps
   d.appendChild(tr);
 
-  // tasks
+  // tasks + the workflow canvas
+  const wfTask = canvasTask(data.tasks);
+  selectedWorkflowTask = wfTask;
   if (data.status === "awaiting_approval") {
+    // The plan is what the user is editing here; the canvas follows it.
     d.appendChild(planReview(data));
+    d.appendChild(workflowPanel(selectedWorkflow, wfTask));
   } else {
+    // Everywhere else the canvas answers 'which stage is the run on?'.
+    d.appendChild(workflowPanel(selectedWorkflow, wfTask));
     if (data.status === "awaiting_acceptance") d.appendChild(diffReview(data.id, data));
     if (data.status === "accepted" || data.status === "rejected") {
       const e = document.createElement("div");
@@ -1030,6 +1098,479 @@ function ensureErrorBlock(row, tid, text) {
   return [err, rr];
 }
 
+// ---- workflow canvas ------------------------------------------------------
+// The run's stage graph, drawn: a node per stage in `position` order, an arrow
+// per edge, and the instructions an agent stage will send editable right on the
+// node they belong to. `GET /api/runs/<id>/workflow` answers the graph at any
+// status, so the canvas shows for a running, failed or finished run too; only
+// the editors care about the status, because the server refuses a workflow edit
+// once the run has left `awaiting_approval` (409) and refuses a prompt that
+// drops one of the stage's required placeholders (400). Stage order and edges
+// are not editable through the API yet, so the canvas draws them and says so.
+
+const WF_STATUS_STAGE = {            // task status -> the stage doing it
+  implementing: "implement",
+  testing: "test",
+  review: "review",
+  fixing: "fix",
+  pr: "pr",
+  done: "done",
+};
+
+// The canvas is a grid the SVG arrows are aimed at: node boxes have a fixed
+// size, so an edge can leave the side of a node that faces its target.
+const WF_COLS = 3;       // stages per canvas row before the rows wrap
+const WF_NODE_W = 212;   // px
+const WF_NODE_H = 172;   // px
+const WF_GAP_X = 66;     // px between two nodes in a row: room for an arrow
+const WF_GAP_Y = 58;     // px between two rows
+const WF_PITCH_X = WF_NODE_W + WF_GAP_X;
+const WF_PITCH_Y = WF_NODE_H + WF_GAP_Y;
+const WF_SVG_NS = "http://www.w3.org/2000/svg";
+const WF_HEAD_LEN = 11;  // px: arrowhead, drawn at the target port
+const WF_LABEL_T = 0.4;  // along the curve, nearer its source than its target
+const WF_LABEL_OFF = 9;  // px sideways from the curve, to the left of travel
+
+// A failed task is not a stage: the node that stays flagged is the stage it was
+// on when it failed. Which stage that is comes from the server, not from what
+// this page happened to watch, so a run that failed before this page opened
+// flags the same node the live viewer saw fail:
+//   * a running task's status (`testing` → the `test` stage);
+//   * its transcript step keys, `<task_id>:<stage>` — what each agent stage left
+//     in the DB, and all an already-failed run has to say where it stopped.
+const wfStageMemo = new Map();
+let selectedWorkflowTask = null;   // the task whose status the canvas flags
+let selectedTasks = [];            // this run's task rows, patched by SSE/poll
+let wfSaved = null;                // {key, text}: the save the next panel confirms
+
+function wfTaskId(t) {
+  if (t == null) return null;
+  const id = t.task_id != null ? t.task_id : t.id;   // API row vs SSE payload
+  return id != null ? String(id) : null;
+}
+
+function wfNoteStage(t) {
+  const stage = WF_STATUS_STAGE[t.status];
+  const id = wfTaskId(t);
+  if (stage && id != null) wfStageMemo.set(id, stage);
+}
+
+function wfNoteStages(tasks) {
+  for (const t of (tasks || [])) wfNoteStage(t);
+}
+
+// Seed the memo from a run's persisted transcript: every per-task step key is
+// `<task_id>:<stage>`, so the last key a task wrote is the last stage it ran —
+// cheap, since the transcript is fetched for the task output anyway. Agent
+// stages only: a run that stopped at `test` last streamed its agent output at
+// `fix`, which is why wfNoteFailedStage refines the answer for the stage the
+// canvas is about to flag.
+function wfNoteTranscript(steps) {
+  for (const s of (steps || [])) {
+    const m = /^(\d+):(.+)$/.exec(s.key || "");
+    if (m) wfStageMemo.set(m[1], m[2]);
+  }
+}
+
+// The stage a failed task stopped on, from that task's own step rows (`stage`
+// per row — the same rows the task row's cards are built from, and the runner
+// writes one for every stage it starts, so its last row is the stage the task
+// was marked with when it failed: the node a live viewer watched go red). One
+// request, only for the task the canvas is about to flag; the transcript stays
+// the answer when the server has nothing to say.
+async function wfNoteFailedStage(task) {
+  const id = wfTaskId(task);
+  if (id == null || task.status !== "failed") return;
+  try {
+    const r = await api(`/api/runs/${selectedRun}/tasks/${id}`);
+    for (const s of ((r && r.steps) || [])) if (s.stage) wfStageMemo.set(id, s.stage);
+  } catch { /* nothing left to ask the server about */ }
+}
+
+// The event that flips a task to 'failed' is exactly the one the canvas must not
+// miss: 'failed' is not a stage, so re-pick the followed task from the run's
+// tasks (a failure is what canvasTask falls back to) and redraw — otherwise the
+// panel holds the previous stage as .active until the next poll or run_finished.
+function wfFollowTask(task) {
+  const id = wfTaskId(task);
+  const at = selectedTasks.findIndex((t) => wfTaskId(t) === id);
+  if (at >= 0) selectedTasks[at] = task;
+  else if (id != null) selectedTasks.push(task);
+  wfNoteStage(task);
+  wfFlagTask(canvasTask(selectedTasks));
+}
+
+// Redraw the canvas only when the task it flags changed: another task, or the
+// same one in another status (which is what turns .active into .failed).
+function wfFlagTask(task) {
+  const kept = task && selectedWorkflowTask
+    && wfTaskId(task) === wfTaskId(selectedWorkflowTask)
+    && task.status === selectedWorkflowTask.status;
+  if (kept) return;
+  selectedWorkflowTask = task || null;
+  refreshWorkflow();
+}
+
+// The task the canvas follows: the one the runner is on now, else the last one
+// that failed, else the last one. A plan still awaiting approval has nothing
+// running (every task is 'pending'), so no node is flagged.
+function canvasTask(tasks) {
+  if (!tasks || !tasks.length) return null;
+  return tasks.find((t) => WF_STATUS_STAGE[t.status] && t.status !== "done")
+    || tasks.find((t) => t.status === "failed")
+    || tasks[tasks.length - 1];
+}
+
+// What a stage edit is accepted for: while the plan it belongs to is still up
+// for review — the gate `PUT /api/runs/<id>/workflow` applies itself.
+function wfEditable() { return selectedStatus === "awaiting_approval"; }
+
+// SVG needs its own namespace: a <path> created with createElement is an
+// unknown HTML element the browser never draws.
+function wfSvg(name, attrs) {
+  const el = document.createElementNS(WF_SVG_NS, name);
+  for (const key in attrs) el.setAttribute(key, attrs[key]);
+  return el;
+}
+
+// Left→right in `position` order, wrapped into rows of at most WF_COLS nodes.
+function wfLayout(stages) {
+  const cols = Math.max(1, Math.min(WF_COLS, stages.length));
+  const rows = Math.ceil(stages.length / cols);
+  const cells = stages.map((stage, i) => ({
+    stage,
+    key: stage.stage_key,
+    col: i % cols,
+    row: Math.floor(i / cols),
+    x: (i % cols) * WF_PITCH_X,
+    y: Math.floor(i / cols) * WF_PITCH_Y,
+  }));
+  return {
+    cols,
+    cells,
+    byKey: new Map(cells.map((c) => [c.key, c])),
+    width: cols * WF_PITCH_X - WF_GAP_X,
+    height: rows * WF_PITCH_Y - WF_GAP_Y,
+  };
+}
+
+// Which side of `a` an edge leaves and which side of `b` it enters.
+function wfPorts(a, b) {
+  const cx = a.x + WF_NODE_W / 2, cy = a.y + WF_NODE_H / 2;
+  const tx = b.x + WF_NODE_W / 2, ty = b.y + WF_NODE_H / 2;
+  if (b.row > a.row) {   // downwards
+    return { p: { x: cx, y: a.y + WF_NODE_H }, d: { x: 0, y: 1 },
+             q: { x: tx, y: b.y }, e: { x: 0, y: -1 } };
+  }
+  if (b.row < a.row) {   // upwards: the fix loop's back edge (fix -> test)
+    return { p: { x: cx, y: a.y }, d: { x: 0, y: -1 },
+             q: { x: tx, y: b.y + WF_NODE_H }, e: { x: 0, y: 1 } };
+  }
+  if (b.col > a.col) {   // forwards along the row (implement -> test)
+    return { p: { x: a.x + WF_NODE_W, y: cy }, d: { x: 1, y: 0 },
+             q: { x: b.x, y: ty }, e: { x: -1, y: 0 } };
+  }
+  return { p: { x: a.x, y: cy }, d: { x: -1, y: 0 },   // back along the row (pr -> fix)
+           q: { x: b.x + WF_NODE_W, y: ty }, e: { x: 1, y: 0 } };
+}
+
+// A cubic bezier and its unit tangent at `u`, for placing the outcome word on
+// the curve rather than at the midpoint of the two nodes it connects.
+function wfCurve(p, c1, c2, q, u) {
+  const m = 1 - u;
+  return {
+    x: m * m * m * p.x + 3 * m * m * u * c1.x + 3 * m * u * u * c2.x + u * u * u * q.x,
+    y: m * m * m * p.y + 3 * m * m * u * c1.y + 3 * m * u * u * c2.y + u * u * u * q.y,
+  };
+}
+
+function wfTangent(p, c1, c2, q, u) {
+  const m = 1 - u;
+  const dx = 3 * m * m * (c1.x - p.x) + 6 * m * u * (c2.x - c1.x) + 3 * u * u * (q.x - c2.x);
+  const dy = 3 * m * m * (c1.y - p.y) + 6 * m * u * (c2.y - c1.y) + 3 * u * u * (q.y - c2.y);
+  const len = Math.hypot(dx, dy) || 1;
+  return { x: dx / len, y: dy / len };
+}
+
+// One edge as a labelled arrow: a cubic curve from the source port to the
+// target port, an arrowhead aimed along the curve's arrival, and the outcome
+// written along the curve. `pass` greens, `fail` reds (see the .wfarc CSS).
+function wfArc(svg, a, b, edge) {
+  const cls = edge.outcome === "fail" ? "fail" : "pass";
+  const g = wfSvg("g", {
+    class: "wfarc " + cls,
+    "data-source": edge.source,
+    "data-target": edge.target,
+    "data-outcome": edge.outcome,
+  });
+  const { p, d, q, e } = wfPorts(a, b);
+  const k = Math.max(30, Math.hypot(q.x - p.x, q.y - p.y) * 0.4);
+  const c1 = { x: p.x + d.x * k, y: p.y + d.y * k };
+  const c2 = { x: q.x + e.x * k, y: q.y + e.y * k };
+  const path = wfSvg("path", {
+    class: "wfpath",
+    d: `M ${p.x} ${p.y} C ${c1.x} ${c1.y}, ${c2.x} ${c2.y}, ${q.x} ${q.y}`,
+  });
+  let ux = q.x - c2.x, uy = q.y - c2.y;
+  const len = Math.hypot(ux, uy) || 1;
+  ux /= len; uy /= len;
+  const bx = q.x - ux * WF_HEAD_LEN, by = q.y - uy * WF_HEAD_LEN;
+  const head = wfSvg("path", {
+    class: "wfhead",
+    d: `M ${q.x} ${q.y} L ${bx - uy * 5} ${by + ux * 5} L ${bx + uy * 5} ${by - ux * 5} Z`,
+  });
+  // The word sits on the curve, on the left of the direction it travels: two
+  // stages joined in both directions (test -> fix and fix -> test) put their
+  // labels on opposite sides instead of on top of each other.
+  const at = wfCurve(p, c1, c2, q, WF_LABEL_T);
+  const tan = wfTangent(p, c1, c2, q, WF_LABEL_T);
+  const label = wfSvg("text", {
+    class: "wfelabel",
+    x: at.x - tan.y * WF_LABEL_OFF,
+    y: at.y + tan.x * WF_LABEL_OFF,
+    "text-anchor": "middle",
+    "dominant-baseline": "middle",
+  });
+  esc(label, cls);
+  g.append(path, head, label);
+  svg.appendChild(g);
+}
+
+function wfNode(cell, workflow, activeKey, isFailed, editable) {
+  const s = cell.stage;
+  const isTerminal = s.stage_key === workflow.terminal;
+  const classes = ["wfnode"];
+  if (isTerminal) classes.push("terminal");
+  if (!s.enabled) classes.push("off");
+  if (activeKey && activeKey === s.stage_key) classes.push(isFailed ? "failed" : "active");
+
+  const node = document.createElement("div");
+  node.className = classes.join(" ");
+  node.dataset.stage = s.stage_key;
+  node.style.left = cell.x + "px";
+  node.style.top = cell.y + "px";
+  node.style.width = WF_NODE_W + "px";
+  node.style.height = WF_NODE_H + "px";
+
+  const top = document.createElement("div");
+  top.className = "wfnodehead";
+  const label = document.createElement("span");
+  label.className = "wflabel"; esc(label, s.label || s.stage_key);
+  const key = document.createElement("code");
+  key.className = "wfkey"; esc(key, s.stage_key);
+  const state = document.createElement("span");
+  state.className = "wfstate";
+  esc(state, !s.enabled ? "off" : isFailed ? "failed here"
+    : (activeKey === s.stage_key ? "here" : ""));
+  top.append(label, key, state);
+  node.appendChild(top);
+
+  // A stage with no prompt runs a command, not an agent: `run_tests` and
+  // `open_pr` ship an empty body and `done` runs nothing, so their textarea is
+  // empty and disabled — the server refuses text for them (400).
+  const hasPrompt = String(s.prompt ?? s.default_prompt ?? "") !== "";
+  const ta = document.createElement("textarea");
+  ta.className = "wfprompt";
+  ta.value = s.prompt || s.default_prompt || "";
+  ta.spellcheck = false;
+  ta.readOnly = !editable;
+  ta.placeholder = hasPrompt ? "what this stage tells the agent"
+    : isTerminal ? "this stage ends the task" : "this stage runs a command";
+  if (!hasPrompt) ta.disabled = true;
+  node.appendChild(ta);
+
+  const buttons = document.createElement("div");
+  buttons.className = "wfbuttons";
+  const save = document.createElement("button");
+  save.type = "button"; save.className = "wfsave"; save.textContent = "Save";
+  const reset = document.createElement("button");
+  reset.type = "button"; reset.className = "ghost wfreset";
+  reset.textContent = "Reset to default";
+  buttons.append(save, reset);
+
+  const err = document.createElement("div");
+  err.className = "wferr";
+  const note = document.createElement("div");
+  note.className = "wfnote";
+  // The confirmation of the edit that rebuilt this panel (see wfSaved), or why
+  // this stage has nothing to edit.
+  const saved = wfSaved && wfSaved.key === s.stage_key ? wfSaved.text : null;
+  if (saved) {
+    note.className = "wfnote saved";
+    esc(note, saved);
+  } else if (!hasPrompt) {
+    esc(note, isTerminal ? "no prompt: nothing runs here"
+      : "no prompt: this stage runs the test/PR command");
+  }
+  node.append(buttons, err, note);
+
+  const editors = { ta, save, reset, live: editable && hasPrompt };
+  wfSetEditable(editors, editors.live);
+  save.onclick = () => wfSaveStage(s, editors, err);
+  reset.onclick = () => wfResetStage(s, editors, err);
+  return node;
+}
+
+// Save/Reset work only for a stage that has text to edit, only while the run
+// awaits approval, and not mid-request.
+function wfSetEditable(editors, on) {
+  editors.save.disabled = !on;
+  editors.reset.disabled = !on;
+}
+
+async function wfSaveStage(stage, editors, errEl) {
+  // One entry for one stage: the endpoint takes one entry per stage to change,
+  // so saving this node cannot touch any other stage's prompt.
+  const edit = { stage_key: stage.stage_key, prompt: editors.ta.value };
+  errEl.textContent = "";
+  wfSetEditable(editors, false);
+  try {
+    wfAfterEdit(stage, await api(`/api/runs/${selectedRun}/workflow`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ stages: [edit] }),
+    }), "saved");
+  } catch (e) {
+    // 400 (required placeholders missing, a graph edit refused, text for a
+    // stage that sends no prompt) or 409 (the run is past plan review).
+    esc(errEl, e.message);
+    wfSetEditable(editors, editors.live);
+  }
+}
+
+async function wfResetStage(stage, editors, errEl) {
+  errEl.textContent = "";
+  wfSetEditable(editors, false);
+  try {
+    wfAfterEdit(stage, await api(`/api/runs/${selectedRun}/workflow/reset`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ stage_key: stage.stage_key }),
+    }), "reset to the built-in prompt");
+  } catch (e) {
+    esc(errEl, e.message);
+    wfSetEditable(editors, editors.live);
+  }
+}
+
+// Both endpoints answer with the run's workflow and publish `workflow_updated`,
+// so a panel is rebuilt from the server's copy — the same refresh the SSE event
+// triggers — rather than trusting what the textarea held.
+function wfAfterEdit(stage, r, savedText) {
+  if (r && r.workflow) selectedWorkflow = r.workflow;
+  // The rebuilt panel says which stage it saved: the node the request was about
+  // is gone by the time the answer arrives.
+  wfSaved = { key: stage.stage_key, text: savedText };
+  refreshWorkflow();
+}
+
+// Replace the panel in place: a full `selectRun` would rebuild the detail and
+// drop the live transcript, which is not what one saved prompt deserves.
+function refreshWorkflow() {
+  const panel = workflowPanel(selectedWorkflow, selectedWorkflowTask);
+  const old = $("workflow");
+  if (old) old.replaceWith(panel);
+  else {
+    const detail = $("detail");
+    if (detail) detail.appendChild(panel);
+  }
+}
+
+function workflowPanel(workflow, task) {
+  const wrap = document.createElement("div");
+  wrap.className = "workflow";
+  wrap.id = "workflow";
+
+  const editable = wfEditable();
+  const stages = (workflow && Array.isArray(workflow.stages)) ? workflow.stages : [];
+  const edges = (workflow && Array.isArray(workflow.edges)) ? workflow.edges : [];
+
+  const head = document.createElement("div");
+  head.className = "wfhead";
+  const title = document.createElement("h2");
+  title.textContent = "Workflow";
+  head.appendChild(title);
+  if (stages.length) {
+    const meta = document.createElement("span");
+    meta.className = "wfmeta";
+    esc(meta, `${workflow.entry} → ${workflow.terminal} · ${stages.length} stages · ${edges.length} edges`);
+    head.appendChild(meta);
+  }
+  const gate = document.createElement("span");
+  gate.className = "wfmeta";
+  esc(gate, editable ? "editable while the run awaits approval"
+    : "read-only: this run is past plan review");
+  head.appendChild(gate);
+  wrap.appendChild(head);
+
+  if (!stages.length) {
+    wfSaved = null;
+    const e = document.createElement("div");
+    e.className = "nodetail";
+    e.textContent = "no workflow recorded for this run";
+    wrap.appendChild(e);
+    return wrap;
+  }
+
+  const layout = wfLayout([...stages].sort((a, b) => (a.position || 0) - (b.position || 0)));
+  const taskId = task ? (task.task_id != null ? task.task_id : task.id) : null;
+  const isFailed = !!task && task.status === "failed";
+  const activeKey = !task ? null
+    : WF_STATUS_STAGE[task.status]
+      || (isFailed && taskId != null ? wfStageMemo.get(String(taskId)) : null)
+      || null;
+
+  const canvas = document.createElement("div");
+  canvas.className = "wfcanvas";
+  canvas.style.width = layout.width + "px";
+  canvas.style.height = layout.height + "px";
+  // Edges go in first so they sit behind the nodes, which are absolutely
+  // positioned at the very coordinates the arrows are aimed at.
+  const svg = wfSvg("svg", {
+    class: "wfsvg",
+    width: layout.width,
+    height: layout.height,
+    viewBox: `0 0 ${layout.width} ${layout.height}`,
+    "aria-hidden": "true",
+  });
+  for (const edge of edges) {
+    const a = layout.byKey.get(edge.source);
+    const b = layout.byKey.get(edge.target);
+    if (a && b) wfArc(svg, a, b, edge);
+  }
+  canvas.appendChild(svg);
+  for (const cell of layout.cells) {
+    canvas.appendChild(wfNode(cell, workflow, activeKey, isFailed, editable));
+  }
+  const scroll = document.createElement("div");
+  scroll.className = "wfscroll";
+  scroll.appendChild(canvas);
+  wrap.appendChild(scroll);
+
+  // The same edges, spelled out: what each gate does when it fails, and what
+  // it does when it passes, in the order the graph declares them.
+  const legend = document.createElement("div");
+  legend.className = "wfedges";
+  for (const edge of edges) {
+    const row = document.createElement("div");
+    row.className = "wfedge " + (edge.outcome === "fail" ? "fail" : "pass");
+    const outcome = document.createElement("span");
+    outcome.className = "wfout"; esc(outcome, edge.outcome);
+    const arrow = document.createElement("span");
+    arrow.className = "wfind"; esc(arrow, `${edge.source} → ${edge.target}`);
+    row.append(outcome, arrow);
+    legend.appendChild(row);
+  }
+  wrap.appendChild(legend);
+
+  const hint = document.createElement("div");
+  hint.className = "wfhint";
+  hint.textContent = "Stage order and edges are fixed for now — a stage's own instructions are what Save changes.";
+  wrap.appendChild(hint);
+  wfSaved = null;   // the confirmation was drawn on the node that was edited
+  return wrap;
+}
+
 // ---- live streaming inside a task row -------------------------------------
 
 function findTaskRow(tid) {
@@ -1093,6 +1634,7 @@ function updateTaskRow(row, d) {
   const ti = row.querySelector(".taskhead .title");
   if (ti && d.title) ti.textContent = d.title;
   const wantErr = d.status === "failed" && d.last_error;
+  wfNoteStage(d);   // a failed task keeps the stage it was on flagged
   if (wantErr) {
     const tid = d.task_id != null ? d.task_id : d.id;  // SSE vs API payload
     ensureErrorBlock(row, tid, d.last_error);
@@ -1141,6 +1683,12 @@ function syncTaskRows(tasks) {
     const row = findTaskRow(t.task_id);
     if (row) updateTaskRow(row, t);
   }
+  // The canvas flags the stage the runner is on, so drifted statuses re-flag it
+  // — including a status that names no stage at all: a task that turned
+  // 'failed' now shows the stage the server says it last ran, as .failed.
+  wfNoteStages(tasks);
+  selectedTasks = tasks;
+  wfFlagTask(canvasTask(tasks));
 }
 
 // Re-attach a still-in-flight task output step to its row after a reload:
@@ -1212,6 +1760,16 @@ function openSSE(id) {
       // streaming block and reset its open state.
       const row = document.querySelector(`.taskrow[data-tid="${data.id}"]`);
       if (row && selectedRun === id) updateTaskRow(row, data);
+      // The canvas flags the stage the runner is on, so it follows the task —
+      // including the update that fails it (see wfFollowTask).
+      if (selectedRun === id) wfFollowTask(data);
+    } else if (name === "workflow_updated") {
+      // A stage prompt was saved — here or in another tab. Rebuild the panel
+      // from the server's copy rather than trusting the local textareas.
+      if (selectedRun === id) {
+        selectedWorkflow = data;
+        refreshWorkflow();
+      }
     } else if (name === "agent_output") {
       if (selectedRun !== id) return;
       // Task output streams inside the owning task's row; run-level (e.g.
