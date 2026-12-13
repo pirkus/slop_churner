@@ -178,6 +178,13 @@ def main() -> int:
         "transcript", "tstep", "/transcript", 'name === "agent_output"',
         # review verdict shown on the step card chip (s.verdict from the DB/event)
         "stageLabel", "s.verdict", '"rejected"',
+        # workflow canvas: stage graph, labelled edges, per-stage prompt editors
+        "workflowPanel", "wfnode", "wfarc", "wfedge", "wfprompt", "wferr",
+        "Save", "Reset to default", "/workflow", 'name === "workflow_updated"',
+        "Stage order and edges are fixed",
+        # the stage a task stopped on is read off the run's own records, and the
+        # canvas re-flags on every task_updated (see workflow_canvas_test.js)
+        "wfNoteTranscript", "wfNoteFailedStage", "wfFollowTask", "wfFlagTask",
         # PR/MR availability-aware checkbox (server-side gh/glab detection)
         'id="f-pr" checked', "Accept — create PR", "Open pull request", "open a PR/MR after accepting the changes", "f-pr-hint",
         "pr_enabled", "/api/forge", "loadForgeStatus", "formwarn",
@@ -583,6 +590,17 @@ def main() -> int:
     assert run2["status"] == "failed", run2
     assert run2["tasks"][0]["status"] == "failed"
     assert "always failing" in run2["tasks"][0]["last_error"]
+
+    # What the workflow canvas flags a failure from (see slop_churner/ui.html's
+    # wfNoteTranscript / wfNoteFailedStage): the run's own records name the
+    # stage the task stopped on, so a page loaded onto an already-failed run
+    # flags a node without having watched the failure live.
+    tid2 = run2["tasks"][0]["task_id"]
+    keys = [s["key"] for s in api_call("GET", f"{base}/api/runs/{rid2}/transcript")["steps"]]
+    ran = [k.split(":", 1)[1] for k in keys if k.startswith(f"{tid2}:")]
+    assert ran and ran[-1] in ("implement", "fix", "review"), keys
+    step_rows = api_call("GET", f"{base}/api/runs/{rid2}/tasks/{tid2}")["steps"]
+    assert step_rows and step_rows[-1]["stage"] == "test", step_rows
 
     # retry the failed task with tests back to green (reuses the existing plan)
     stub.fail_always = False

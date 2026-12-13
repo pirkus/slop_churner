@@ -3,6 +3,8 @@
 Serves a single-page dashboard where you can:
   - create a run from a prompt + tunable parameters,
   - review and edit the proposed plan, then approve or reject it,
+  - read and edit the run's stage graph prompts (and turn the optional stage
+    off) before approving,
   - watch jobs progress live (SSE),
   - browse every step's log (implement/fix, test, pr),
   - cancel a running job or retry a failed task.
@@ -50,7 +52,8 @@ try:
 except ImportError:  # h2 not installed -> HTTP/1.1 only
     _H2 = False
 
-from . import __version__, agent, engine, events, forge, gitutil, isolation, md, planner
+from . import (__version__, agent, engine, events, forge, gitutil, isolation, md,
+               planner, prompts, workflow)
 from .config import Config
 from .errors import SlopChurnerError
 from .state import State
@@ -121,12 +124,58 @@ def _pr_warning(cli: str) -> str:
     return f"{cli} not authenticated (no token?) — {hint}"
 
 
-def _build_cfg(params: dict[str, Any]) -> Config:
+def _stored_self_review(wf: dict[str, Any] | None) -> bool | None:
+    """What a run's stored graph says about self-review; None when it says nothing.
+
+    ``PUT /api/runs/{id}/workflow`` turns the optional stage off by flipping
+    ``workflow_stages.enabled`` (and only that: the node and its edges stay), so
+    the stored graph — not the run's params — is the record of whether this run
+    self-reviews. A graph that leaves the review stage out altogether (what
+    ``workflow.default_workflow(self_review=False)`` writes) answers the same
+    question the same way: it does not.
+
+    Two shapes are read, because both are a run's own graph: ``Store.get_workflow``
+    reports its stages as a positioned list of rows, while ``Workflow.to_dict()``
+    — what ``State.workflow`` holds, and what a retry re-reads — has them keyed by
+    stage key.
+
+    None when the caller has no stored graph to ask, which is the one case left
+    to fall back on ``Config``'s own default.
+    """
+    if not wf:
+        return None
+    stages = wf.get("stages") or {}
+    if isinstance(stages, dict):
+        review = stages.get(workflow.REVIEW)
+        return bool(review and review.get("enabled"))
+    for stage in stages:
+        if stage.get("stage_key") == workflow.REVIEW:
+            return bool(stage.get("enabled"))
+    return False
+
+
+def _build_cfg(params: dict[str, Any],
+               stored_workflow: dict[str, Any] | None = None) -> Config:
+    """The Config for one run's params, with self-review read off its graph.
+
+    ``stored_workflow`` is that run's ``Store.get_workflow`` dict (its own copy of
+    the stage graph, as ``PUT /api/runs/{id}/workflow`` may have edited it). It
+    decides ``self_review`` whenever the caller has one, so an approval — a diff,
+    an acceptance, a retry — cannot rebuild a Config that contradicts the pipeline
+    the run was approved with. ``cfg.self_review`` is what seeds the default graph
+    (``planner.build_state`` / ``engine._apply_workflow``), which is exactly the
+    flag a toggled workflow must not be overridden by.
+    """
     def _int(key: str, default: int | None) -> int | None:
         v = params.get(key)
         if v in (None, ""):
             return default
         return int(v)
+
+    self_review = _stored_self_review(stored_workflow)
+    if self_review is None:
+        # No stored graph to ask (a run being created): Config's own default.
+        self_review = params.get("self_review") is not False
 
     return Config(
         repo=Path(params.get("repo") or "."),
@@ -144,6 +193,7 @@ def _build_cfg(params: dict[str, Any]) -> Config:
         test_timeout=_int("test_timeout", 900),
         auto_stash=bool(params.get("auto_stash", True)),
         isolation=params.get("isolation") or "none",
+        self_review=self_review,
     )
 
 
@@ -160,6 +210,79 @@ def _isolation_mode(params: dict[str, Any]) -> str:
     return mode
 
 
+#: Body keys that would reshape the graph itself. The workflow endpoints —
+#: `PUT /api/runs/{id}/workflow` and `POST /api/runs/{id}/workflow/reset` alike —
+#: edit what a stage *says* (and whether an optional stage runs), not which stages
+#: exist or in which order they run; a request that asks for the latter is refused
+#: outright rather than half-applied, so nobody loses the half they did get without
+#: noticing the other half was dropped. Checked for both endpoints because a reset
+#: is an edit too, and accepting the key while dropping it is exactly the
+#: half-applied answer this rule exists to avoid.
+_GRAPH_EDIT_KEYS: tuple[str, ...] = (
+    "edges", "entry", "terminal", "add_stage", "remove_stage",
+)
+
+
+def _api_workflow(wf: dict[str, Any]) -> dict[str, Any]:
+    """``Store.get_workflow`` rows in the shape the workflow endpoints answer with.
+
+    The store reports the bodies in their own ``prompts`` map — each one already
+    this run's own text, either the body ``PUT /api/runs/{id}/workflow`` saved on
+    the run's stage row or the shipped body that row falls back to (see
+    ``store.get_workflow``); the API puts each body on the stage it belongs to —
+    next to the ``template_key`` it came from — plus ``default_prompt``, the
+    shipped text ``POST /api/runs/{id}/workflow/reset`` puts back. A stage with no
+    template at all (``done`` runs nothing) answers ``None`` for both instead of
+    being left out, so a UI renders every stage it was handed.
+    """
+    return {
+        "entry": wf["entry"],
+        "terminal": wf["terminal"],
+        "stages": [
+            {
+                **stage,
+                "prompt": wf["prompts"].get(stage["stage_key"]),
+                "default_prompt": prompts.DEFAULT_TEMPLATES.get(
+                    stage["template_key"] or stage["stage_key"]),
+            }
+            for stage in wf["stages"]
+        ],
+        "edges": wf["edges"],
+    }
+
+
+def _workflow_graph(wf: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Restate ``Store.get_workflow`` rows as the graph ``Workflow.from_dict`` reads.
+
+    The store reports a run's stages as a positioned *list* (what a UI iterates);
+    ``workflow.Workflow`` wants them keyed by stage key, which is what
+    ``Workflow.to_dict()`` writes and what ``State.workflow`` stores. ``engine.run``
+    hands its ``workflow`` argument straight to ``state.workflow`` and the runner
+    rebuilds it with ``from_dict``, so the restating happens here rather than in
+    the store or the engine. ``None`` stays ``None``: a run with no stored graph
+    gets the default one, exactly as a CLI run does.
+    """
+    if wf is None:
+        return None
+    return {
+        "entry": wf["entry"],
+        "terminal": wf["terminal"],
+        "stages": {
+            s["stage_key"]: {
+                "key": s["stage_key"],
+                "label": s["label"],
+                "handler": s["handler"],
+                "template_key": s["template_key"],
+                "optional": bool(s["optional"]),
+                "enabled": bool(s["enabled"]),
+            }
+            for s in wf["stages"]
+        },
+        "edges": [{"source": e["source"], "outcome": e["outcome"],
+                   "target": e["target"]} for e in wf["edges"]],
+    }
+
+
 def _planning_worker(ctx: "ServerContext", run_id: int, params: dict[str, Any]) -> None:
     """Planning-only worker: build the plan for review, never execute a task.
 
@@ -169,7 +292,9 @@ def _planning_worker(ctx: "ServerContext", run_id: int, params: dict[str, Any]) 
     ctx.workers[run_id] = threading.Event()
     try:
         ctx.store.set_run_status(run_id, "planning")
-        cfg = _build_cfg(params)
+        # The run's own seeded graph decides self_review too: a run replanned
+        # after an edit keeps the pipeline its graph describes.
+        cfg = _build_cfg(params, ctx.store.get_workflow(run_id))
         # Stream the planner's live output to the UI over SSE; each line is
         # also persisted (transcript table) so it survives a page reload.
         sink = WebSink(ctx.store, ctx.hub, run_id)
@@ -210,7 +335,11 @@ def _worker(ctx: "ServerContext", run_id: int, params: dict[str, Any],
 
     try:
         ctx.store.set_run_status(run_id, "running")
-        cfg = _build_cfg(params)
+        # Read the run's stored graph once, and let it answer twice: as the
+        # pipeline the engine walks, and as the `self_review` the Config is built
+        # with (so nothing downstream re-derives a stage the user turned off).
+        stored_wf = ctx.store.get_workflow(run_id)
+        cfg = _build_cfg(params, stored_wf)
         # This run's work is staged on its own branch; the base branch is
         # left unchanged when acceptance publishes the reviewed branch.
         cfg.run_branch = gitutil.run_branch_name(run_id)
@@ -234,6 +363,12 @@ def _worker(ctx: "ServerContext", run_id: int, params: dict[str, Any],
             # the existing plan and runs a single task.
             only=only_task,
             plan=plan,
+            # This run's own stage graph, as the store seeded it and as
+            # PUT /api/runs/{id}/workflow may have edited it: the engine writes
+            # it to state.json before any task runs, so an approved run — and a
+            # retry of one of its tasks — walks the pipeline the user approved
+            # rather than today's hardcoded one.
+            workflow=_workflow_graph(stored_wf),
             sink=sink,
             is_cancelled=cancel.is_set,
         )
@@ -369,6 +504,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._get_task(int(m.group(1)), int(m.group(2)))
             elif m := re.fullmatch(r"/api/runs/(\d+)/diff", path):
                 self._diff(int(m.group(1)))
+            elif m := re.fullmatch(r"/api/runs/(\d+)/workflow", path):
+                self._get_workflow(int(m.group(1)))
             elif m := re.fullmatch(r"/api/runs/(\d+)/transcript", path):
                 rid = int(m.group(1))
                 if self.ctx.store.get_run(rid) is None:
@@ -403,6 +540,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._archive_run(int(m.group(1)), True)
             elif m := re.fullmatch(r"/api/runs/(\d+)/unarchive", path):
                 self._archive_run(int(m.group(1)), False)
+            elif m := re.fullmatch(r"/api/runs/(\d+)/workflow/reset", path):
+                self._reset_workflow(int(m.group(1)))
             elif m := re.fullmatch(r"/api/runs/(\d+)/retry/(\d+)", path):
                 self._retry(int(m.group(1)), int(m.group(2)))
             elif m := re.fullmatch(r"/api/runs/(\d+)/tasks/(\d+)/discuss", path):
@@ -417,6 +556,8 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if m := re.fullmatch(r"/api/runs/(\d+)/plan", path):
                 self._update_plan(int(m.group(1)))
+            elif m := re.fullmatch(r"/api/runs/(\d+)/workflow", path):
+                self._update_workflow(int(m.group(1)))
             else:
                 self._json(404, {"error": "not found"})
         except BrokenPipeError:
@@ -516,7 +657,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         # Validate config early (repo must be a git repo etc.) without running.
         try:
-            _build_cfg({**(b or {}), "repo": repo})
+            _build_cfg({**(b or {}), "repo": repo}, self.ctx.store.get_workflow(run_id))
         except SlopChurnerError as exc:
             self.ctx.store.finish_run(run_id, "error", str(exc))
             self._json(400, {"error": str(exc), "run_id": run_id})
@@ -539,6 +680,14 @@ class Handler(BaseHTTPRequestHandler):
         self._json(201, payload)
 
     def _update_plan(self, run_id: int) -> None:
+        """Replace the run's task list (and its test cmd) while it awaits approval.
+
+        Tasks and the test command are all this writes: `replace_tasks` rewrites
+        `tasks` rows and the run's stage-graph rows are left exactly as they are.
+        A self-review stage switched off through `PUT /api/runs/{id}/workflow` is
+        therefore still off when the edited plan is approved — editing a plan is
+        not a reason to hand the run a fresh default pipeline.
+        """
         row = self.ctx.store.get_run(run_id)
         if row is None:
             self._json(404, {"error": "no such run"})
@@ -585,6 +734,216 @@ class Handler(BaseHTTPRequestHandler):
         }})
         self._json(200, {"ok": True, "plan": plan})
 
+    def _get_workflow(self, run_id: int) -> None:
+        """This run's stage graph, plus the prompt text each stage sends.
+
+        Readable at *any* status: a running, failed or parked run still has the
+        pipeline it was approved with, and showing it is the whole point of
+        storing one per run. Only an unknown run is a 404.
+        """
+        if self.ctx.store.get_run(run_id) is None:
+            self._json(404, {"error": "no such run"})
+            return
+        wf = self.ctx.store.get_workflow(run_id)
+        if wf is None:  # a run row with no stage rows (never seeded)
+            self._json(404, {"error": f"run {run_id} has no workflow"})
+            return
+        self._json(200, _api_workflow(wf))
+
+    def _workflow_edit_gate(self, run_id: int) -> dict[str, Any] | None:
+        """Status gate + the run's stored workflow for an edit; None when refused.
+
+        The same gate `_update_plan` applies: a pipeline is only editable while
+        the plan it belongs to is still up for review. Editing the graph of a
+        run that is mid-flight would mean the run continuing under one pipeline
+        and the record claiming another. Answers the 404/409 itself so the
+        callers stay about the body.
+        """
+        row = self.ctx.store.get_run(run_id)
+        if row is None:
+            self._json(404, {"error": "no such run"})
+            return None
+        if row["status"] != "awaiting_approval":
+            self._json(409, {"error": "the workflow can only be edited while "
+                                     "the run is awaiting approval"})
+            return None
+        wf = self.ctx.store.get_workflow(run_id)
+        if wf is None:
+            self._json(404, {"error": f"run {run_id} has no workflow"})
+            return None
+        return wf
+
+    def _workflow_updated(self, run_id: int) -> None:
+        """Answer an applied edit with the run's workflow and tell open UIs."""
+        wf = _api_workflow(self.ctx.store.get_workflow(run_id))
+        self.ctx.hub.publish(run_id, {"name": "workflow_updated", "data": wf})
+        self._json(200, {"ok": True, "workflow": wf})
+
+    def _refuse_graph_edit(self, body: dict[str, Any]) -> bool:
+        """Refuse a workflow request that asks to reshape the graph; True if refused.
+
+        Called by both `PUT /api/runs/{id}/workflow` and
+        `POST /api/runs/{id}/workflow/reset`: the keys are named, and what *is*
+        editable is spelled out. Answering 200 while silently ignoring them would
+        tell the caller their pipeline changed when it did not.
+        """
+        reshaping = [key for key in _GRAPH_EDIT_KEYS if key in body]
+        if not reshaping:
+            return False
+        self._json(400, {"error": f"{', '.join(reshaping)} not supported: stage "
+                                 "order/edges are not editable yet (a workflow "
+                                 "request can change a stage's 'prompt' and, for "
+                                 "an optional stage, its 'enabled' switch)"})
+        return True
+
+    def _update_workflow(self, run_id: int) -> None:
+        """Edit this run's stage prompts (and the optional stage's switch).
+
+        Body: ``{'stages': [{'stage_key': 'review', 'prompt': '…', 'enabled':
+        true}, …]}`` — one entry per stage to change, in any order. Two things
+        are checked before anything is stored, so a request whose third stage is
+        malformed cannot leave the first two edited:
+
+        * the body must not ask to reshape the graph (see `_GRAPH_EDIT_KEYS`);
+        * each `prompt` must be text carrying that stage's
+          `prompts.REQUIRED_PLACEHOLDERS` (the contract `prompts.render_template`
+          enforces when the prompt is built — checked here so a run is never
+          approved with a prompt that would blow up mid-flight), and each
+          `enabled` change must name a stage the graph marks `optional`.
+        """
+        wf = self._workflow_edit_gate(run_id)
+        if wf is None:
+            return
+        b = self._body()
+        if self._refuse_graph_edit(b):
+            return
+        raw = b.get("stages")
+        if not isinstance(raw, list) or not raw:
+            self._json(400, {"error": "'stages' must be a non-empty list"})
+            return
+
+        known = {s["stage_key"]: s for s in wf["stages"]}
+        prompted = ", ".join(sorted(key for key, body in prompts.DEFAULT_TEMPLATES.items()
+                                    if body))
+        optional = (", ".join(sorted(key for key, s in known.items() if s["optional"]))
+                    or "no stages")
+        edits: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for i, item in enumerate(raw, start=1):
+            if not isinstance(item, dict):
+                self._json(400, {"error": f"stage #{i} is not an object"})
+                return
+            stage_key = item.get("stage_key")
+            if not isinstance(stage_key, str) or not stage_key.strip():
+                self._json(400, {"error": f"stage #{i} needs a 'stage_key'"})
+                return
+            stage_key = stage_key.strip()
+            stage = known.get(stage_key)
+            if stage is None:
+                self._json(404, {"error": f"run {run_id} has no stage '{stage_key}' "
+                                         f"(stages: {', '.join(known)})"})
+                return
+            if stage_key in seen:
+                self._json(400, {"error": f"stage '{stage_key}' is edited twice"})
+                return
+            seen.add(stage_key)
+            extra = sorted(set(item) - {"stage_key", "prompt", "enabled"})
+            if extra:
+                self._json(400, {"error": f"stage '{stage_key}' carries unsupported "
+                                         f"field(s): {', '.join(extra)}"})
+                return
+            edit: dict[str, Any] = {"stage_key": stage_key}
+
+            if "prompt" in item:
+                text = item["prompt"]
+                if not isinstance(text, str):
+                    self._json(400, {"error": f"stage '{stage_key}' 'prompt' must "
+                                             "be a string"})
+                    return
+                # A stage that sends no prompt has no text to edit: `run_tests`
+                # runs a shell command and `open_pr` runs git, so their template
+                # is empty (prompts.DEFAULT_TEMPLATES maps them to '') and storing
+                # instructions for them would only look like it changed something.
+                template_key = stage["template_key"] or stage_key
+                if not (wf["prompts"].get(stage_key)
+                        or prompts.DEFAULT_TEMPLATES.get(template_key)):
+                    self._json(400, {"error": f"stage '{stage_key}' sends no prompt, "
+                                             f"so it has no text to edit "
+                                             f"(stages with a prompt: {prompted})"})
+                    return
+                required = (prompts.REQUIRED_PLACEHOLDERS.get(stage_key)
+                            or prompts.REQUIRED_PLACEHOLDERS.get(template_key, ()))
+                missing = [ph for ph in required if ph not in text]
+                if missing:
+                    self._json(400, {"error": f"prompt for stage '{stage_key}' is "
+                                             f"missing required placeholder(s): "
+                                             f"{', '.join(missing)}"})
+                    return
+                edit["prompt"] = text
+
+            if "enabled" in item:
+                enabled = item["enabled"]
+                if not isinstance(enabled, bool):
+                    self._json(400, {"error": f"stage '{stage_key}' 'enabled' must "
+                                             "be a boolean"})
+                    return
+                if not stage["optional"]:
+                    self._json(400, {"error": f"stage '{stage_key}' is not optional "
+                                             "and cannot be turned on or off "
+                                             f"(optional stages: {optional})"})
+                    return
+                edit["enabled"] = enabled
+
+            if "prompt" not in edit and "enabled" not in edit:
+                self._json(400, {"error": f"stage '{stage_key}' must carry a 'prompt' "
+                                         "or an 'enabled' change"})
+                return
+            edits.append(edit)
+
+        for e in edits:
+            if "prompt" in e:
+                self.ctx.store.set_stage_prompt(run_id, e["stage_key"], e["prompt"])
+            if "enabled" in e:
+                self.ctx.store.set_stage_enabled(run_id, e["stage_key"], e["enabled"])
+        self._workflow_updated(run_id)
+
+    def _reset_workflow(self, run_id: int) -> None:
+        """Put one stage's prompt back to its shipped `prompts.DEFAULT_TEMPLATES` body.
+
+        Body: ``{'stage_key': 'review'}``. Same status gate as the edit, and the
+        same refusals: a request that asks to reshape the graph is refused before
+        anything is reset (see `_GRAPH_EDIT_KEYS`), a stage the run does not have is
+        a 404, and a stage that sends no prompt (400 — `run_tests` and `open_pr`
+        ship an empty body) has no built-in text to go back to. A reset is an edit,
+        just to the shipped text instead of the caller's own, so it is refused on
+        the same grounds as one.
+        """
+        wf = self._workflow_edit_gate(run_id)
+        if wf is None:
+            return
+        b = self._body()
+        if self._refuse_graph_edit(b):
+            return
+        stage_key = b.get("stage_key")
+        if not isinstance(stage_key, str) or not stage_key.strip():
+            self._json(400, {"error": "'stage_key' must name a stage of this run"})
+            return
+        stage_key = stage_key.strip()
+        stage = next((s for s in wf["stages"] if s["stage_key"] == stage_key), None)
+        if stage is None:
+            known = ", ".join(s["stage_key"] for s in wf["stages"])
+            self._json(404, {"error": f"run {run_id} has no stage '{stage_key}' "
+                                     f"(stages: {known})"})
+            return
+        template_key = stage["template_key"] or stage_key
+        builtins = sorted(key for key, body in prompts.DEFAULT_TEMPLATES.items() if body)
+        if not prompts.DEFAULT_TEMPLATES.get(template_key):
+            self._json(400, {"error": f"stage '{stage_key}' has no built-in prompt to "
+                                     f"restore (built-in prompts: {', '.join(builtins)})"})
+            return
+        self.ctx.store.reset_stage_prompt(run_id, stage_key)
+        self._workflow_updated(run_id)
+
     def _approve(self, run_id: int) -> None:
         row = self.ctx.store.get_run(run_id)
         if row is None:
@@ -596,6 +955,10 @@ class Handler(BaseHTTPRequestHandler):
         params = {**row["params"], "prompt": row["prompt"]}
         if not self._require_available_model(params):
             return
+        # What gets approved is what the store holds: the edited plan *and* the
+        # edited workflow. `_approve` re-reads the run row (not the params a
+        # browser posted) and `_worker` re-reads the run's stage graph, so a
+        # stage the user switched off here is still off in the run that starts.
         # Re-claim the repo for execution (the planning worker released it).
         conflict = self.ctx.claim_repo(params.get("repo") or ".", run_id)
         if conflict is not None and conflict != run_id:
@@ -653,7 +1016,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         params = {**row["params"], "prompt": row["prompt"]}
         try:
-            cfg = _build_cfg(params)
+            cfg = _build_cfg(params, self.ctx.store.get_workflow(run_id))
         except SlopChurnerError as exc:
             self._json(400, {"error": str(exc)})
             return
@@ -694,7 +1057,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         params = {**row["params"], "prompt": row["prompt"]}
         try:
-            cfg = _build_cfg(params)
+            cfg = _build_cfg(params, self.ctx.store.get_workflow(run_id))
             cfg.run_branch = gitutil.run_branch_name(run_id)
             state = State.load(cfg.state_path)
             if state is None or not state.run_branch:
@@ -733,7 +1096,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         params = {**row["params"], "prompt": row["prompt"]}
         try:
-            cfg = _build_cfg(params)
+            cfg = _build_cfg(params, self.ctx.store.get_workflow(run_id))
             cfg.run_branch = gitutil.run_branch_name(run_id)
             state = State.load(cfg.state_path)
             if state is None or not state.run_branch:
@@ -797,7 +1160,7 @@ class Handler(BaseHTTPRequestHandler):
         if not self._require_available_model(params):
             return
         try:
-            cfg = _build_cfg(params)
+            cfg = _build_cfg(params, self.ctx.store.get_workflow(run_id))
         except SlopChurnerError as exc:
             self._json(400, {"error": str(exc)})
             return

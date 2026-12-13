@@ -4,6 +4,23 @@ The web UI is the primary consumer, but the store is deliberately UI-free:
 it just maps slop-churner's event stream (see engine.run/runner.run_task `sink`)
 into a small local database so history survives restarts.
 
+Two things that started out as code live here as data:
+
+* `prompt_templates` is the shipped instruction text per stage key, seeded once
+  from `prompts.DEFAULT_TEMPLATES` (only when the table is empty, so a body this
+  database stored survives every later restart). A run's stage rows point at it
+  through `workflow_stages.template_key`, and each of those rows also carries the
+  body *this run* edited (`workflow_stages.prompt_body`, NULL while it edited
+  none). That per-run column is what `set_stage_prompt` writes and what
+  `stage_prompt`/`get_workflow` read, with the template row as the fallback:
+  editing one run's review prompt changes what that run's review stage reports,
+  not the one body every run with a review stage reads.
+* `workflow_stages` / `workflow_edges` are one copy of the stage graph
+  (`slop_churner/workflow.py`) per run, written by `seed_run_workflow` from
+  `workflow.default_workflow()`: what a run was asked to do is history, and
+  `get_workflow` reports it (`load_workflow` rebuilds the live `Workflow`)
+  after a restart.
+
 DB location: $SLOP_CHURNER_DB, else ~/.slop-churner/slop-churner.db.
 """
 from __future__ import annotations
@@ -14,7 +31,13 @@ import sqlite3
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, TYPE_CHECKING
+
+from . import prompts
+from .errors import SlopChurnerError
+
+if TYPE_CHECKING:
+    from . import workflow
 
 
 def _now() -> str:
@@ -27,6 +50,16 @@ def transcript_label(key: str) -> str:
         tid, stage = key.split(":", 1)
         return f"task {tid} / {stage}"
     return key
+
+
+def template_label(key: str) -> str:
+    """Human label for a prompt template key ('implement' -> 'Implement').
+
+    Used for the template rows of stages the default workflow has no stage for
+    (a hand-built graph can name one); the seeded rows carry the stage's own
+    label instead (see `_seed_prompt_templates`).
+    """
+    return key.replace("_", " ").title()
 
 
 def default_db_path() -> Path:
@@ -93,6 +126,56 @@ CREATE TABLE IF NOT EXISTS transcript (
     line    TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_transcript_run ON transcript(run_id);
+CREATE TABLE IF NOT EXISTS prompt_templates (
+    -- The shipped instruction text per stage key ('implement', 'fix',
+    -- 'review', and the prompt-less 'test' / 'pr' with an empty body), i.e.
+    -- what a stage sends until one of its runs edits its own. `key` is the same
+    -- string Stage.template_key carries and prompts.DEFAULT_TEMPLATES is keyed
+    -- by, so a stored body can be handed straight to prompts.render_template.
+    key        TEXT PRIMARY KEY,
+    label      TEXT NOT NULL,
+    body       TEXT NOT NULL,
+    -- 1 while the body is the shipped one; 0 once this database's copy was
+    -- edited (by a build that stored edits here rather than per run).
+    is_builtin INTEGER NOT NULL DEFAULT 1,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS workflow_stages (
+    -- One run's copy of the stage graph (slop_churner/workflow.py): seeded
+    -- from workflow.default_workflow() by seed_run_workflow, then editable
+    -- per run without touching any other run's pipeline.
+    run_id       INTEGER NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+    stage_key    TEXT NOT NULL,
+    label        TEXT NOT NULL,
+    handler      TEXT NOT NULL DEFAULT '',
+    -- The prompt_templates row this stage's prompt comes from (NULL for a
+    -- stage that sends no prompt: 'test', 'pr', 'done').
+    template_key TEXT,
+    -- optional: a user may legitimately turn this stage off (only
+    -- 'review' qualifies today); enabled: the run-time switch.
+    optional     INTEGER NOT NULL DEFAULT 0,
+    enabled      INTEGER NOT NULL DEFAULT 1,
+    -- Position in workflow.default_workflow().stages_in_order(): the entry
+    -- stage is 0, so entry/terminal are recoverable from the rows.
+    position     INTEGER NOT NULL DEFAULT 0,
+    -- The prompt body *this run's* stage sends once it has been edited
+    -- (`set_stage_prompt`). NULL means the run edited none, so the stage sends
+    -- the body of the `prompt_templates` row its `template_key` names. Per run
+    -- on purpose: a workflow edit belongs to the run it was made for, and every
+    -- other run keeps reading the shipped body its own NULL column falls back to.
+    prompt_body  TEXT,
+    PRIMARY KEY (run_id, stage_key)
+);
+CREATE TABLE IF NOT EXISTS workflow_edges (
+    -- One transition: how `source` ended ('pass' / 'fail') and the stage to
+    -- run next. Rows are inserted in the graph's declaration order, which is
+    -- what makes successors()/stages_in_order() come back unchanged.
+    run_id  INTEGER NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+    source  TEXT NOT NULL,
+    outcome TEXT NOT NULL,
+    target  TEXT NOT NULL,
+    PRIMARY KEY (run_id, source, outcome)
+);
 """
 
 
@@ -125,6 +208,51 @@ class Store:
             step_cols = {r[1] for r in self._conn.execute("PRAGMA table_info(steps)")}
             if "verdict" not in step_cols:
                 self._conn.execute("ALTER TABLE steps ADD COLUMN verdict TEXT")
+            # And the same for a database that already has one of the workflow
+            # tables but not every column of it: those rows are run history, so
+            # add whatever column is missing rather than refuse the file. A
+            # database with no such table gets it complete from _SCHEMA above.
+            for table, new_columns in (
+                ("prompt_templates", {
+                    "label": "TEXT NOT NULL DEFAULT ''",
+                    "body": "TEXT NOT NULL DEFAULT ''",
+                    "is_builtin": "INTEGER NOT NULL DEFAULT 1",
+                    "updated_at": "TEXT NOT NULL DEFAULT ''",
+                }),
+                ("workflow_stages", {
+                    "label": "TEXT NOT NULL DEFAULT ''",
+                    "handler": "TEXT NOT NULL DEFAULT ''",
+                    "template_key": "TEXT",
+                    "optional": "INTEGER NOT NULL DEFAULT 0",
+                    "enabled": "INTEGER NOT NULL DEFAULT 1",
+                    "position": "INTEGER NOT NULL DEFAULT 0",
+                    # A stage row from before prompts were stored per run: no
+                    # edit of its own, so it reads the template row — which is
+                    # exactly what such a database's stage rows were sending.
+                    "prompt_body": "TEXT",
+                }),
+                ("workflow_edges", {
+                    "source": "TEXT NOT NULL DEFAULT ''",
+                    "outcome": "TEXT NOT NULL DEFAULT ''",
+                    "target": "TEXT NOT NULL DEFAULT ''",
+                }),
+            ):
+                cols = {r[1] for r in self._conn.execute(f"PRAGMA table_info({table})")}
+                for name, ddl in new_columns.items():
+                    if name not in cols:
+                        self._conn.execute(
+                            f"ALTER TABLE {table} ADD COLUMN {name} {ddl}"
+                        )
+            self._seed_prompt_templates()
+            # Back-fill: every run this database has that has no stage rows of
+            # its own (i.e. every run written before these tables existed) gains
+            # today's pipeline now. See seed_run_workflow.
+            for row in self._conn.execute(
+                "SELECT id FROM runs r "
+                "WHERE NOT EXISTS (SELECT 1 FROM workflow_stages w WHERE w.run_id = r.id)"
+            ).fetchall():
+                self._seed_run_workflow(int(row["id"]))
+            self._carry_over_template_edits()
             self._conn.commit()
 
     def close(self) -> None:
@@ -147,8 +275,12 @@ class Store:
                 "VALUES (?, ?, ?, 'queued', ?, ?)",
                 (str(repo), prompt, json.dumps(params), _now(), _now()),
             )
+            # Same transaction as the run row: a run is never visible without
+            # its own copy of the default stage graph (see seed_run_workflow).
+            run_id = int(cur.lastrowid)
+            self._seed_run_workflow(run_id)
             self._conn.commit()
-            return int(cur.lastrowid)
+            return run_id
 
     def set_run_status(self, run_id: int, status: str, error: str | None = None) -> None:
         with self._lock:
@@ -357,6 +489,425 @@ class Store:
                     (run_id, task_id),
                 ).fetchall()
             return [dict(r) for r in rows]
+
+    # -- workflow and prompt templates ----------------------------------------
+
+    def _seed_prompt_templates(self) -> None:
+        """Write the shipped prompt bodies into an *empty* template table.
+
+        "Only when the table is empty" is the point: `prompt_templates` is what a
+        stage falls back to when its run saved no body of its own, so reseeding on
+        every open would overwrite what this database stores. A database whose
+        templates were deleted from under slop-churner is the one case that gets
+        the shipped set back.
+
+        The keys are `prompts.DEFAULT_TEMPLATES`' own (which already carries the
+        empty bodies of the two stages that send no prompt), plus those two
+        named explicitly so "every pipeline stage key is a template key" holds
+        even if the registry stops listing them. Assumes the lock is held.
+        """
+        if self._conn.execute("SELECT COUNT(*) FROM prompt_templates").fetchone()[0]:
+            return
+        from . import workflow
+
+        labels = {stage.key: stage.label
+                  for stage in workflow.default_workflow().stages.values()}
+        bodies = dict(prompts.DEFAULT_TEMPLATES)
+        for key in (workflow.TEST, workflow.PR):
+            bodies.setdefault(key, "")
+        for key, body in bodies.items():
+            # The stage's own label where there is one ('review' -> 'Self-review'),
+            # so the prompt editor and the stage list name the same thing.
+            label = labels.get(key) or template_label(key)
+            self._conn.execute(
+                "INSERT INTO prompt_templates (key, label, body, is_builtin, updated_at) "
+                "VALUES (?, ?, ?, 1, ?)",
+                (key, label, body, _now()),
+            )
+
+    def _carry_over_template_edits(self) -> None:
+        """Move a pre-per-run prompt edit onto the runs that were sending it.
+
+        A build before `workflow_stages.prompt_body` kept one body per template
+        and every run read it, so a prompt edited in one run's editor was already
+        being sent by every other run with that stage. That is exactly what the
+        per-run column exists to stop, and the fix must not silently change what a
+        run sends: each run already sending the edited text gets it copied into its
+        own stage row (where it can now be edited or reset on its own), and only
+        then is the shared row put back to the shipped text it is meant to hold.
+        Nothing in this build writes a not-builtin template row — the seed ships
+        them and `set_stage_prompt` edits run rows — so the query has work to do
+        exactly once per leftover shared body (including a body someone edited in
+        the table by hand, which lands as a copy on every run that reads it).
+        A fresh database has nothing to carry. Assumes the lock.
+        """
+        edited = self._conn.execute(
+            "SELECT key, body FROM prompt_templates WHERE is_builtin = 0"
+        ).fetchall()
+        if not edited:
+            return
+        for row in edited:
+            # COALESCE mirrors `_template_key`: a stage with no template_key of
+            # its own reads the row named after its stage key.
+            self._conn.execute(
+                "UPDATE workflow_stages SET prompt_body = ? "
+                "WHERE COALESCE(template_key, stage_key) = ? AND prompt_body IS NULL",
+                (row["body"], row["key"]),
+            )
+            shipped = prompts.DEFAULT_TEMPLATES.get(row["key"])
+            if shipped is not None:
+                self._conn.execute(
+                    "UPDATE prompt_templates SET body = ?, is_builtin = 1, updated_at = ? "
+                    "WHERE key = ?",
+                    (shipped, _now(), row["key"]),
+                )
+
+    def _seed_run_workflow(self, run_id: int) -> None:
+        """Write the default stage graph into ``run_id``'s rows. Assumes the lock.
+
+        Idempotent: a run that already has stage rows keeps them (and every edit
+        made through `set_stage_enabled` or `set_stage_prompt`), which is what
+        lets the same call seed a new run at create time and back-fill
+        pre-existing runs at open time.
+
+        Stages are written in `Workflow.stages_in_order()` order — entry first,
+        ``position`` recording the traversal — and edges in the order the graph
+        declares them: edge order is what makes ``successors()`` and
+        ``stages_in_order()`` answer the same way a loaded graph answered before
+        it was stored.
+        """
+        if self._conn.execute(
+            "SELECT 1 FROM workflow_stages WHERE run_id = ? LIMIT 1", (run_id,)
+        ).fetchone() is not None:
+            return
+        from . import workflow
+
+        wf = workflow.default_workflow(self_review=True)
+        for position, stage in enumerate(wf.stages_in_order()):
+            self._conn.execute(
+                "INSERT INTO workflow_stages (run_id, stage_key, label, handler, "
+                "template_key, optional, enabled, position) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (run_id, stage.key, stage.label, stage.handler, stage.template_key,
+                 int(stage.optional), int(stage.enabled), position),
+            )
+        for edge in wf.edges:
+            self._conn.execute(
+                "INSERT INTO workflow_edges (run_id, source, outcome, target) "
+                "VALUES (?, ?, ?, ?)",
+                (run_id, edge.source, edge.outcome, edge.target),
+            )
+
+    def seed_run_workflow(self, run_id: int) -> None:
+        """Give ``run_id`` today's pipeline (see `_seed_run_workflow`).
+
+        `create_run` seeds a new run itself, in the transaction that inserts the
+        run row; this is the same seed for a caller holding a run that has none.
+        `Store.__init__` uses it to back-fill the runs a database wrote before
+        these tables existed, so an old run still has a pipeline to show.
+        """
+        with self._lock:
+            self._seed_run_workflow(run_id)
+            self._conn.commit()
+
+    def _workflow_rows(
+        self, run_id: int
+    ) -> tuple[list[sqlite3.Row], list[sqlite3.Row]] | None:
+        """``(stage rows, edge rows)`` for one run, in the order they were seeded.
+
+        None when the run has no stage rows: an unknown run, or one whose
+        workflow was never seeded.
+        """
+        with self._lock:
+            stages = self._conn.execute(
+                "SELECT * FROM workflow_stages WHERE run_id = ? ORDER BY position",
+                (run_id,),
+            ).fetchall()
+            if not stages:
+                return None
+            edges = self._conn.execute(
+                "SELECT * FROM workflow_edges WHERE run_id = ? ORDER BY rowid",
+                (run_id,),
+            ).fetchall()
+        return stages, edges
+
+    @staticmethod
+    def _entry_terminal(stages: list[sqlite3.Row],
+                        edges: list[sqlite3.Row]) -> tuple[str, str]:
+        """Entry and terminal read back off a run's rows.
+
+        Neither is a column, because both are properties of the graph rather
+        than of a stage: ``entry`` is the stage that was seeded first
+        (`_seed_run_workflow` writes `stages_in_order()`, which starts at the
+        entry stage) and ``terminal`` the last positioned stage with no outgoing
+        edge — the stage a task is finished when it reaches.
+        """
+        from . import workflow
+
+        outgoing = {e["source"] for e in edges}
+        terminal = next((s["stage_key"] for s in reversed(stages)
+                         if s["stage_key"] not in outgoing), workflow.DONE)
+        return stages[0]["stage_key"], terminal
+
+    def load_workflow(self, run_id: int) -> workflow.Workflow | None:
+        """A run's rows rebuilt as a live `Workflow` (walkable, validatable).
+
+        Same graph `get_workflow` reports, in object form: `next_stage`,
+        `gates()`, `validate()` and `to_dict()` all work on it, and a graph
+        seeded by `seed_run_workflow` round-trips through `Workflow.from_dict`
+        unchanged. Does not validate — a caller about to run the graph should.
+        """
+        from . import workflow
+
+        rows = self._workflow_rows(run_id)
+        if rows is None:
+            return None
+        stage_rows, edge_rows = rows
+        entry, terminal = self._entry_terminal(stage_rows, edge_rows)
+        return workflow.Workflow(
+            stages={
+                s["stage_key"]: workflow.Stage(
+                    key=s["stage_key"],
+                    label=s["label"],
+                    handler=s["handler"],
+                    template_key=s["template_key"],
+                    optional=bool(s["optional"]),
+                    enabled=bool(s["enabled"]),
+                )
+                for s in stage_rows
+            },
+            edges=[workflow.Edge(source=e["source"], outcome=e["outcome"],
+                                 target=e["target"]) for e in edge_rows],
+            entry=entry,
+            terminal=terminal,
+        )
+
+    def get_workflow(self, run_id: int) -> dict[str, Any] | None:
+        """A run's stage graph and the prompt text its stages send.
+
+        ``{entry, terminal, stages: [...], edges: [...], prompts: {...}}`` — the
+        same content `Workflow.to_dict()` reports, in DB form:
+
+        * ``stages`` in ``position`` order (entry first), each carrying every
+          column the run's copy of that stage has;
+        * ``edges`` in declaration order, as ``{source, outcome, target}``;
+        * ``prompts`` maps stage key to the body that stage's agent is sent.
+          Each one is *this run's*: the body saved for it through
+          `set_stage_prompt`, or, while the run saved none, the body of the
+          template row its stage reads. A stage with no ``template_key`` falls
+          back to the template row named after it, which is what gives ``test``
+          and ``pr`` their empty bodies; ``done`` has no template row at all and
+          is absent from ``prompts``.
+
+        None when the run has no workflow rows (see `_workflow_rows`).
+        """
+        rows = self._workflow_rows(run_id)
+        if rows is None:
+            return None
+        stage_rows, edge_rows = rows
+        entry, terminal = self._entry_terminal(stage_rows, edge_rows)
+        stage_prompts: dict[str, str] = {}
+        for s in stage_rows:
+            body = self._stage_body(s)
+            if body is not None:
+                stage_prompts[s["stage_key"]] = body
+        return {
+            "entry": entry,
+            "terminal": terminal,
+            "stages": [
+                {
+                    "stage_key": s["stage_key"],
+                    "label": s["label"],
+                    "handler": s["handler"],
+                    "template_key": s["template_key"],
+                    "optional": bool(s["optional"]),
+                    "enabled": bool(s["enabled"]),
+                    "position": int(s["position"]),
+                }
+                for s in stage_rows
+            ],
+            "edges": [
+                {"source": e["source"], "outcome": e["outcome"], "target": e["target"]}
+                for e in edge_rows
+            ],
+            "prompts": stage_prompts,
+        }
+
+    def stage_keys(self, run_id: int) -> list[str]:
+        """The run's stage keys in ``position`` order (empty when it has none)."""
+        rows = self._workflow_rows(run_id)
+        if rows is None:
+            return []
+        return [s["stage_key"] for s in rows[0]]
+
+    def optional_stage_keys(self, run_id: int) -> list[str]:
+        """The stages of this run a user may turn off (``set_stage_enabled``)."""
+        rows = self._workflow_rows(run_id)
+        if rows is None:
+            return []
+        return [s["stage_key"] for s in rows[0] if s["optional"]]
+
+    def stage_prompt(self, run_id: int, stage_key: str) -> str | None:
+        """The body one of a run's stages would send its agent.
+
+        This run's saved body when it saved one for that stage, otherwise the
+        template body its stage reads — the same lookup `get_workflow` reports, for
+        a caller that wants one stage instead of the whole map. None for a stage
+        with no template row (``done``) as well as for a stage the run's graph does
+        not have, so a caller reading a prompt in order to show it does not have to
+        tell the two absences apart. Editing a stage this does not know about is the
+        error `set_stage_prompt` raises.
+        """
+        with self._lock:
+            stage = self._conn.execute(
+                "SELECT stage_key, template_key, prompt_body FROM workflow_stages "
+                "WHERE run_id = ? AND stage_key = ?",
+                (run_id, stage_key),
+            ).fetchone()
+        if stage is None:
+            return None
+        return self._stage_body(stage)
+
+    def set_stage_prompt(self, run_id: int, stage_key: str, body: str) -> dict[str, Any]:
+        """Store the instruction text one of a run's stages sends.
+
+        The body lands on this run's own stage row (`workflow_stages.prompt_body`)
+        and nowhere else: every other run keeps sending what its own row says,
+        which for an untouched run is the shipped body its template row holds. A
+        workflow edit therefore belongs to the run it was made for — `GET
+        /api/runs/{id}/workflow` on another run still reports its own text, and
+        resetting one run's stage cannot undo another run's edit. Which
+        placeholders a body has to carry is `prompts.REQUIRED_PLACEHOLDERS`'
+        contract, enforced where the prompt is built (`prompts.render_template`)
+        rather than here: the store keeps text, the renderer decides whether it can
+        be sent to an agent.
+        Returns the updated `get_workflow` dict.
+        """
+        self._stage_row(run_id, stage_key)
+        with self._lock:
+            self._conn.execute(
+                "UPDATE workflow_stages SET prompt_body = ? "
+                "WHERE run_id = ? AND stage_key = ?",
+                (str(body), run_id, stage_key),
+            )
+            self._conn.commit()
+        return self.get_workflow(run_id)
+
+    def reset_stage_prompt(self, run_id: int, stage_key: str) -> dict[str, Any]:
+        """Put one of a run's stages back to the body its template ships.
+
+        Drops this run's saved body (`prompt_body` goes NULL again), so the stage
+        reads the `prompt_templates` row its `template_key` names — the shipped
+        text, which is what a template row holds in this build (the leftover
+        shared edit an older database can still carry is put back by
+        `_carry_over_template_edits`).
+        No other run is touched: a reset is one run undoing its own edit, not one
+        run editing the body everybody reads. Raises `SlopChurnerError` for a
+        stage with no shipped body to go back to. Returns the updated
+        `get_workflow` dict.
+        """
+        stage = self._stage_row(run_id, stage_key)
+        key = self._template_key(stage)
+        if key not in prompts.DEFAULT_TEMPLATES:
+            raise SlopChurnerError(
+                f"no built-in prompt template for stage '{stage_key}' "
+                f"(built-in templates: {', '.join(sorted(prompts.DEFAULT_TEMPLATES))})"
+            )
+        with self._lock:
+            self._conn.execute(
+                "UPDATE workflow_stages SET prompt_body = NULL "
+                "WHERE run_id = ? AND stage_key = ?",
+                (run_id, stage_key),
+            )
+            self._conn.commit()
+        return self.get_workflow(run_id)
+
+    def set_stage_enabled(self, run_id: int, stage_key: str, enabled: bool) -> dict[str, Any]:
+        """Turn one of a run's *optional* stages on or off.
+
+        Refuses to turn off a stage the graph does not mark ``optional`` — today
+        only ``review`` qualifies (see `Config.self_review`). A run with no
+        implement or test stage is not the same pipeline with one step missing,
+        it is a pipeline that cannot produce anything, so that is a broken
+        request rather than a setting. Turning a stage off keeps its rows and
+        flips ``enabled``: the node stays in the graph, which is what lets it be
+        turned back on (`workflow.default_workflow` instead expresses a stage
+        the run never had by leaving it out of the graph entirely).
+        Returns the updated `get_workflow` dict.
+        """
+        stage = self._stage_row(run_id, stage_key)
+        if not enabled and not stage["optional"]:
+            optional = ", ".join(self.optional_stage_keys(run_id)) or "no stages"
+            raise SlopChurnerError(
+                f"stage '{stage_key}' of run {run_id} is not optional and cannot "
+                f"be disabled (optional stages: {optional})"
+            )
+        with self._lock:
+            self._conn.execute(
+                "UPDATE workflow_stages SET enabled = ? WHERE run_id = ? AND stage_key = ?",
+                (int(bool(enabled)), run_id, stage_key),
+            )
+            self._conn.commit()
+        return self.get_workflow(run_id)
+
+    # -- workflow internals ---------------------------------------------------
+
+    def _stage_row(self, run_id: int, stage_key: str) -> sqlite3.Row:
+        """The run's row for ``stage_key``; `SlopChurnerError` when it has none.
+
+        An edit that names a stage the run's graph does not have is a broken
+        request, not a no-op: storing a prompt no stage will ever read saves an
+        edit that never takes effect, and the caller would never hear about it.
+        """
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM workflow_stages WHERE run_id = ? AND stage_key = ?",
+                (run_id, stage_key),
+            ).fetchone()
+        if row is None:
+            known = ", ".join(self.stage_keys(run_id)) or "(no stages)"
+            raise SlopChurnerError(
+                f"run {run_id} has no stage '{stage_key}' (stages: {known})"
+            )
+        return row
+
+    @staticmethod
+    def _template_key(stage: sqlite3.Row) -> str:
+        """The template row a stage's prompt comes from.
+
+        ``template_key`` when the stage has one (implement / review / fix),
+        otherwise the stage key itself: the two stages that run no agent have no
+        ``template_key``, but they do have an empty-bodied template row, so the
+        editor has something to show for them.
+        """
+        return stage["template_key"] or stage["stage_key"]
+
+    def _stage_body(self, stage: sqlite3.Row) -> str | None:
+        """The body one stage row sends: this run's saved edit, else its default.
+
+        `workflow_stages.prompt_body` is the text saved through `set_stage_prompt`
+        for *this* run; NULL means this run saved none, and the stage sends the
+        body its template row holds (the shipped text, seeded once per database).
+        Never a merge of the two: an edit replaces the body whole, so what the
+        workflow editor shows for a stage is what that stage sends. None when
+        neither exists — a stage whose template was never seeded and that has no
+        saved body has no text to report.
+        """
+        if stage["prompt_body"] is not None:
+            return stage["prompt_body"]
+        return self._template_body(self._template_key(stage))
+
+    def _template_body(self, key: str) -> str | None:
+        """The body a template row holds; None when this database has no such row.
+
+        The row a stage reads is named by `_template_key`, and an edit never
+        writes here: `set_stage_prompt` stores on the run's own stage row, so what
+        this row holds stays the text every run that saved none sends.
+        """
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT body FROM prompt_templates WHERE key = ?", (key,)
+            ).fetchone()
+        return None if row is None else row["body"]
 
     # -- event stream ---------------------------------------------------------
 

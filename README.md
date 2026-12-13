@@ -89,8 +89,9 @@ code) and must answer `APPROVE` or `REJECT: <reason>`. It is handed real
      so the run report says *what was missing* instead of quoting the tail of the
      review's prose. If the reviewer agent is unavailable, or it
      ran but produced nothing at all, the stage is skipped rather than blocking
-     the run (disable entirely with `self_review = False` in
-     `slop_churner/config.py`).
+     the run (disable it for every run with `self_review = False` in
+     `slop_churner/config.py`, or for one run in the web UI by switching its
+     **Self-review** stage off before approving).
    - **PR** — commits and merges the branch into the staging branch
      (`slop-churner/run`, or `slop-churner/run-<id>` in the web UI). Best-effort push if a
      remote exists. **Your base branch is not touched yet.**
@@ -187,6 +188,38 @@ Features:
   (per-file +/− stats, expandable patches, commit list) with **Accept**
   (publish the run branch and create a PR) or **Reject** (discard the staging branch).
   The base branch stays unchanged; the PR is merged in the forge.
+- **Workflow canvas** — every run detail draws that run's own stage graph: a
+  node per stage in `position` order (left→right, rows wrapping), an arrow per
+  edge labelled `pass` or `fail` (green/red), and a line under the canvas
+  spelling every transition out (`test → fix`). The node the selected task is on
+  is highlighted — `implementing` / `testing` / `fixing` / `review` / `pr` /
+  `done` map to the stage doing it, and a task that failed keeps the stage it
+  stopped on flagged `.failed`, read off the run's own records (its transcript
+  step keys `<task_id>:<stage>`, or its `steps` rows where an agent streamed
+  nothing) so a page loaded onto an already-failed run flags what someone
+  watching it fail saw. `task_updated` re-flags the canvas even for the update
+  that fails a task, which names no stage itself — so the panel answers "where
+  is this run?", live or reloaded. Each agent stage carries its own prompt
+  editor on the node it belongs to (**Save**, **Reset to default**), so an edit
+  is saved one stage at a time through `PUT /api/runs/<id>/workflow` and the
+  panel is rebuilt from the workflow the server answers with (and from the
+  `workflow_updated` event). Like the plan itself, the editors are open only
+  while the run is `awaiting_approval` and read-only afterwards; stage order and
+  edges are drawn, not editable.
+- **Optional stages are switchable** — a stage the graph marks `optional` (today:
+  self-review) carries an **enabled** checkbox on its node, PUTting
+  `{"stages": [{"stage_key": "review", "enabled": false}]}`. Turning it off redraws
+  the node as `.off` and drops its prompt editor — a stage that runs nothing has
+  no text to send — and the same checkbox row is drawn in the plan review area,
+  so which stages the run will run is decided where the plan is approved. A
+  refused switch (a stage that is not optional, a run past plan review) leaves the
+  checkbox on the stored value and shows the server's message where it was clicked.
+  Either checkbox is locked only while its own PUT is in flight and handed back
+  when the answer lands, and a switch moved on a node is mirrored in the plan
+  review area (and vice versa) off the server's copy — so the stage is a toggle,
+  not a removal: the node keeps its place in the graph, the approved run of an off
+  stage records `implement`, `test`, `pr` with no review step, and switching it
+  back on before approving puts the reviewer agent back in that run.
 
 History is kept in a local SQLite database (`$SLOP_CHURNER_DB`, else
 `~/.slop-churner/slop-churner.db`) with `runs`, `tasks` and `steps` tables, so old runs and
@@ -211,10 +244,51 @@ POST /api/runs/<id>/cancel            # cancel an active run
 POST /api/runs/<id>/retry/<tid>       # re-run a failed task
 POST /api/runs/<id>/accept            # publish the staged branch and create a PR
 POST /api/runs/<id>/discard           # discard the staged run (branch + worktrees)
+GET  /api/runs/<id>/plan              # the run's plan: tasks + test_cmd
+PUT  /api/runs/<id>/plan              # edit it while the run awaits approval
+GET  /api/runs/<id>/workflow          # the run's stage graph + its own prompt bodies
+PUT  /api/runs/<id>/workflow          # edit prompts / turn the optional stage off
+POST /api/runs/<id>/workflow/reset    # one stage back to its built-in prompt
 ```
 
 Note: only one active run per repo is allowed (the state file and git repo
 are shared), enforced by the server.
+
+`GET /api/runs/<id>/workflow` answers for any run — it reports `entry`,
+`terminal`, the `edges`, and every stage with its `position`, `optional` and
+`enabled` flags, its current `prompt` and the `default_prompt` a reset would
+restore. `PUT` takes `{"stages": [{"stage_key": …, "prompt": …, "enabled": …}]}`
+and `POST …/workflow/reset` `{"stage_key": …}`, both only while the run is
+`awaiting_approval` (409 afterwards, like a plan edit), both publishing a
+`workflow_updated` event on `/api/runs/<id>/events`. A prompt must keep its
+stage's `prompts.REQUIRED_PLACEHOLDERS` (400 naming the ones that are missing),
+`enabled` is refused for a stage that is not `optional` — today only the
+self-review stage is — and a request that tries to reshape the graph (`edges`,
+`entry`, `terminal`, `add_stage`, `remove_stage`) is refused with 400 by
+*both* endpoints, a reset being an edit like any other rather than an edit that
+accepts the keys it cannot apply and drops them: stage order and edges are not
+editable through the API yet.
+
+What is stored here is the run's own, in both halves. The stage graph lives in
+`workflow_stages` / `workflow_edges`, seeded when the run is created: turning one
+run's self-review off leaves every other run's on. A saved prompt body lives on
+the stage row of the run that saved it (`workflow_stages.prompt_body`), and while
+a run has saved none its stage sends the shipped body of the `prompt_templates`
+row its `template_key` names. So "the review prompt of run 7" is a body only run 7
+reads: `GET /workflow` on another run still reports its own, a run created after
+the edit gets the shipped text, and resetting one run's stage undoes that run's
+edit instead of overwriting a body other runs are sending. (A database written by
+a build that kept prompt edits in the shared template row is migrated into the
+same shape: each of its runs is given its own copy of the body it was already
+sending, and the shared row goes back to the shipped text.)
+
+What the graph decides is already honoured: on approval `web._worker` hands the
+stored workflow to `engine.run`, `engine._apply_workflow` writes it to
+`state.json`, and `runner.run_task` walks it — so an approved run, and a retry of
+one of its failed tasks, executes the edited pipeline. The prompt bodies a run
+saves are exposed and edited through these endpoints, and stored per run for the
+stage that reads them; rendering each agent stage from the run's saved body,
+instead of from `prompts.DEFAULT_TEMPLATES`, is the next step.
 
 `POST /api/runs` also accepts `isolation` (`none` or `firecracker`, default
 `none`), validated exactly like the CLI's `--isolation`: an unknown mode is
@@ -250,8 +324,10 @@ You can also set `SLOP_CHURNER_AGENT` instead of passing `--agent`.
 Everything slop-churner writes lives in two places, both easy to delete:
 
 - **`.slop-churner/`** inside the target repo (auto-added to `.git/info/exclude`):
-  - `state.json` — task list, statuses, iteration counts, last errors, and each
-    task's pre-task baseline commit (the self-review stage's diff baseline).
+  - `state.json` — task list, statuses, iteration counts, last errors, each
+    task's pre-task baseline commit (the self-review stage's diff baseline),
+    and the run's stage graph (`slop_churner/workflow.py` as a dict), so a
+    resume or a retry walks the pipeline the run was planned with.
   - `tasks.json` — the planner's raw output.
   - `logs/taskNN-<slug>/NN-<stage>.log` — every agent/test/PR transcript.
 - **`<repo>-slop-churner/`** as a sibling of the target repo: the per-task worktrees
@@ -326,6 +402,31 @@ acceptance; they do not affect local task execution.
   staging branch before the next starts, and each new task branches off that
   tip — so task N+1 is implemented against a repo that already contains 1..N.
   That matches the planner's contract and avoids cross-task merge tangles.
+- **The pipeline is data, and the runner walks it.** `slop_churner/workflow.py`
+  writes the per-task pipeline down as a stage graph, and `runner.run_task`
+  executes that graph: it starts at the graph's entry stage, runs the handler its
+  `HANDLERS` registry maps that stage key to (`implement`, `fix`, `test`,
+  `review`, `pr`, `done`), and asks `Workflow.next_stage(key, 'pass'|'fail')`
+  what to run next. The graph is the run's own — `state.workflow`, so a resume or
+  a retry walks the pipeline it was planned with — falling back to
+  `default_workflow(self_review=cfg.self_review)` when a state carries none, which
+  is the loop the runner used to hardcode. One implement-or-fix run is one
+  attempt, and `--max-iterations` bounds attempts exactly as it bounded loop
+  iterations before; the stage names, step events, logs and statuses are the
+  graph's stage keys, so a UI reading the step history cannot tell the two apart.
+  The optional self-review stage is skipped when the graph leaves it out or marks
+  it disabled, and `cfg.self_review` stays the single switch that seeds the
+  default graph rather than a second flag the runner also honours — which is why
+  the web worker builds its Config from the run's stored graph too
+  (`_build_cfg(params, store.get_workflow(run_id))` reads `self_review` off the
+  review stage's `enabled`): a run switched off in the canvas and a run started
+  with `self_review = False` describe the same pipeline, and neither a plan edit
+  nor an approval re-derives the stage the user removed.
+  What each agent stage *says* is data too, stored per run next to the graph
+  (`workflow_stages.prompt_body`, edited through `PUT /api/runs/{id}/workflow`):
+  `GET`/`reset` already read and restore that run's own body, and having the
+  runner render a stage from it instead of from `prompts.DEFAULT_TEMPLATES` is
+  the step that follows.
 - **The fix loop is the inner loop.** `test`, `self-review` and `PR` are
   gates; failing any of them routes back to the `fix` agent with the
   captured failure log, up to `--max-iterations`. `self-review` is advisory
@@ -354,6 +455,18 @@ acceptance; they do not affect local task execution.
 - No cost/token budgeting yet (only wall-clock timeouts and iteration caps).
 - The planner is a single agent call; a critic/refine pass could improve task
   quality.
+- The workflow API and the canvas both edit what a stage says and whether the
+  optional stage runs, not the graph's *shape*: `edges`, `entry`, `terminal`,
+  `add_stage` and `remove_stage` are refused with 400 by
+  `PUT /api/runs/<id>/workflow` and `POST /api/runs/<id>/workflow/reset` alike,
+  and the canvas offers no control that the API refuses — it draws the nodes and
+  arrows, edits each stage's prompt and carries the optional stage's **enabled**
+  checkbox (on the node and in the plan review area), but nothing adds a stage,
+  reorders them or moves an edge. So turning self-review off is a flag on the
+  stage row, never a deletion from the graph. Every body they do save is the
+  run's own (see the workflow endpoints above); what is not done yet is having
+  the runner send those saved bodies instead of `prompts.DEFAULT_TEMPLATES`, and
+  making the stage set itself editable.
 
 ## Development
 
@@ -364,4 +477,8 @@ python3 tests/retry_test.py   # offline retry/failure-handling test (dirty base,
 python3 tests/review_db_test.py  # review verdict in the steps DB (event -> DB -> API, migration)
 python3 tests/review_report_test.py  # final-iteration review rejection: reported findings
 python3 tests/store_test.py   # store archive support + schema migrations
+python3 tests/workflow_db_test.py  # per-run stage graph + per-run prompt bodies in the DB
+python3 tests/workflow_state_test.py  # the stage graph in state.json: build/save/load/resume
+python3 tests/workflow_runner_test.py  # the runner walking the stage graph: order, fix routing, review on/off, attempt cap
+python3 tests/workflow_api_test.py  # the /workflow endpoints: read, edit prompts, per-run isolation, toggle review, reset, refusals
 ```
