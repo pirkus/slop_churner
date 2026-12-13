@@ -1,6 +1,7 @@
 """Pytest tests for the `thinking` level an agent call runs at: the `Config.thinking`
-field a run defaults to, and the `--thinking` flag `agent._build_cmd` hands the pi
-agent (and only the pi agent).
+field a run defaults to, the `--thinking` flag `agent._build_cmd` hands the pi agent
+(and only the pi agent), and the `slop-churner run --thinking` flag that sets the
+level the whole run is built at.
 
 Everything here is offline/hermetic: pi is stood in for by a stub binary that records
 the argv it was invoked with (the `provider_test.py` trick), and the isolated path is
@@ -12,6 +13,7 @@ Run:  python3 -m pytest -q tests/thinking_test.py
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -20,10 +22,14 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from slop_churner import agent, isolation  # noqa: E402
+from slop_churner import agent, cli, isolation, planner, workflow  # noqa: E402
 from slop_churner.config import Config  # noqa: E402
 from slop_churner.errors import SlopChurnerError  # noqa: E402
 from slop_churner.workflow import DEFAULT_THINKING, THINKING_LEVELS  # noqa: E402
+
+# Every subcommand whose Config `cli._cfg()` builds: `run` (planning, dry-run and
+# the pipeline it walks) plus the resume/retry/inspection paths that rebuild one.
+CONFIG_SUBCOMMANDS = ["run", "status", "tasks", "retry", "retry-failed", "clean"]
 
 
 @pytest.fixture
@@ -303,3 +309,139 @@ def test_isolated_non_pi_agent_gets_no_flag(repo: Path, fake_isolation: Recordin
     result = agent.run_agent(cfg, "do it", cwd=repo, quiet=True)
     assert result.ok, result.output
     assert "--thinking" not in fake_isolation.argv
+
+
+# ---------------------------------------------------------------------------
+# cli — the run-wide default `--thinking` sets, and the Config it threads into
+# ---------------------------------------------------------------------------
+
+def _subparser(parser, name: str):
+    """Pull a subcommand parser out of the top-level one to inspect its own help."""
+    for action in parser._subparsers._group_actions:
+        for sp in action.choices.values():
+            if sp.prog == f"slop-churner {name}":
+                return sp
+    raise AssertionError(f"no subcommand parser named {name}")
+
+
+def _plan_stub(repo: Path) -> tuple[Path, Path]:
+    """A `pi` stub that answers like the planner: one JSON task list, recorded argv."""
+    transcript = json.dumps({
+        "type": "message_end",
+        "message": {"role": "assistant", "content": [{"type": "text", "text": json.dumps(
+            {"test_cmd": "python3 -m pytest -q tests",
+             "tasks": [{"title": "Add the flag", "description": "Thread it through."}]})}],
+                    "stopReason": "end_turn"},
+    })
+    return pi_stub(repo, transcript=transcript)
+
+
+# The real agent entry point, captured at import time: another test module stubs
+# `planner.run_agent` process-wide, and a test that means to read a real agent's
+# argv has to undo that stub first (as `real_agent` in `isolation_test.py` does).
+_REAL_RUN_AGENT = agent.run_agent
+
+
+@pytest.fixture
+def real_planner_agent(monkeypatch):
+    """Undo any process-wide `planner.run_agent` stub for the duration of a test."""
+    monkeypatch.setattr(planner, "run_agent", _REAL_RUN_AGENT)
+    return _REAL_RUN_AGENT
+
+
+def test_cli_run_thinking_defaults_to_low() -> None:
+    args = cli.build_parser().parse_args(["run", "x"])
+    assert args.thinking == "low" == DEFAULT_THINKING == workflow.DEFAULT_THINKING
+
+
+@pytest.mark.parametrize("level", THINKING_LEVELS)
+def test_cli_run_accepts_every_level_of_the_vocabulary(level: str) -> None:
+    assert cli.build_parser().parse_args(["run", "x", "--thinking", level]).thinking == level
+
+
+def test_cli_run_thinking_high_reaches_the_config(repo: Path) -> None:
+    """The flag a run is parsed with is the level the run's Config carries."""
+    args = cli.build_parser().parse_args(["run", "x", "--thinking", "high"])
+    assert args.thinking == "high"
+    args.repo = str(repo)
+    cfg = cli._cfg(args)
+    assert cfg.thinking == "high"
+    # A level named by the CLI changes nothing else about the run.
+    assert cfg.model is None and cfg.isolation == "none" and cfg.self_review is True
+
+
+def test_cli_run_thinking_default_reaches_the_config(repo: Path) -> None:
+    args = cli.build_parser().parse_args(["run", "x", "--repo", str(repo)])
+    assert cli._cfg(args).thinking == DEFAULT_THINKING
+
+
+def test_cli_thinking_reaches_every_config_the_cli_builds(repo: Path) -> None:
+    """`_cfg()` is shared, so the Config a run plans and walks with is the parsed one.
+
+    `run` is the subcommand that names a level — the level of a run is decided when
+    the run is planned — so the other Config-building subcommands (a dry-run over an
+    existing state, a status, a retry of one failed task, a clean) rebuild that
+    run's Config at the default level rather than at no level at all.
+    """
+    repo_arg = str(repo)
+    run_args = cli.build_parser().parse_args(
+        ["run", "x", "--thinking", "high", "--repo", repo_arg])
+    assert cli._cfg(run_args).thinking == "high"
+    for name in CONFIG_SUBCOMMANDS:
+        if name == "run":
+            continue
+        argv = ([name, "1"] if name == "retry" else [name]) + ["--repo", repo_arg]
+        cfg = cli._cfg(cli.build_parser().parse_args(argv))
+        assert cfg.thinking == DEFAULT_THINKING, name
+
+
+@pytest.mark.parametrize("value", ["bogus", "ultra", "maxmax", "very-high", "HIGH", ""])
+def test_cli_rejects_an_unknown_thinking_level(capsys, value: str) -> None:
+    with pytest.raises(SystemExit):
+        cli.build_parser().parse_args(["run", "x", "--thinking", value])
+    err = capsys.readouterr().err
+    assert "invalid choice" in err
+    assert all(level in err for level in THINKING_LEVELS)
+
+
+def test_cli_run_help_documents_thinking(capsys) -> None:
+    """`slop-churner run --help` prints the flag, its choices and its meaning."""
+    with pytest.raises(SystemExit):
+        cli.build_parser().parse_args(["run", "--help"])
+    out = capsys.readouterr().out
+    assert "--thinking" in out
+    m = re.search(r"--thinking \{([^}]*)\}", out)
+    assert m is not None and set(m.group(1).split(",")) == set(THINKING_LEVELS)
+    help_text = _subparser(cli.build_parser(), "run").format_help()
+    flat = " ".join(help_text.split())  # argparse wraps; match the wording, not the layout
+    assert "every stage of the run" in flat  # a run-wide default, not one stage's flag
+    assert "workflow canvas" in flat  # where a single stage is overridden
+
+
+def test_cli_thinking_levels_are_the_workflows_vocabulary() -> None:
+    """The CLI offers exactly the levels `workflow.THINKING_LEVELS` defines."""
+    action = next(a for a in _subparser(cli.build_parser(), "run")._actions
+                  if "--thinking" in a.option_strings)
+    assert list(action.choices) == list(THINKING_LEVELS)
+    assert action.default == DEFAULT_THINKING
+
+
+def test_cli_planner_runs_at_the_cli_level(repo: Path, real_planner_agent) -> None:
+    """A run planned from `--thinking high` asks its planning agent for `high`."""
+    binary, record = _plan_stub(repo)
+    args = cli.build_parser().parse_args(["run", "build a thing", "--thinking", "high"])
+    args.repo = str(repo)
+    args.agent = str(binary)
+    plan = planner.plan(cli._cfg(args), "build a thing")
+    assert [t.title for t in plan.tasks] == ["Add the flag"]
+    assert _thinking_of(recorded_argv(record)) == "high"
+
+
+def test_cli_planner_runs_at_the_default_level(repo: Path, real_planner_agent) -> None:
+    """With no flag given, the planner is asked at the run's default level."""
+    binary, record = _plan_stub(repo)
+    args = cli.build_parser().parse_args(["run", "build a thing"])
+    args.repo = str(repo)
+    args.agent = str(binary)
+    planner.plan(cli._cfg(args), "build a thing")
+    assert _thinking_of(recorded_argv(record)) == DEFAULT_THINKING
