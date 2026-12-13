@@ -80,19 +80,35 @@ the level the run asked for rather than guessing what the selected model can do.
 ``DEFAULT_THINKING`` (``low``) is the level a stage gets when nothing says
 otherwise — the ``thinking=`` argument of ``default_workflow``, the field default,
 and the answer ``Stage.from_dict`` gives to a graph saved before stages had a
-level at all (an old ``state.json`` or an old ``workflow_stages`` row), which is
-what keeps a pre-``thinking`` graph loadable instead of broken.
+level at all (an old ``state.json``, or stage rows, which name no level today),
+which is what keeps a pre-``thinking`` graph loadable instead of broken.
 ``normalize_thinking`` is the one place a level is read: blank or ``None`` means
 the default, anything else is stripped and casefolded, and a level outside the
 vocabulary is a ``SlopChurnerError`` that names the levels that are allowed.
 
 The level belongs on the stage rather than on the run so a pipeline can ask its
 steps for different effort — a fixer thinking at ``high`` behind a tester that
-needs none — and so it travels with the graph through ``state.json``, the DB and
-the workflow API like every other stage field. Only a stage whose handler runs an
-agent (``run_agent``) has a use for one: it is the level handed to
-``pi --thinking``. A stage that runs no agent (``test``, ``pr``, ``done``) carries
-one so the graph stays uniform, and sends nothing.
+needs none. Whether such a graph survives being saved is then a question about
+each place a graph is saved, answered outright rather than assumed:
+
+* ``Workflow.to_dict`` writes it into every stage, ``State.workflow`` stores that
+  dict in ``state.json``, and ``runner`` rebuilds the graph from it with
+  ``from_dict``, so a run's persisted graph keeps the levels it was built at;
+* a run's stored stage rows name no level: ``workflow_stages`` has no column for
+  one, so ``Store.load_workflow`` rebuilds every stage of a stored graph at
+  ``DEFAULT_THINKING``, ``Store.get_workflow`` reports none, and the graph
+  ``web`` restates from those rows for ``engine.run`` is level-less for the same
+  reason — the same "no opinion" a graph the level predates is;
+* nothing hands a level to an agent yet: ``agent.py`` builds the ``pi`` command
+  from ``--mode``/``--model`` and sends no ``--thinking``, so a stage's level is
+  today what that stage's agent call is *meant* to ask for, not a flag any call
+  sends. Only a stage whose handler runs an agent (``run_agent``) would have a
+  use for one; a stage that runs no agent (``test``, ``pr``, ``done``) carries
+  one so the graph stays uniform, and sends nothing.
+
+So a level is kept exactly where the graph is kept as a graph (``state.json``),
+and every read of a graph that names none — an old ``state.json``, a stored stage
+row, a stage dict built by hand — answers ``DEFAULT_THINKING``.
 
 Validation
 ----------
@@ -108,7 +124,8 @@ outside ``THINKING_LEVELS``. The cycle rule is the one that keeps today's
 semantics while the graph is still free to be reshuffled: repeating a stage is
 the fix loop's job, so any cycle without ``fix`` in it is a stage re-running
 itself forever. The thinking-level rule is what keeps a graph loaded from disk
-sayable: every level its stages name is a level ``--thinking`` accepts.
+runnable as written: every level its stages name is a level pi's ``--thinking``
+accepts, so no stage ends up asking for an effort no agent call could be given.
 
 "Non-terminal" and "gate" are not the same set, and the gap is a deliberate part
 of this contract rather than a loophole: ``entry`` and ``fix`` are non-terminal
@@ -168,12 +185,13 @@ DEFAULT_THINKING = "low"
 def normalize_thinking(value: object) -> str:
     """Read one thinking level: ``None``/blank means ``DEFAULT_THINKING``.
 
-    The only place a level is interpreted, so a level written by hand, read from
-    ``state.json`` or stored in the DB is understood the same way: surrounding
+    The only place a level is interpreted, so a level written by hand or read
+    back out of a persisted graph is understood the same way: surrounding
     whitespace is dropped, case does not matter, and a level pi would not accept
-    is refused here rather than reaching an agent as a flag it rejects. ``None``
-    and blank mean "no opinion", which is why a stage the level predates (an old
-    persisted graph, a stage dict a caller built without the field) reads as the
+    is refused here rather than surfacing later as an agent call that cannot run
+    it. ``None`` and blank mean "no opinion", which is why a stage the level
+    predates (an old ``state.json``, a stage row — no stored stage row names a
+    level yet — or a stage dict a caller built without the field) reads as the
     default instead of erroring.
     """
     if value is None:
@@ -195,12 +213,15 @@ class Stage:
     """One node of the pipeline: a step the runner knows how to execute.
 
     ``thinking`` is the reasoning level this step asks for, one of
-    ``THINKING_LEVELS`` and ``DEFAULT_THINKING`` when unset: it is the level the
-    agent-running handlers hand to ``pi --thinking``, and a stage whose handler
-    runs no agent carries one without sending it. A raw constructor argument (as
-    every other field here is) — ``normalize_thinking`` interprets a level that
-    comes from data, and ``Workflow.validate()`` is the guard that no stage of a
-    graph ends up outside the vocabulary.
+    ``THINKING_LEVELS`` and ``DEFAULT_THINKING`` when unset. Only an
+    agent-running stage has a use for one, and no handler sends a level yet (see
+    "How hard a stage thinks" in the module docstring), so this is what the
+    stage's agent call is meant to ask for rather than a flag something passes:
+    a stage whose handler runs no agent carries one so the graph stays uniform,
+    and sends nothing. A raw constructor argument (as every other field here is)
+    — ``normalize_thinking`` interprets a level that comes from data, and
+    ``Workflow.validate()`` is the guard that no stage of a graph ends up outside
+    the vocabulary.
     """
 
     key: str
@@ -403,11 +424,11 @@ class Workflow:
            would not accept is a graph that cannot be run as written.
         """
         self._validate_endpoints()
-        self._validate_thinking()
         self._validate_edges()
         self._validate_outcomes()
         self._validate_reachable()
         self._validate_cycles()
+        self._validate_thinking()
 
     def _validate_endpoints(self) -> None:
         if not self.stages:
@@ -592,8 +613,9 @@ def default_workflow(
     hands in, ``DEFAULT_THINKING`` when it has no opinion — read through
     ``normalize_thinking`` so a level given as ``' HIGH '`` or ``'High'`` is the
     same level as ``'high'``. Per-stage levels are what the field is for, so a
-    caller that wants a different effort at one stage edits the stage it loaded
-    (from ``state.json`` or the DB) rather than calling this with another default.
+    caller that wants a different effort at one stage edits the stage on the graph
+    this returns rather than calling this with another default; ``to_dict`` carries
+    whatever levels the graph ends up with.
 
     Written down in the order the pipeline is usually written down in::
 

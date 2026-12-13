@@ -19,8 +19,8 @@ What is covered:
   able to fail;
 * the per-stage thinking level: ``THINKING_LEVELS`` is the vocabulary ``pi
   --thinking`` accepts, ``DEFAULT_THINKING`` (``low``) is what every stage of
-  ``default_workflow`` carries, ``normalize_thinking`` reads a level (blank →
-  default, unknown → ``SlopChurnerError`` naming the allowed ones),
+  ``default_workflow`` carries, ``normalize_thinking`` reads a level (``None`` or
+  blank → default, unknown → ``SlopChurnerError`` naming the allowed ones),
   ``default_workflow(thinking=…)`` seeds it everywhere, and a stage dict that
   predates the field loads at the default;
 * ``to_dict`` / ``from_dict`` round-trip equality through real JSON, which is
@@ -675,10 +675,10 @@ def test_default_workflow_thinks_at_the_run_default_everywhere() -> None:
           _levels(default_workflow(thinking="  High "))
           == dict.fromkeys(default_workflow().stages, "high"),
           _levels(default_workflow(thinking="  High ")))
-    check("no opinion (None or blank) means the default",
-          _levels(default_workflow(thinking=None)) == _levels(default_workflow())
-          and _levels(default_workflow(thinking="")) == _levels(default_workflow()),
-          (_levels(default_workflow(thinking=None)), _levels(default_workflow())))
+    check("a blank level means the default too",
+          _levels(default_workflow(thinking="")) == _levels(default_workflow())
+          and _levels(default_workflow(thinking="   ")) == _levels(default_workflow()),
+          (_levels(default_workflow(thinking="")), _levels(default_workflow())))
     refused = _raised(lambda: default_workflow(thinking="turbo"))
     check("an unusable run default is refused before a graph is built",
           refused != "" and all(level in refused for level in THINKING_LEVELS),
@@ -686,7 +686,14 @@ def test_default_workflow_thinks_at_the_run_default_everywhere() -> None:
 
 
 def test_from_dict_reads_a_graph_that_predates_the_field_as_the_default() -> None:
-    """An old state.json / an old workflow_stages row had no thinking to report."""
+    """A graph saved before stages carried a level has no level to report.
+
+    The persisted form this covers is the one ``Stage.from_dict`` /
+    ``Workflow.from_dict`` read: an old ``state.json``, or a stage dict a caller
+    built without the field. A stage row is the same "no opinion" — no stored
+    stage row names a level yet — which is why a graph loaded out of the DB
+    rebuilds at ``DEFAULT_THINKING`` too (see ``tests/workflow_db_test.py``).
+    """
     legacy = Stage.from_dict({"key": REVIEW, "label": "Self-review",
                               "handler": "run_agent", "template_key": REVIEW,
                               "optional": True, "enabled": True})
