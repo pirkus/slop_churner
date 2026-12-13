@@ -9,6 +9,7 @@ from . import events, forge, gitutil, isolation, planner, runner
 from .config import Config
 from .errors import SlopChurnerError
 from .state import State, Status, Task
+from .workflow import default_workflow
 
 
 @dataclass
@@ -47,6 +48,24 @@ def _budget_left(state: State, cfg: Config) -> bool:
     return used < cfg.budget
 
 
+def _apply_workflow(state: State, cfg: Config, workflow: dict | None) -> None:
+    """Give ``state`` the stage graph this run walks, on disk before any task does.
+
+    A caller that drives the run (the web worker) hands in the graph it stored
+    for that run, which wins over whatever the state carried. Otherwise the
+    state keeps its own graph — that is what makes a resume or a retry walk the
+    same pipeline the run started with. A state with no graph at all (written
+    before ``state.json`` recorded one) gets today's default for this config,
+    so the pipeline is decided once per run instead of re-derived from flags on
+    every invocation.
+    """
+    if workflow is not None:
+        state.workflow = workflow
+    elif state.workflow is None:
+        state.workflow = default_workflow(self_review=cfg.self_review).to_dict()
+    state.save(cfg.state_path)
+
+
 def run(
     cfg: Config,
     request: str,
@@ -57,6 +76,7 @@ def run(
     sink: events.Sink | None = None,
     is_cancelled: Callable[[], bool] | None = None,
     plan: planner.Plan | None = None,
+    workflow: dict | None = None,
 ) -> RunReport:
     emit = sink or events.noop
     cancelled = is_cancelled or (lambda: False)
@@ -81,7 +101,8 @@ def run(
 
     try:
         _run_report = _run_inner(cfg, request, force_plan=force_plan, dry_run=dry_run,
-                                 only=only, sink=emit, is_cancelled=is_cancelled, plan=plan)
+                                 only=only, sink=emit, is_cancelled=is_cancelled, plan=plan,
+                                 workflow=workflow)
     finally:
         if _stashed:
             try:
@@ -102,6 +123,7 @@ def _run_inner(
     sink: events.Sink | None = None,
     is_cancelled: Callable[[], bool] | None = None,
     plan: planner.Plan | None = None,
+    workflow: dict | None = None,
 ) -> RunReport:
     emit = sink or events.noop
     cancelled = is_cancelled or (lambda: False)
@@ -118,6 +140,7 @@ def _run_inner(
         state = _load_or_plan(cfg, request, force_plan=force_plan, sink=emit)
 
     state.pr_enabled = cfg.pr_enabled
+    _apply_workflow(state, cfg, workflow)
 
     emit("run_started", {
         "repo": str(cfg.repo),

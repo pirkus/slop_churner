@@ -64,6 +64,11 @@ class State:
     base_branch: str
     test_cmd: str | None
     run_branch: str | None = None  # staging branch this run's tasks merge into
+    # The run's stage graph (`slop_churner/workflow.py`, as `Workflow.to_dict()`):
+    # saved with the run so a resumed run — or a retry — walks the same pipeline
+    # it was planned with. None for a state written before workflows were
+    # recorded, and for a run that has none yet.
+    workflow: dict[str, Any] | None = None
     tasks: list[Task] = field(default_factory=list)
     created_at: str = field(default_factory=_now)
     updated_at: str = field(default_factory=_now)
@@ -86,6 +91,9 @@ class State:
             pr_enabled=raw.get("pr_enabled", True),
             accepted_branch=raw.get("accepted_branch"),
             pr_url=raw.get("pr_url"),
+            # Absent in a state.json written before the workflow was recorded:
+            # resume with None and let the engine put today's default back.
+            workflow=raw.get("workflow"),
             tasks=tasks,
             created_at=raw.get("created_at", _now()),
             updated_at=raw.get("updated_at", _now()),
@@ -102,6 +110,7 @@ class State:
             "pr_enabled": self.pr_enabled,
             "accepted_branch": self.accepted_branch,
             "pr_url": self.pr_url,
+            "workflow": self.workflow,
             "created_at": self.created_at,
             "updated_at": self.updated_at,
             "tasks": [t.to_dict() for t in self.tasks],
