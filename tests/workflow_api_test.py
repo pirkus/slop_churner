@@ -1,0 +1,684 @@
+"""Tests for the per-run workflow endpoints of the web API.
+
+`slop_churner/store.py` seeds every run with today's stage graph plus the
+shipped prompt bodies, `slop_churner/workflow.py` is that graph, and
+`slop_churner/engine.py` takes it as `workflow=`. What was missing is the door a
+user walks through: `GET`/`PUT /api/runs/{id}/workflow` and
+`POST /api/runs/{id}/workflow/reset` in `slop_churner/web.py`.
+
+Covered here, over HTTP with a stubbed agent (the `tests/web_smoke.py` style):
+
+* `GET /api/runs/{id}/workflow` reports the seeded graph — 6 stages, 8 edges,
+  entry/terminal, each stage's prompt next to the built-in body a reset would
+  restore — answers 404 for an unknown run, and answers a *parked* run just as
+  happily as one awaiting approval;
+* a valid `PUT` saves a custom review prompt (a later `GET` reports it, the
+  store says so directly) and publishes `workflow_updated` on the SSE stream so
+  open UIs refresh;
+* a `PUT` is refused — before anything is stored — when a prompt drops one of
+  that stage's `prompts.REQUIRED_PLACEHOLDERS` (the message names the missing
+  placeholders), when it turns a non-optional stage on or off, when it carries
+  `edges`/`entry`/`terminal`/`add_stage`/`remove_stage`, or when it names a
+  stage the run does not have;
+* only the `optional` stage (self-review) can be toggled, and switching it off
+  really does take it out of the approved run: the step history has no review
+  row, the reviewer agent is never called, and `state.json` holds the graph
+  `_worker` handed to the engine — which a later retry walks too;
+* `POST …/workflow/reset` puts the shipped text back, and both edits are 409
+  once the run leaves `awaiting_approval`;
+* all of it over the same port's cleartext HTTP/2 as over HTTP/1.1, since the
+  routes are dispatch-level (`tests/http2_smoke.py`'s h2c client).
+
+Run:  python3 -m pytest -q tests/workflow_api_test.py
+      python3 tests/workflow_api_test.py
+"""
+from __future__ import annotations
+
+import json
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.request
+from contextlib import contextmanager
+from http.client import HTTPConnection
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+from types import SimpleNamespace
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+import tests.smoke as smoke  # reuse repo fixture + plan JSON + stub agent  # noqa: E402
+from slop_churner import agent, planner, prompts, runner  # noqa: E402
+from slop_churner.config import Config  # noqa: E402
+from slop_churner.state import State  # noqa: E402
+from slop_churner.web import Handler, ServerContext, _H2  # noqa: E402
+from slop_churner.workflow import (  # noqa: E402
+    DONE,
+    FIX,
+    IMPLEMENT,
+    PR,
+    REVIEW,
+    TEST,
+    Workflow,
+    default_workflow,
+)
+
+if _H2:  # boot the dual h2c/HTTP1.1 server when h2 is available, as web_smoke does
+    from slop_churner.web import _DualRequestHandler, _ThreadingTCPServer  # noqa: E402
+
+#: The stage keys the store reports a prompt for (`done` runs nothing at all).
+PROMPTED_STAGES = (IMPLEMENT, TEST, REVIEW, PR, FIX)
+
+#: An edit to the self-review prompt that keeps its placeholder contract
+#: (prompts.REQUIRED_PLACEHOLDERS['review']).
+CUSTOM_REVIEW = (
+    "SELF-REVIEW {task_id}: {title}\n\n{description}\n\n"
+    "BASE COMMIT: {base}\nTEST RESULTS: {test_output}\n\n"
+    "Approve only when every acceptance criterion is demonstrably met.\n"
+)
+
+#: And the fix stage's own, carrying {task_id} {title} {stage} {iteration} {error}.
+CUSTOM_FIX = (
+    "FIX {task_id}: {title} failed in stage {stage} (iteration {iteration})\n"
+    "{error}\nMake the smallest change that closes it.\n"
+)
+
+
+def check(name: str, cond: bool, detail=None) -> None:
+    if not cond:
+        raise AssertionError(f"{name}: {detail!r}")
+    print(f"ok - {name}")
+
+
+# ---------------------------------------------------------------------------
+# Server + stubbed agent harness
+# ---------------------------------------------------------------------------
+
+@contextmanager
+def served(tmp: Path):
+    """Boot the web API in-process with the agent stubbed and tests scripted.
+
+    Yields `ctx / base / port / repo / stub / tests`. `tests["fail"]` switches
+    the test stage red or green, so a run can be made to fail (for the retry
+    check) without touching anything but the stage outcome. Tests are green by
+    default: then which stages *ran* is decided by the workflow graph alone.
+    """
+    repo = tmp / "proj"
+    repo.mkdir()
+    smoke.make_repo(repo)
+
+    stub = smoke.StubAgent()
+    tests = {"fail": False}
+
+    def fake_tests(*_args, **_kw):
+        if tests["fail"]:
+            return runner.StageResult(False, "AssertionError: subtract missing", 1)
+        return runner.StageResult(True, "2 passed", 0)
+
+    real = (agent.list_models, planner.run_agent, runner.run_agent, runner.run_tests)
+    agent.list_models = lambda *_args: ["stub-model"]
+    planner.run_agent = stub
+    runner.run_agent = stub
+    runner.run_tests = fake_tests
+
+    ctx = ServerContext(tmp / "slop-churner.db")
+    Handler.ctx = ctx
+    if _H2:
+        httpd = _ThreadingTCPServer(("127.0.0.1", 0), _DualRequestHandler)
+    else:
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    port = httpd.server_address[1]
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    try:
+        yield SimpleNamespace(ctx=ctx, base=f"http://127.0.0.1:{port}", port=port,
+                              repo=repo, stub=stub, tests=tests)
+    finally:
+        httpd.shutdown()
+        ctx.store.close()
+        (agent.list_models, planner.run_agent,
+         runner.run_agent, runner.run_tests) = real
+
+
+def api_call(method: str, url: str, body: dict | None = None) -> dict:
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(url, data=data, method=method,
+                                 headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=10) as r:
+        return json.loads(r.read().decode())
+
+
+def expect_error(method: str, url: str, code: int,
+                 body: dict | None = None) -> dict:
+    """Send a request that must fail with ``code``; answer its error body."""
+    try:
+        api_call(method, url, body)
+    except urllib.error.HTTPError as exc:
+        detail = json.loads(exc.read().decode())
+        assert exc.code == code, f"expected {code}, got {exc.code}: {detail}"
+        return detail
+    raise AssertionError(f"expected HTTP {code} for {method} {url}")
+
+
+def wait_for(url: str, key: str, values: set[str], timeout: float = 30) -> dict:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        d = api_call("GET", url)
+        if d.get(key) in values:
+            return d
+        time.sleep(0.1)
+    raise TimeoutError(f"{key} never reached {values}")
+
+
+def planned_run(s: SimpleNamespace) -> int:
+    """Create a run over HTTP and wait until it parks in 'awaiting_approval'."""
+    rid = api_call("POST", f"{s.base}/api/runs", {
+        "prompt": "add a subtract function",
+        "repo": str(s.repo),
+        "base": "main",
+        "test_cmd": "true",
+        "max_iterations": 2,
+    })["run_id"]
+    run = wait_for(f"{s.base}/api/runs/{rid}", "status", {"awaiting_approval", "error"})
+    assert run["status"] == "awaiting_approval", run
+    return rid
+
+
+def collect_sse(s: SimpleNamespace, run_id: int, want: str, fire,
+                timeout: float = 30) -> tuple[list[dict], threading.Thread]:
+    """Open the SSE stream, run ``fire()``, and collect events until ``want``.
+
+    Returns the events plus the thread that ran ``fire()``: the publish happens
+    before the endpoint's response is written, so a caller that wants the
+    response joins that thread first.
+    """
+    conn = HTTPConnection("127.0.0.1", s.port, timeout=timeout)
+    conn.request("GET", f"/api/runs/{run_id}/events")
+    resp = conn.getresponse()
+    assert resp.status == 200 and "text/event-stream" in resp.getheader("Content-Type")
+    seen: list[dict] = []
+    worker = threading.Thread(target=fire, daemon=True)
+    worker.start()
+    deadline = time.time() + timeout
+    try:
+        while time.time() < deadline:
+            line = resp.fp.readline()
+            if not line:
+                break
+            if line.startswith(b"data: "):
+                seen.append(json.loads(line[6:]))
+                if any(e["name"] == want for e in seen):
+                    return seen, worker
+    finally:
+        conn.close()
+    raise AssertionError(f"no '{want}' event on the SSE stream: "
+                         f"{[e['name'] for e in seen]}")
+
+
+def stage(wf: dict, key: str) -> dict:
+    """The ``workflow`` entry for one stage key."""
+    return next(s for s in wf["stages"] if s["stage_key"] == key)
+
+
+def as_workflow(wf: dict) -> Workflow:
+    """The API's answer rebuilt as a live `Workflow` (validatable, walkable)."""
+    return Workflow.from_dict({
+        "entry": wf["entry"],
+        "terminal": wf["terminal"],
+        "stages": {
+            s["stage_key"]: {"key": s["stage_key"], "label": s["label"],
+                             "handler": s["handler"], "template_key": s["template_key"],
+                             "optional": s["optional"], "enabled": s["enabled"]}
+            for s in wf["stages"]
+        },
+        "edges": wf["edges"],
+    })
+
+
+# ---------------------------------------------------------------------------
+# GET /api/runs/{id}/workflow
+# ---------------------------------------------------------------------------
+
+def test_get_workflow_reports_the_seeded_graph(tmp: Path) -> None:
+    with served(tmp) as s:
+        rid = planned_run(s)
+        wf = api_call("GET", f"{s.base}/api/runs/{rid}/workflow")
+
+        check("GET answers a new run with today's pipeline",
+              (len(wf["stages"]), len(wf["edges"])) == (6, 8), wf)
+        check("entry/terminal are the pipeline's own",
+              (wf["entry"], wf["terminal"]) == (IMPLEMENT, DONE), wf)
+        check("stages come back in traversal order, entry first",
+              [x["stage_key"] for x in wf["stages"]]
+              == [IMPLEMENT, TEST, REVIEW, FIX, PR, DONE], wf["stages"])
+        check("every stage carries what the editor needs",
+              all({"stage_key", "label", "handler", "template_key", "optional",
+                   "enabled", "position", "prompt", "default_prompt"} <= set(x)
+                  for x in wf["stages"]), wf["stages"])
+        check("positions walk the traversal",
+              [x["position"] for x in wf["stages"]] == list(range(6)), wf["stages"])
+        check("edges are the graph's own transitions",
+              {(e["source"], e["outcome"], e["target"]) for e in wf["edges"]}
+              == {(IMPLEMENT, "pass", TEST), (TEST, "pass", REVIEW),
+                  (TEST, "fail", FIX), (REVIEW, "pass", PR),
+                  (REVIEW, "fail", FIX), (PR, "fail", FIX),
+                  (PR, "pass", DONE), (FIX, "pass", TEST)}, wf["edges"])
+
+        review = stage(wf, REVIEW)
+        check("self-review is the optional stage, and it is on",
+              review["optional"] is True and review["enabled"] is True, review)
+        check("an agent stage reports the template its prompt comes from",
+              review["template_key"] == REVIEW, review)
+        check("a stage's prompt is the shipped body until it is edited",
+              review["prompt"] == prompts.DEFAULT_TEMPLATES[REVIEW], review["prompt"])
+        check("default_prompt is the text a reset restores",
+              review["default_prompt"] == prompts.DEFAULT_TEMPLATES[REVIEW])
+        check("every prompted stage starts on its built-in body",
+              all(stage(wf, key)["prompt"] == prompts.DEFAULT_TEMPLATES[key]
+                  for key in PROMPTED_STAGES),
+              {x["stage_key"]: x["prompt"] for x in wf["stages"]})
+        check("the two stages that run no agent have an empty body, not null",
+              [stage(wf, TEST)["prompt"], stage(wf, PR)["prompt"]] == ["", ""], wf)
+        check("'done' sends no prompt at all",
+              stage(wf, DONE)["prompt"] is None
+              and stage(wf, DONE)["default_prompt"] is None, stage(wf, DONE))
+        check("the graph the API reports rebuilds into today's validated Workflow",
+              as_workflow(wf) == default_workflow(), wf)
+
+        check("an unknown run is a 404",
+              expect_error("GET", f"{s.base}/api/runs/999999/workflow", 404))
+
+
+def test_get_workflow_answers_a_run_that_left_approval(tmp: Path) -> None:
+    """A running/parked run still shows its graph — not plan-review only."""
+    with served(tmp) as s:
+        rid = planned_run(s)
+        api_call("POST", f"{s.base}/api/runs/{rid}/approve")
+        run = wait_for(f"{s.base}/api/runs/{rid}", "status",
+                       {"awaiting_acceptance", "error", "failed"})
+        check("the approved run parked for acceptance",
+              run["status"] == "awaiting_acceptance", run)
+
+        wf = api_call("GET", f"{s.base}/api/runs/{rid}/workflow")
+        check("a run awaiting acceptance still reports its full graph",
+              (len(wf["stages"]), len(wf["edges"]), wf["entry"]) == (6, 8, IMPLEMENT),
+              wf)
+        check("and it reports the prompt text too",
+              stage(wf, REVIEW)["prompt"] == prompts.DEFAULT_TEMPLATES[REVIEW])
+        # Discarding releases the repo claim the next test wants.
+        api_call("POST", f"{s.base}/api/runs/{rid}/discard")
+
+
+# ---------------------------------------------------------------------------
+# PUT /api/runs/{id}/workflow
+# ---------------------------------------------------------------------------
+
+def test_put_prompt_saves_and_streams_the_update(tmp: Path) -> None:
+    with served(tmp) as s:
+        rid = planned_run(s)
+        url = f"{s.base}/api/runs/{rid}/workflow"
+        body = {"stages": [{"stage_key": REVIEW, "prompt": CUSTOM_REVIEW}]}
+        answered: dict[str, dict] = {}
+
+        def put() -> None:
+            answered["resp"] = api_call("PUT", url, body)
+
+        seen, put_done = collect_sse(s, rid, "workflow_updated", put)
+        put_done.join(timeout=10)
+        ev = next(e for e in seen if e["name"] == "workflow_updated")
+        check("the edit is published for open UIs",
+              stage(ev["data"], REVIEW)["prompt"] == CUSTOM_REVIEW, ev["data"])
+        check("the published event carries the whole graph, not just the edit",
+              (len(ev["data"]["stages"]), len(ev["data"]["edges"])) == (6, 8), ev["data"])
+        check("PUT answers with the same updated workflow it published",
+              answered["resp"]["ok"] is True
+              and answered["resp"]["workflow"] == ev["data"], answered["resp"])
+
+        wf = api_call("GET", f"{s.base}/api/runs/{rid}/workflow")
+        check("a later GET reports the edited prompt",
+              stage(wf, REVIEW)["prompt"] == CUSTOM_REVIEW, stage(wf, REVIEW))
+        check("and still names the built-in body beside it",
+              stage(wf, REVIEW)["default_prompt"] == prompts.DEFAULT_TEMPLATES[REVIEW])
+        check("the edit landed in the store the run executes from",
+              s.ctx.store.stage_prompt(rid, REVIEW) == CUSTOM_REVIEW)
+        check("the other stages were untouched",
+              stage(wf, IMPLEMENT)["prompt"] == prompts.DEFAULT_TEMPLATES[IMPLEMENT]
+              and stage(wf, REVIEW)["enabled"] is True, wf["stages"])
+        check("the plan review gate is unaffected",
+              api_call("GET", f"{s.base}/api/runs/{rid}")["status"] == "awaiting_approval")
+        check("editing a prompt executes nothing",
+              "subtract" not in (s.repo / "app.py").read_text())
+
+
+def test_put_edits_several_stages_at_once(tmp: Path) -> None:
+    with served(tmp) as s:
+        rid = planned_run(s)
+        resp = api_call("PUT", f"{s.base}/api/runs/{rid}/workflow", {"stages": [
+            {"stage_key": REVIEW, "prompt": CUSTOM_REVIEW, "enabled": False},
+            {"stage_key": FIX, "prompt": CUSTOM_FIX},
+        ]})
+        wf = resp["workflow"]
+        check("PUT answers with the updated workflow",
+              resp["ok"] is True
+              and stage(wf, REVIEW)["prompt"] == CUSTOM_REVIEW
+              and stage(wf, REVIEW)["enabled"] is False
+              and stage(wf, FIX)["prompt"] == CUSTOM_FIX, resp)
+        wf = api_call("GET", f"{s.base}/api/runs/{rid}/workflow")
+        check("both edits are stored",
+              stage(wf, REVIEW)["prompt"] == CUSTOM_REVIEW
+              and stage(wf, FIX)["prompt"] == CUSTOM_FIX
+              and stage(wf, REVIEW)["enabled"] is False, wf["stages"])
+
+
+def test_reset_puts_the_builtin_prompt_back(tmp: Path) -> None:
+    with served(tmp) as s:
+        rid = planned_run(s)
+        url = f"{s.base}/api/runs/{rid}/workflow"
+        api_call("PUT", url, {"stages": [{"stage_key": REVIEW, "prompt": CUSTOM_REVIEW}]})
+        check("edited before the reset",
+              s.ctx.store.stage_prompt(rid, REVIEW) == CUSTOM_REVIEW)
+
+        seen, _reset_done = collect_sse(
+            s, rid, "workflow_updated",
+            lambda: api_call("POST", f"{url}/reset", {"stage_key": REVIEW}))
+        ev = seen[-1]
+        check("the reset is the event that was published",
+              ev["name"] == "workflow_updated", seen)
+        check("reset restores the shipped text",
+              stage(ev["data"], REVIEW)["prompt"] == prompts.DEFAULT_TEMPLATES[REVIEW],
+              stage(ev["data"], REVIEW))
+        check("and a later GET agrees",
+              stage(api_call("GET", url), REVIEW)["prompt"]
+              == prompts.DEFAULT_TEMPLATES[REVIEW])
+
+        detail = expect_error("POST", f"{url}/reset", 404, {"stage_key": "polish"})
+        check("reset of a stage the run does not have is a 404 naming what it has",
+              "has no stage 'polish'" in detail["error"]
+              and all(key in detail["error"] for key in PROMPTED_STAGES + (DONE,)),
+              detail)
+        expect_error("POST", f"{url}/reset", 400, {})
+        expect_error("POST", f"{url}/reset", 400, {"stage_key": 7})
+        check("a stage with no built-in body has nothing to restore",
+              "no built-in prompt" in expect_error("POST", f"{url}/reset", 400,
+                                                   {"stage_key": DONE})["error"])
+
+
+def test_put_refuses_a_prompt_that_drops_a_placeholder(tmp: Path) -> None:
+    with served(tmp) as s:
+        rid = planned_run(s)
+        url = f"{s.base}/api/runs/{rid}/workflow"
+        shipped = s.ctx.store.stage_prompt(rid, REVIEW)
+        # review's contract is {task_id} {title} {description} {base} {test_output}.
+        broken = "Review {task_id}: {title}\n{description}\nTEST RESULTS: {test_output}\n"
+
+        detail = expect_error("PUT", url, 400,
+                              {"stages": [{"stage_key": REVIEW, "prompt": broken}]})
+        check("the refusal names the missing placeholder",
+              "{base}" in detail["error"] and REVIEW in detail["error"], detail)
+        check("nothing was stored", s.ctx.store.stage_prompt(rid, REVIEW) == shipped)
+
+        detail = expect_error("PUT", url, 400,
+                              {"stages": [{"stage_key": FIX, "prompt": "fix it: {title}"}]})
+        check("each stage is held to its own contract",
+              "{error}" in detail["error"] and "{stage}" in detail["error"]
+              and "{iteration}" in detail["error"], detail)
+        detail = expect_error("PUT", url, 400,
+                              {"stages": [{"stage_key": IMPLEMENT,
+                                           "prompt": "implement {title}"}]})
+        check("the implement stage's own placeholders are named",
+              "{task_id}" in detail["error"] and "{description}" in detail["error"],
+              detail)
+        check("a prompt that is not text is refused",
+              "string" in expect_error("PUT", url, 400,
+                                       {"stages": [{"stage_key": REVIEW,
+                                                    "prompt": 42}]})["error"])
+
+        expect_error("PUT", url, 404, {"stages": [
+            {"stage_key": REVIEW, "prompt": CUSTOM_REVIEW},
+            {"stage_key": "polish", "prompt": "sharpen it"},
+        ]})
+        check("a request refused halfway through stores nothing at all",
+              s.ctx.store.stage_prompt(rid, REVIEW) == shipped)
+        check("an empty or missing 'stages' list is refused",
+              "non-empty list" in expect_error("PUT", url, 400,
+                                               {"stages": []})["error"])
+        check("an entry with nothing to change is refused",
+              "must carry" in expect_error("PUT", url, 400,
+                                           {"stages": [{"stage_key": REVIEW}]})["error"])
+        check("the stages that run no agent have no prompt to edit or reset",
+              all("sends no prompt" in expect_error(
+                      "PUT", url, 400,
+                      {"stages": [{"stage_key": key, "prompt": "finish"}]})["error"]
+                  and "no built-in prompt" in expect_error(
+                      "POST", f"{url}/reset", 400, {"stage_key": key})["error"]
+                  for key in (TEST, PR, DONE)))
+        check("a stage edited twice is refused",
+              "twice" in expect_error("PUT", url, 400, {"stages": [
+                  {"stage_key": REVIEW, "prompt": CUSTOM_REVIEW},
+                  {"stage_key": REVIEW, "prompt": CUSTOM_REVIEW}]})["error"])
+
+
+def test_put_turns_only_the_optional_stage_off(tmp: Path) -> None:
+    with served(tmp) as s:
+        rid = planned_run(s)
+        url = f"{s.base}/api/runs/{rid}/workflow"
+
+        detail = expect_error("PUT", url, 400,
+                              {"stages": [{"stage_key": IMPLEMENT, "enabled": False}]})
+        check("turning the implement stage off is refused, and says what is optional",
+              "not optional" in detail["error"] and REVIEW in detail["error"], detail)
+        check("so is turning a non-optional stage *on*",
+              "not optional" in expect_error("PUT", url, 400,
+                                             {"stages": [{"stage_key": TEST,
+                                                          "enabled": True}]})["error"])
+        check("'enabled' has to be a boolean",
+              "boolean" in expect_error("PUT", url, 400,
+                                        {"stages": [{"stage_key": REVIEW,
+                                                     "enabled": "off"}]})["error"])
+
+        resp = api_call("PUT", url, {"stages": [{"stage_key": REVIEW, "enabled": False}]})
+        check("the optional stage does turn off",
+              stage(resp["workflow"], REVIEW)["enabled"] is False, resp["workflow"])
+        wf = api_call("GET", url)
+        check("the node stays in the graph, only its switch changed",
+              len(wf["stages"]) == 6 and REVIEW in {e["source"] for e in wf["edges"]},
+              wf)
+        check("the stored graph is still validatable, with the stage off",
+              s.ctx.store.load_workflow(rid).validate() is None
+              and s.ctx.store.load_workflow(rid).stage(REVIEW).enabled is False)
+        check("turning it back on works",
+              stage(api_call("PUT", url,
+                             {"stages": [{"stage_key": REVIEW, "enabled": True}]})
+                    ["workflow"], REVIEW)["enabled"] is True)
+
+
+def test_put_refuses_reshaping_the_graph(tmp: Path) -> None:
+    with served(tmp) as s:
+        rid = planned_run(s)
+        url = f"{s.base}/api/runs/{rid}/workflow"
+        shipped = s.ctx.store.stage_prompt(rid, REVIEW)
+        bodies = [
+            {"stages": [{"stage_key": REVIEW, "prompt": CUSTOM_REVIEW}],
+             "edges": [{"source": TEST, "outcome": "pass", "target": PR}]},
+            {"stages": [{"stage_key": REVIEW, "enabled": False}], "entry": FIX},
+            {"terminal": REVIEW},
+            {"add_stage": {"stage_key": "lint", "handler": "run_tests"}},
+            {"remove_stage": REVIEW},
+        ]
+        for body in bodies:
+            detail = expect_error("PUT", url, 400, body)
+            named = sorted(k for k in body if k != "stages") or sorted(body)
+            check(f"{named[0]} is refused as a graph edit",
+                  "stage order/edges are not editable yet" in detail["error"], detail)
+        check("a refused graph edit stores nothing",
+              s.ctx.store.stage_prompt(rid, REVIEW) == shipped
+              and stage(api_call("GET", url), REVIEW)["optional"] is True)
+        check("a stage field the API does not edit is refused too",
+              "unsupported field" in expect_error("PUT", url, 400,
+                                                  {"stages": [{"stage_key": REVIEW,
+                                                               "label": "Reviewer"}]})["error"])
+
+
+# ---------------------------------------------------------------------------
+# The edited graph is what the run (and a retry) walks
+# ---------------------------------------------------------------------------
+
+def test_approved_run_walks_the_edited_graph(tmp: Path) -> None:
+    with served(tmp) as s:
+        rid = planned_run(s)
+        api_call("PUT", f"{s.base}/api/runs/{rid}/workflow",
+                 {"stages": [{"stage_key": REVIEW, "enabled": False}]})
+        api_call("POST", f"{s.base}/api/runs/{rid}/approve")
+        run = wait_for(f"{s.base}/api/runs/{rid}", "status",
+                       {"awaiting_acceptance", "error", "failed"})
+        check("with self-review switched off the run still finished",
+              run["status"] == "awaiting_acceptance"
+              and run["tasks"][0]["status"] == "done", run)
+
+        stages = [step["stage"] for step in
+                  api_call("GET", f"{s.base}/api/runs/{rid}/tasks/1")["steps"]]
+        check("no self-review ran: the graph's review node was skipped",
+              stages == [IMPLEMENT, TEST, PR], stages)
+        check("the reviewer agent was never called", not s.stub.review_prompts,
+              s.stub.review_prompts)
+        saved = State.load(Config(repo=s.repo, base_branch="main").state_path)
+        check("state.json carries the edited graph _worker handed to the engine",
+              saved is not None
+              and Workflow.from_dict(saved.workflow).stage(REVIEW).enabled is False,
+              saved.workflow if saved else None)
+        api_call("POST", f"{s.base}/api/runs/{rid}/discard")
+
+
+def test_retry_reuses_the_stored_workflow(tmp: Path) -> None:
+    with served(tmp) as s:
+        rid = planned_run(s)
+        s.tests["fail"] = True  # the only failing gate is the test stage
+        api_call("PUT", f"{s.base}/api/runs/{rid}/workflow",
+                 {"stages": [{"stage_key": REVIEW, "enabled": False}]})
+        api_call("POST", f"{s.base}/api/runs/{rid}/approve")
+        run = wait_for(f"{s.base}/api/runs/{rid}", "status", {"failed", "error"})
+        check("the run failed on the red test stage", run["status"] == "failed", run)
+        check("and never reached the review stage",
+              [step["stage"] for step in
+               api_call("GET", f"{s.base}/api/runs/{rid}/tasks/1")["steps"]]
+              == [IMPLEMENT, TEST, FIX, TEST], run)
+
+        # A retry re-enters through the stored workflow, not a fresh default one.
+        s.tests["fail"] = False
+        api_call("POST", f"{s.base}/api/runs/{rid}/retry/1")
+        run = wait_for(f"{s.base}/api/runs/{rid}", "status",
+                       {"awaiting_acceptance", "error", "failed"})
+        check("the retried task finished", run["status"] == "awaiting_acceptance"
+              and run["tasks"][0]["status"] == "done", run)
+        stages = [step["stage"] for step in
+                  api_call("GET", f"{s.base}/api/runs/{rid}/tasks/1")["steps"]]
+        check("the retry still ran no self-review", REVIEW not in stages, stages)
+        check("the retry walked test -> pr straight from the green test",
+              stages[-3:] == [IMPLEMENT, TEST, PR], stages)
+        check("the reviewer agent was never called", not s.stub.review_prompts,
+              s.stub.review_prompts)
+        api_call("POST", f"{s.base}/api/runs/{rid}/discard")
+
+
+def test_workflow_edits_close_once_the_run_leaves_approval(tmp: Path) -> None:
+    with served(tmp) as s:
+        rid = planned_run(s)
+        url = f"{s.base}/api/runs/{rid}/workflow"
+
+        api_call("POST", f"{s.base}/api/runs/{rid}/approve")
+        run = wait_for(f"{s.base}/api/runs/{rid}", "status",
+                       {"awaiting_acceptance", "error", "failed"})
+        check("the run executed rather than staying under review",
+              run["status"] == "awaiting_acceptance", run)
+
+        for detail in (expect_error("PUT", url, 409,
+                                    {"stages": [{"stage_key": REVIEW,
+                                                 "prompt": CUSTOM_REVIEW}]}),
+                       expect_error("POST", f"{url}/reset", 409,
+                                    {"stage_key": REVIEW})):
+            check("an edit after approval is refused in the plan-edit wording",
+                  detail["error"] == "the workflow can only be edited while "
+                                     "the run is awaiting approval", detail)
+        check("the prompt stayed as approved",
+              s.ctx.store.stage_prompt(rid, REVIEW) == prompts.DEFAULT_TEMPLATES[REVIEW])
+        api_call("POST", f"{s.base}/api/runs/{rid}/discard")
+
+
+def test_workflow_endpoints_answer_over_http2_too(tmp: Path) -> None:
+    """The web API serves HTTP/1.1 and cleartext HTTP/2 on one port; the new
+    routes are dispatch-level, so both protocols must reach them."""
+    if not _H2:
+        print("skipping HTTP/2 check (h2 not installed)")
+        return
+    import socket
+
+    from tests.http2_smoke import H2Client
+
+    with served(tmp) as s:
+        rid = planned_run(s)
+        cl = H2Client(socket.create_connection(("127.0.0.1", s.port), timeout=10))
+        try:
+            status, headers, body = cl.request("GET", f"/api/runs/{rid}/workflow")
+            check("GET /workflow answers over h2c",
+                  status == 200
+                  and headers.get("content-type") == "application/json"
+                  and len(json.loads(body)["stages"]) == 6, body)
+
+            status, _, body = cl.request(
+                "PUT", f"/api/runs/{rid}/workflow",
+                json.dumps({"stages": [{"stage_key": REVIEW,
+                                        "prompt": CUSTOM_REVIEW}]}).encode())
+            check("PUT /workflow answers over h2c with the edited body",
+                  status == 200
+                  and stage(json.loads(body)["workflow"], REVIEW)["prompt"]
+                  == CUSTOM_REVIEW, body)
+
+            status, _, body = cl.request(
+                "POST", f"/api/runs/{rid}/workflow/reset",
+                json.dumps({"stage_key": REVIEW}).encode())
+            check("POST /workflow/reset answers over h2c",
+                  status == 200
+                  and stage(json.loads(body)["workflow"], REVIEW)["prompt"]
+                  == prompts.DEFAULT_TEMPLATES[REVIEW], body)
+
+            status, _, body = cl.request(
+                "PUT", f"/api/runs/{rid}/workflow",
+                json.dumps({"stages": [{"stage_key": REVIEW,
+                                        "enabled": False}],
+                            "edges": []}).encode())
+            check("the same refusals hold over h2c",
+                  status == 400
+                  and "not editable yet" in json.loads(body)["error"], body)
+        finally:
+            cl.sock.close()
+        check("the h2c edits are the run's stored edits",
+              stage(api_call("GET", f"{s.base}/api/runs/{rid}/workflow"), REVIEW)["prompt"]
+              == prompts.DEFAULT_TEMPLATES[REVIEW])
+
+
+# ---------------------------------------------------------------------------
+
+def main() -> int:
+    for fn in (
+        test_get_workflow_reports_the_seeded_graph,
+        test_get_workflow_answers_a_run_that_left_approval,
+        test_put_prompt_saves_and_streams_the_update,
+        test_put_edits_several_stages_at_once,
+        test_reset_puts_the_builtin_prompt_back,
+        test_put_refuses_a_prompt_that_drops_a_placeholder,
+        test_put_turns_only_the_optional_stage_off,
+        test_put_refuses_reshaping_the_graph,
+        test_approved_run_walks_the_edited_graph,
+        test_retry_reuses_the_stored_workflow,
+        test_workflow_edits_close_once_the_run_leaves_approval,
+        test_workflow_endpoints_answer_over_http2_too,
+    ):
+        with tempfile.TemporaryDirectory(prefix="slop-churner-workflow-api-") as d:
+            fn(Path(d))
+    print("\nWORKFLOW API TEST PASSED")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

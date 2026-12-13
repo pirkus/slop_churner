@@ -211,10 +211,30 @@ POST /api/runs/<id>/cancel            # cancel an active run
 POST /api/runs/<id>/retry/<tid>       # re-run a failed task
 POST /api/runs/<id>/accept            # publish the staged branch and create a PR
 POST /api/runs/<id>/discard           # discard the staged run (branch + worktrees)
+GET  /api/runs/<id>/plan              # the run's plan: tasks + test_cmd
+PUT  /api/runs/<id>/plan              # edit it while the run awaits approval
+GET  /api/runs/<id>/workflow          # the run's stage graph + its prompt templates
+PUT  /api/runs/<id>/workflow          # edit prompts / turn the optional stage off
+POST /api/runs/<id>/workflow/reset    # one stage back to its built-in prompt
 ```
 
 Note: only one active run per repo is allowed (the state file and git repo
 are shared), enforced by the server.
+
+`GET /api/runs/<id>/workflow` answers for any run — it reports `entry`,
+`terminal`, the `edges`, and every stage with its `position`, `optional` and
+`enabled` flags, its current `prompt` and the `default_prompt` a reset would
+restore. `PUT` takes `{"stages": [{"stage_key": …, "prompt": …, "enabled": …}]}`
+and `POST …/workflow/reset` `{"stage_key": …}`, both only while the run is
+`awaiting_approval` (409 afterwards, like a plan edit), both publishing a
+`workflow_updated` event on `/api/runs/<id>/events`. A prompt must keep its
+stage's `prompts.REQUIRED_PLACEHOLDERS` (400 naming the ones that are missing),
+`enabled` is refused for a stage that is not `optional` — today only the
+self-review stage is — and a request that tries to reshape the graph (`edges`,
+`entry`, `terminal`, `add_stage`, `remove_stage`) is refused with 400:
+stage order and edges are not editable through the API yet. What is saved here
+is what the run walks: `_worker` hands the stored graph to the engine, so an
+approved run — and a retry of its failed task — executes the edited pipeline.
 
 `POST /api/runs` also accepts `isolation` (`none` or `firecracker`, default
 `none`), validated exactly like the CLI's `--isolation`: an unknown mode is
@@ -371,6 +391,10 @@ acceptance; they do not affect local task execution.
 - No cost/token budgeting yet (only wall-clock timeouts and iteration caps).
 - The planner is a single agent call; a critic/refine pass could improve task
   quality.
+- Each run's stage graph is stored per run and its prompts are editable through
+  the web API, but the graph's *shape* is not yet: `PUT /api/runs/<id>/workflow`
+  changes what a stage says and whether the optional one runs, not which stages
+  exist or how they are wired.
 
 ## Development
 
@@ -384,4 +408,5 @@ python3 tests/store_test.py   # store archive support + schema migrations
 python3 tests/workflow_db_test.py  # per-run stage graph + seeded prompt templates in the DB
 python3 tests/workflow_state_test.py  # the stage graph in state.json: build/save/load/resume
 python3 tests/workflow_runner_test.py  # the runner walking the stage graph: order, fix routing, review on/off, attempt cap
+python3 tests/workflow_api_test.py  # the /workflow endpoints: read, edit prompts, toggle review, reset, refusals
 ```
