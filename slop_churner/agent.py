@@ -313,13 +313,29 @@ def heartbeat(label: str, interval: float = 15.0, enabled: bool = True):
         th.join(timeout=0)
 
 
-def _build_cmd(cfg: Config, prompt: str, tools: str | None = None, json_mode: bool = False) -> list[str]:
+def _build_cmd(cfg: Config, prompt: str, tools: str | None = None, json_mode: bool = False,
+               thinking: str | None = None) -> list[str]:
+    """The argv for one agent invocation.
+
+    ``thinking`` is the reasoning level to ask for, one of
+    ``workflow.THINKING_LEVELS``: the call's own level when it names one,
+    otherwise the run's ``cfg.thinking``. Only ``pi`` is given a ``--thinking``
+    flag (it is the agent this flag belongs to — see pi's ``docs/cli-integration.md``),
+    it sits directly after the ``--model`` block, and a blank effective level
+    sends nothing at all, which is how an agent that thinks by default is left
+    alone. ``cfg.thinking`` is already normalized by ``Config``; a level a caller
+    hands here is sent as given, the same level ``workflow.normalize_thinking``
+    produced for it.
+    """
     cmd = [cfg.agent_cmd]
     if json_mode:
         cmd += ["--mode", "json"]
     cmd += ["-p", prompt]
     if cfg.model:
         cmd += ["--model", cfg.model]
+    level = (thinking or cfg.thinking or "").strip()
+    if level and os.path.basename(cfg.agent_cmd) == "pi":
+        cmd += ["--thinking", level]
     if tools:
         cmd += ["--tools", tools]
     return cmd
@@ -544,8 +560,14 @@ def _run_agent(
     quiet: bool = False,
     on_output: Callable[[str], None] | None = None,
     agent_dir: str | None = None,
+    thinking: str | None = None,
 ) -> AgentResult:
     """Run a single fresh-context agent invocation and return its result.
+
+    ``thinking`` is the reasoning level this call asks for (one of
+    ``workflow.THINKING_LEVELS``); left out, the call runs at the run's
+    ``cfg.thinking``. See ``_build_cmd`` for how the level becomes a flag —
+    ``pi`` only, and nothing is sent for a blank level.
 
     When a live ``on_output`` callback is supplied and the agent is ``pi``,
     the run uses ``pi --mode json`` so progress (thinking, tool calls, and
@@ -563,7 +585,7 @@ def _run_agent(
     identical ``AgentResult`` from the isolated output.
     """
     json_mode = on_output is not None and os.path.basename(cfg.agent_cmd) == "pi"
-    cmd = _build_cmd(cfg, prompt, tools, json_mode=json_mode)
+    cmd = _build_cmd(cfg, prompt, tools, json_mode=json_mode, thinking=thinking)
     cwd.mkdir(parents=True, exist_ok=True)
     effective_timeout = timeout if timeout is not None else cfg.agent_timeout
 
@@ -668,9 +690,16 @@ def _run_agent(
     )
 
 
-def run_agent(cfg: Config, prompt: str, **kwargs) -> AgentResult:
+def run_agent(cfg: Config, prompt: str, thinking: str | None = None, **kwargs) -> AgentResult:
+    """Run one agent invocation, setting up the provider catalog when there is one.
+
+    ``thinking`` is the reasoning level this call asks for (one of
+    ``workflow.THINKING_LEVELS``, ``cfg.thinking`` when unset) and is forwarded
+    to ``_run_agent`` untouched, whichever path the run takes — plain, isolated
+    or provider-backed.
+    """
     if not cfg.provider_url:
-        return _run_agent(cfg, prompt, **kwargs)
+        return _run_agent(cfg, prompt, thinking=thinking, **kwargs)
     if os.path.basename(cfg.agent_cmd) != "pi":
         raise SlopChurnerError("A provider URL is currently supported by the pi agent only")
     models = provider_models(cfg.provider_url, cfg.provider_api_key)
@@ -687,4 +716,4 @@ def run_agent(cfg: Config, prompt: str, **kwargs) -> AgentResult:
             "models": [{"id": model} for model in models],
         }}}
         Path(directory, "models.json").write_text(json.dumps(catalog))
-        return _run_agent(cfg, prompt, agent_dir=directory, **kwargs)
+        return _run_agent(cfg, prompt, agent_dir=directory, thinking=thinking, **kwargs)
