@@ -26,7 +26,9 @@ The graph
   the runner's verdict for the stage: ``'pass'`` or ``'fail'``. One edge per
   outcome makes ``next_stage(key, outcome)`` the single place the "what happens
   next?" question is answered, which is exactly the question the runner currently
-  answers with an ``if`` ladder.
+  answers with an ``if`` ladder. Only the two stages an iteration *starts* from —
+  the entry stage and ``fix`` — carry a ``'pass'`` edge alone, for the reason
+  spelled out under "Where a failure goes".
 * ``entry`` is where the task starts and ``terminal`` (``done``) is where it
   succeeds. The terminal is the only stage allowed to have no outgoing edge.
 
@@ -46,18 +48,46 @@ stage this factory builds; it is there for callers that turn an optional stage
 off on a graph they loaded (from ``state.json`` or the DB) instead of rebuilding
 it.
 
+Where a failure goes
+--------------------
+Every stage that decides *inside* an iteration — ``test``, ``review``, ``pr``, and
+any gate a reshuffled graph adds — has both a ``'pass'`` and a ``'fail'`` edge,
+because the runner's next move depends on which verdict it produced. Those stages
+are what :meth:`Workflow.gates` returns. The two stages an iteration begins with
+do not have a ``'fail'`` edge: ``implement`` (the entry) and ``fix``, the stages
+:meth:`Workflow.iteration_starts` names. In ``runner.run_task`` a hard failure at
+either one (missing agent binary, timeout — returncode 127/-1) ends the iteration
+with ``last_error`` set, and the loop's ``continue`` opens the next iteration at
+``fix``; whether that happens once more is decided by ``cfg.max_iterations``, not
+by a transition. Their failure path is the runner's retry mechanism rather than
+an edge, so ``default_workflow`` gives them a ``'pass'`` edge only — the same
+eight edges the pipeline is usually written down as — and
+``next_stage(IMPLEMENT, 'fail')`` answers ``None`` to mean "no transition: this
+iteration ended". A *gate* with no ``'fail'`` edge is the opposite case: it
+cannot fail, so it passes everything, and ``validate()`` refuses that graph.
+
 Validation
 ----------
 ``validate()`` is what makes a data-driven pipeline safe to load: it refuses a
 graph that could not be run. It raises ``SlopChurnerError`` when the entry or
 terminal stage is missing, when an edge names a stage the graph does not have or
 carries an outcome that is neither pass nor fail, when a non-terminal stage has
-no way onward for one of its two outcomes (a gate that cannot fail, or a stage
-that can never finish), when a stage is unreachable from the entry, and when a
-cycle exists that does not pass through ``fix``. That last rule is the one that
-keeps today's semantics while the graph is still free to be reshuffled: repeating
-a stage is the fix loop's job, so any cycle without ``fix`` in it is a stage
-re-running itself forever.
+no way onward (no ``'pass'`` edge: a stage that can never finish), when a
+``gates()`` stage has no ``'fail'`` edge either (a gate that cannot fail passes
+everything), when a stage is unreachable from the entry, and when a cycle exists
+that does not pass through ``fix``. That last rule is the one that keeps today's
+semantics while the graph is still free to be reshuffled: repeating a stage is
+the fix loop's job, so any cycle without ``fix`` in it is a stage re-running
+itself forever.
+
+"Non-terminal" and "gate" are not the same set, and the gap is a deliberate part
+of this contract rather than a loophole: ``entry`` and ``fix`` are non-terminal
+but not gates, because the failure of the two stages an iteration starts from is
+retried by ``runner.run_task``'s loop instead of being routed by a transition —
+see "Where a failure goes". That is also why the eight edges ``default_workflow``
+builds are eight: giving ``implement`` and ``fix`` a ``'fail'`` edge would
+invent transitions the pipeline does not have. ``validate()`` accepts those edges
+when a hand-built graph supplies them; it never accepts their absence at a gate.
 
 Pure graph handling: imports nothing but ``collections``/``dataclasses`` and
 ``.errors`` — no ``runner``/``engine``, no git, no I/O.
@@ -70,8 +100,13 @@ from typing import Any, Iterator
 
 from .errors import SlopChurnerError
 
-#: The two verdicts a stage can hand back, and therefore the two outcomes every
-#: non-terminal stage must have an edge for.
+#: The two verdicts a stage can hand back, hence the two outcomes an edge can be
+#: labelled with. ``PASS`` is the outcome every non-terminal stage needs an edge
+#: for (a stage with no way onward can never finish); ``FAIL`` is the outcome
+#: every *gate* — :meth:`Workflow.gates`, i.e. every stage that is neither the
+#: terminal nor one of :meth:`Workflow.iteration_starts` — needs one too, while
+#: the two stages an iteration starts from leave their failure to the runner's
+#: retry loop. See "Where a failure goes" in the module docstring.
 PASS = "pass"
 FAIL = "fail"
 OUTCOMES: tuple[str, ...] = (PASS, FAIL)
@@ -159,9 +194,11 @@ class Workflow:
         """Where ``key`` leads after finishing with ``outcome``.
 
         ``None`` only when the graph genuinely has no edge for that outcome — the
-        terminal stage, or a stage whose other outcome cannot occur. A stage or
-        outcome the graph does not know is an error, not a None: the caller asked
-        a question this graph cannot answer.
+        terminal stage, or one of the two stages whose failure the runner's
+        iteration loop owns (``entry`` and ``fix``, see "Where a failure goes"
+        above): ``None`` there means "this iteration ended", not "the graph is
+        broken". A stage or outcome the graph does not know is an error, not a
+        None: the caller asked a question this graph cannot answer.
         """
         self.stage(key)
         if outcome not in OUTCOMES:
@@ -183,15 +220,51 @@ class Workflow:
         self.stage(key)
         return self._neighbours(key, outgoing=False)
 
+    def iteration_starts(self) -> list[str]:
+        """Keys of the stages an iteration starts from: ``entry``, then ``fix``.
+
+        ``runner.run_task`` opens every iteration at the entry stage, or at
+        ``fix`` when the previous iteration ended in a failure. A stage that
+        fails *there* (missing agent binary, timeout — returncode 127/-1) hands
+        over to no other stage: the loop's ``continue`` re-enters at ``fix`` and
+        ``cfg.max_iterations`` decides when that stops. That retry is the
+        runner's mechanism, not a transition, which is why ``default_workflow``
+        carries no ``'fail'`` edge for these two stages and why ``validate()``
+        does not ask a gate's question of them. ``fix`` is left out when the
+        graph has no ``fix`` stage at all.
+        """
+        starts = [self.entry]
+        if FIX in self.stages and FIX != self.entry:
+            starts.append(FIX)
+        return starts
+
+    def gates(self) -> list[Stage]:
+        """Stages that decide *inside* an iteration, so they must be able to fail.
+
+        Every stage except the terminal and the two in :meth:`iteration_starts`
+        — today's ``test``, ``review`` and ``pr``. This is the set
+        ``validate()`` holds to both outcomes: a gate with no ``'fail'`` edge
+        cannot fail, so it silently passes everything and runs a different
+        pipeline than the loop does.
+        """
+        starts = set(self.iteration_starts())
+        return [
+            stage
+            for key, stage in self.stages.items()
+            if key != self.terminal and key not in starts
+        ]
+
     def stages_in_order(self) -> list[Stage]:
         """Every reachable stage, breadth-first from ``entry``, deterministic.
 
         Edges are walked in declaration order, so the same graph always yields
-        the same order: today's default is implement, test, fix, review, pr,
-        done (``fix`` comes early because implement's own failure reaches it, not
-        because it runs second). It is a traversal order for display and
-        validation, not the running order — that is decided one outcome at a time
-        by ``next_stage``.
+        the same order. ``default_workflow()`` gives implement, test, review, fix,
+        pr, done: ``test`` is implement's only successor, ``review`` and ``fix``
+        are test's two successors — review first because test declares its
+        ``'pass'`` edge before its ``'fail'`` edge — and only then what those
+        reach. ``default_workflow(self_review=False)`` gives implement, test, pr,
+        fix, done. It is a traversal order for display and validation, not the
+        running order — that is decided one outcome at a time by ``next_stage``.
         """
         return [self.stages[key] for key in self._reachable()]
 
@@ -236,9 +309,13 @@ class Workflow:
            them (and every stage reports the key it is filed under);
         2. every edge names two stages that exist, with an outcome the loop can
            actually produce;
-        3. every non-terminal stage has a way onward for *both* outcomes — a
-           gate with no ``fail`` edge silently passes everything, a stage with no
-           ``pass`` edge can never finish;
+        3. every non-terminal stage has a ``pass`` way onward, and every
+           ``gates()`` stage — every stage that is neither the terminal nor one
+           of ``iteration_starts()`` — has a ``fail`` edge too: a gate with no
+           ``fail`` edge silently passes everything, a stage with no ``pass``
+           edge can never finish. The two stages an iteration starts from
+           (``entry`` and ``fix``) are non-terminal but own their retry through
+           the runner's loop, so they need only a ``pass`` edge;
         4. every stage is reachable from ``entry``;
         5. every cycle passes through ``fix``: only the fix loop may repeat a
            stage.
@@ -281,18 +358,23 @@ class Workflow:
                 )
 
     def _validate_outcomes(self) -> None:
+        starts = set(self.iteration_starts())
         for key in self.stages:
             if key == self.terminal:
                 continue
             produced = {edge.outcome for edge in self.edges if edge.source == key}
-            for outcome in OUTCOMES:
-                if outcome not in produced:
-                    raise SlopChurnerError(
-                        f"stage '{key}' has no '{outcome}' edge: "
-                        + ("a gate with no failure path passes everything"
-                           if outcome == FAIL else
-                           "a stage with no pass path can never reach the terminal")
-                    )
+            if PASS not in produced:
+                raise SlopChurnerError(
+                    f"stage '{key}' has no '{PASS}' edge: a stage with no way onward "
+                    f"can never reach the terminal '{self.terminal}'"
+                )
+            if FAIL not in produced and key not in starts:
+                raise SlopChurnerError(
+                    f"stage '{key}' has no '{FAIL}' edge: a gate with no failure "
+                    f"path passes everything ('{self.entry}' and '{FIX}' are the "
+                    f"two stages whose failure the runner's iteration loop "
+                    f"retries instead of routing)"
+                )
 
     def _validate_reachable(self) -> None:
         reachable = set(self._reachable())
@@ -407,28 +489,35 @@ def _find_cycle(adjacency: dict[str, list[str]], nodes: list[str]) -> list[str] 
 
 
 def default_workflow(*, self_review: bool = True) -> Workflow:
-    """Today's per-task loop as a graph.
+    """Today's per-task loop as a graph: 6 stages, 8 edges.
 
-    With ``self_review=True`` this is the runner's pipeline verbatim::
+    Written down in the order the pipeline is usually written down in::
 
-        implement --pass--> test        test   --pass--> review
-        implement --fail--> fix         test   --fail--> fix
-        fix       --pass--> test        review --pass--> pr
-        fix       --fail--> fix         review --fail--> fix
-                                        pr     --pass--> done
-                                        pr     --fail--> fix
+        implement --pass--> test
+        test      --pass--> review
+        test      --fail--> fix
+        review    --pass--> pr
+        review    --fail--> fix
+        pr        --fail--> fix
+        pr        --pass--> done
+        fix       --pass--> test
 
-    With ``self_review=False`` the optional review stage is *absent* and test
-    passes straight to the PR stage — see the module docstring's "Disabling a
-    stage" for why absent rather than ``enabled=False``.
+    With ``self_review=False`` the optional review stage is *absent* (5 stages,
+    6 edges) and a green test passes straight to the PR stage::
 
-    The two ``fail`` edges a reader may expect the runner to lack —
-    ``implement --fail--> fix`` and ``fix --fail--> fix`` — are there because the
-    runner really does them: an implement or fix agent that hard-fails (missing
-    binary, timeout) leaves ``last_error`` set, and the next iteration runs the
-    fix stage again. Keeping them in the graph is what lets a data-driven loop
-    answer ``next_stage(stage, 'fail')`` for *every* stage instead of
-    special-casing the agent stages, and it is what ``validate()`` requires.
+        test      --pass--> pr
+
+    See the module docstring's "Disabling a stage" for why absent rather than
+    ``enabled=False``.
+
+    ``implement`` and ``fix`` are the only stages without a ``fail`` edge, and
+    that is today's behaviour rather than an omission: they are the two stages an
+    iteration starts from (``iteration_starts()``), and a hard failure in one of
+    them (missing binary, timeout) ends the iteration and re-opens it at ``fix``,
+    bounded by ``cfg.max_iterations`` — the runner's retry, not a transition. See
+    "Where a failure goes" in the module docstring for why the gates
+    (``gates()``: ``test``, ``review``, ``pr``) all do need both outcomes and
+    what ``next_stage(IMPLEMENT, 'fail') == None`` means to a graph-driven caller.
 
     The returned workflow is validated before it is handed back.
     """
@@ -445,11 +534,8 @@ def default_workflow(*, self_review: bool = True) -> Workflow:
 
     edges = [
         Edge(IMPLEMENT, PASS, TEST),
-        Edge(IMPLEMENT, FAIL, FIX),
         Edge(TEST, PASS, REVIEW if self_review else PR),
         Edge(TEST, FAIL, FIX),
-        Edge(FIX, PASS, TEST),
-        Edge(FIX, FAIL, FIX),
     ]
     if self_review:
         edges += [
@@ -457,8 +543,9 @@ def default_workflow(*, self_review: bool = True) -> Workflow:
             Edge(REVIEW, FAIL, FIX),
         ]
     edges += [
-        Edge(PR, PASS, DONE),
         Edge(PR, FAIL, FIX),
+        Edge(PR, PASS, DONE),
+        Edge(FIX, PASS, TEST),
     ]
 
     workflow = Workflow(stages=stages, edges=edges, entry=IMPLEMENT, terminal=DONE)

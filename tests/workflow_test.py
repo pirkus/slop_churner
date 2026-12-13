@@ -7,17 +7,25 @@ for the purity/import checks).
 What is covered:
 
 * the default graph's shape: stages, labels, handlers, prompt templates and the
-  exact edge set that reproduces today's implement → test → review → PR loop
-  (including the ``fix`` edges a failed agent already takes in ``runner``);
-* ``next_stage`` for every pass/fail case, and ``None`` only at the terminal;
+  exact eight-edge set that reproduces today's implement → test → review → PR
+  loop (with ``implement``/``fix`` failure owned by the runner's iteration loop
+  rather than by an edge, which is what the loop actually looks like);
+* ``next_stage`` for every pass/fail case, including the ``None`` answers that
+  mean "no transition": at the terminal, and at the two stages an iteration
+  starts from (whose failure the runner retries through its own loop);
 * the review-disabled variant: no ``review`` stage at all, ``test --pass--> pr``;
-* ``successors`` / ``predecessors`` / ``stages_in_order`` (BFS, deterministic);
+* ``successors`` / ``predecessors`` / ``stages_in_order`` (BFS, deterministic), and
+  the ``gates()`` / ``iteration_starts()`` split that says which stages have to be
+  able to fail;
 * ``to_dict`` / ``from_dict`` round-trip equality through real JSON, which is
   what a persisted workflow in state.json or the DB depends on;
 * ``validate()`` accepting both default graphs and rejecting: an unknown edge
-  target, a missing ``fail`` edge, a missing ``pass`` edge, an unreachable stage,
-  a missing entry or terminal, an unknown outcome, and a cycle that bypasses
-  ``fix`` — while accepting the cycles the fix loop is allowed to form;
+  target, a missing ``fail`` edge at *every* gate of both graphs, a missing
+  ``pass`` edge, a stage with no way onward, an unreachable stage, a missing entry
+  or terminal, an unknown outcome, and a cycle that bypasses ``fix`` — while
+  accepting the cycles the fix loop is allowed to form;
+* the prose that lists the graph agreeing with the graph itself — the edges
+  ``default_workflow`` spells out and the order ``stages_in_order`` names;
 * the graph's plumbing stays pure and its handler/template names are the ones
   ``runner`` and ``prompts`` really expose.
 
@@ -26,7 +34,9 @@ Run:  python3 -m pytest -q tests/workflow_test.py
 """
 from __future__ import annotations
 
+import inspect
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -38,6 +48,7 @@ from slop_churner.workflow import (  # noqa: E402
     FAIL,
     FIX,
     IMPLEMENT,
+    OUTCOMES,
     PASS,
     PR,
     REVIEW,
@@ -66,6 +77,25 @@ def _keys(stages: list[Stage]) -> list[str]:
 
 def _edges(wf: Workflow) -> list[tuple[str, str, str]]:
     return [(edge.source, edge.outcome, edge.target) for edge in wf.edges]
+
+
+def _doc_edges(doc: str) -> list[tuple[str, str, str]]:
+    """``source --outcome--> target`` transitions a docstring spells out."""
+    return [
+        (source, outcome, target)
+        for source, outcome, target in re.findall(
+            r"(\w+)\s+--(pass|fail)-->\s*(\w+)", doc
+        )
+    ]
+
+
+def _error_message(wf: Workflow) -> str:
+    """The message validate() raises for ``wf``, or '' when it accepts it."""
+    try:
+        wf.validate()
+    except SlopChurnerError as exc:
+        return str(exc)
+    return ""
 
 
 def expect_error(name: str, wf: Workflow, *needles: str) -> None:
@@ -124,28 +154,144 @@ def test_default_graph_shape() -> None:
 
 def test_default_graph_edges() -> None:
     wf = default_workflow()
-    check("default edges are today's transitions",
+    check("default edges are the pipeline's own eight transitions",
           _edges(wf) == [
               (IMPLEMENT, PASS, TEST),
-              (IMPLEMENT, FAIL, FIX),
               (TEST, PASS, REVIEW),
               (TEST, FAIL, FIX),
-              (FIX, PASS, TEST),
-              (FIX, FAIL, FIX),
               (REVIEW, PASS, PR),
               (REVIEW, FAIL, FIX),
-              (PR, PASS, DONE),
               (PR, FAIL, FIX),
+              (PR, PASS, DONE),
+              (FIX, PASS, TEST),
           ], _edges(wf))
-    check("every non-terminal stage has both outcomes",
+    check("the default loop is 6 stages / 8 edges",
+          (len(wf.stages), len(wf.edges)) == (6, 8),
+          (len(wf.stages), len(wf.edges)))
+    check("every gate has both outcomes",
           all({e.outcome for e in wf.edges if e.source == key} == {PASS, FAIL}
-              for key in wf.stages if key != DONE))
+              for key in (TEST, REVIEW, PR)),
+          {key: sorted(e.outcome for e in wf.edges if e.source == key)
+           for key in wf.stages})
+    check("the two stages an iteration starts from have a pass edge only",
+          [key for key in wf.stages
+           if key != DONE
+           and {e.outcome for e in wf.edges if e.source == key} == {PASS}]
+          == [IMPLEMENT, FIX],
+          {key: sorted(e.outcome for e in wf.edges if e.source == key)
+           for key in wf.stages})
     check("only the terminal has no outgoing edge",
           [key for key in wf.stages if not any(e.source == key for e in wf.edges)]
           == [DONE])
     check("every failed gate routes to fix",
           sorted({e.source for e in wf.edges if e.outcome == FAIL})
-          == sorted([IMPLEMENT, TEST, REVIEW, PR, FIX]))
+          == sorted([TEST, REVIEW, PR]),
+          [e.source for e in wf.edges if e.outcome == FAIL])
+    check("every failure leads to fix and nowhere else",
+          {e.target for e in wf.edges if e.outcome == FAIL} == {FIX},
+          [str(e) for e in wf.edges if e.outcome == FAIL])
+
+
+def test_gates_and_iteration_starts_split_the_stages() -> None:
+    """validate()'s outcome rule reads the graph through gates()/iteration_starts()."""
+    for self_review in (True, False):
+        wf = default_workflow(self_review=self_review)
+        expected_gates = [TEST, REVIEW, PR] if self_review else [TEST, PR]
+        check(f"iteration_starts is entry then fix (self_review={self_review})",
+              wf.iteration_starts() == [IMPLEMENT, FIX], wf.iteration_starts())
+        check(f"gates are the stages that decide inside an iteration "
+              f"(self_review={self_review})",
+              _keys(wf.gates()) == expected_gates, _keys(wf.gates()))
+        check(f"the two sets plus the terminal cover every stage "
+              f"(self_review={self_review})",
+              sorted(wf.iteration_starts() + _keys(wf.gates()) + [DONE])
+              == sorted(wf.stages),
+              (wf.iteration_starts(), _keys(wf.gates())))
+        check(f"no gate is a start stage or the terminal (self_review={self_review})",
+              not (set(_keys(wf.gates())) & set(wf.iteration_starts() + [DONE])),
+              _keys(wf.gates()))
+        check(f"every gate has both outcomes in the graph it is validated against "
+              f"(self_review={self_review})",
+              all({e.outcome for e in wf.edges if e.source == key} == {PASS, FAIL}
+                  for key in _keys(wf.gates())),
+              {key: sorted(e.outcome for e in wf.edges if e.source == key)
+               for key in wf.stages})
+
+    # A graph with no fix stage at all: only the entry owns its retry.
+    no_fix = Workflow(
+        stages={
+            IMPLEMENT: Stage(IMPLEMENT, "Implement", "run_agent", IMPLEMENT),
+            TEST: Stage(TEST, "Tests", "run_tests", None),
+            PR: Stage(PR, "PR merge", "open_pr", None),
+            DONE: Stage(DONE, "Done", "", None),
+        },
+        edges=[
+            Edge(IMPLEMENT, PASS, TEST),
+            Edge(TEST, PASS, PR),
+            Edge(TEST, FAIL, DONE),
+            Edge(PR, PASS, DONE),
+            Edge(PR, FAIL, DONE),
+        ],
+        entry=IMPLEMENT,
+        terminal=DONE,
+    )
+    check("a fix-less graph validates", no_fix.validate() is None, _edges(no_fix))
+    check("iteration_starts omits a fix the graph does not have",
+          no_fix.iteration_starts() == [IMPLEMENT], no_fix.iteration_starts())
+    check("a fix-less graph still holds its gates to both outcomes",
+          _keys(no_fix.gates()) == [TEST, PR], _keys(no_fix.gates()))
+
+
+def test_docs_describe_the_graph_they_build() -> None:
+    """A docstring describing an earlier draft of the graph is a bug, not cosmetics.
+
+    ``validate()``'s outcome rule and ``next_stage``'s ``None`` answers are the
+    kind of thing a reader learns from the prose, so the two lists the module
+    states outright — ``default_workflow``'s edges and ``stages_in_order``'s
+    traversal order — are checked against the graph they claim to describe.
+    """
+    default = default_workflow()
+    disabled = default_workflow(self_review=False)
+    default_edges, disabled_edges = _edges(default), _edges(disabled)
+
+    doc = inspect.getdoc(default_workflow) or ""
+    documented = _doc_edges(doc)
+    check("default_workflow() documents every edge of the default graph",
+          all(edge in documented for edge in default_edges),
+          (documented, default_edges))
+    check("default_workflow() documents the review-disabled substitute edge",
+          (TEST, PASS, PR) in documented, documented)
+    check("default_workflow() documents no edge neither graph has",
+          all(edge in default_edges or edge in disabled_edges for edge in documented),
+          (documented, default_edges, disabled_edges))
+
+    orders = [
+        tuple(_keys(default.stages_in_order())),
+        tuple(_keys(disabled.stages_in_order())),
+    ]
+    order_doc = inspect.getdoc(Workflow.stages_in_order) or ""
+    keys = set(default.stages)
+    listed = [
+        tuple(run.split(", "))
+        for run in re.findall(r"\w+(?:,\s*\w+)+", " ".join(order_doc.split()))
+        if all(word in keys for word in run.split(", "))
+    ]
+    check("stages_in_order() names the order the default graph produces",
+          orders[0] in listed, (listed, orders))
+    check("stages_in_order() names no order a graph does not produce",
+          all(order in orders for order in listed), (listed, orders))
+
+    from slop_churner import workflow as workflow_module
+
+    module_doc = inspect.getdoc(workflow_module) or ""
+    check("module docstring spells out only edges the two graphs actually have",
+          all(edge in default_edges or edge in disabled_edges
+              for edge in _doc_edges(module_doc)),
+          (_doc_edges(module_doc), default_edges, disabled_edges))
+    check("module docstring gives the start stages no fail edge",
+          not any(edge[0] in (IMPLEMENT, FIX) and edge[1] == FAIL
+                  for edge in _doc_edges(module_doc)),
+          _doc_edges(module_doc))
 
 
 def test_default_graph_validates() -> None:
@@ -162,7 +308,7 @@ def test_next_stage_covers_every_case() -> None:
     wf = default_workflow()
     expected: dict[tuple[str, str], str | None] = {
         (IMPLEMENT, PASS): TEST,
-        (IMPLEMENT, FAIL): FIX,
+        (IMPLEMENT, FAIL): None,
         (TEST, PASS): REVIEW,
         (TEST, FAIL): FIX,
         (REVIEW, PASS): PR,
@@ -170,17 +316,63 @@ def test_next_stage_covers_every_case() -> None:
         (PR, PASS): DONE,
         (PR, FAIL): FIX,
         (FIX, PASS): TEST,
-        (FIX, FAIL): FIX,
+        (FIX, FAIL): None,
         (DONE, PASS): None,
         (DONE, FAIL): None,
     }
     for (key, outcome), target in expected.items():
         got = wf.next_stage(key, outcome)
         if target is None:
-            check(f"{key} {outcome} ends the task", got is None, got)
+            check(f"{key} {outcome} has no edge", got is None, got)
         else:
             check(f"{key} {outcome} goes to {target}",
                   got is not None and got.key == target, got)
+    check("a green pr ends the task", wf.next_stage(PR, PASS).key == DONE)
+    check("done answers no outcome with a stage",
+          all(wf.next_stage(DONE, outcome) is None for outcome in OUTCOMES))
+
+
+def test_the_two_start_stages_fail_through_the_loop_not_an_edge() -> None:
+    """``implement`` and ``fix`` need no fail edge, and validate() accepts that.
+
+    An iteration in ``runner.run_task`` begins at implement, or at fix when the
+    previous iteration failed; a hard failure (missing agent binary, timeout) at
+    either one ends the iteration and re-opens it at fix, bounded by
+    ``max_iterations``. That retry is the runner's, not a transition, so the
+    default graph carries no edge for it and ``next_stage`` answers ``None`` —
+    which is why the pipeline's own eight edges are eight.
+    """
+    wf = default_workflow()
+    check("implement failure is the loop's retry (no edge)",
+          wf.next_stage(IMPLEMENT, FAIL) is None, wf.next_stage(IMPLEMENT, FAIL))
+    check("fix failure is the loop's retry (no edge)",
+          wf.next_stage(FIX, FAIL) is None, wf.next_stage(FIX, FAIL))
+    check("the graph that leaves them out still validates", wf.validate() is None,
+          _edges(wf))
+    for self_review in (True, False):
+        graph = default_workflow(self_review=self_review)
+        for key in graph.iteration_starts():
+            check(f"{key} is not a gate, so a fail edge is not required "
+                  f"(self_review={self_review})",
+                  key not in _keys(graph.gates())
+                  and graph.validate() is None
+                  and graph.next_stage(key, FAIL) is None,
+                  (key, _keys(graph.gates())))
+    # The rule is a floor, not a cap: a graph that routes them does validate.
+    wf2 = _graph()
+    wf2.edges += [Edge(IMPLEMENT, FAIL, FIX), Edge(FIX, FAIL, FIX)]
+    check("routing implement/fix failures through edges is accepted",
+          wf2.validate() is None, _edges(wf2))
+    check("a graph that routes them answers them too",
+          (wf2.next_stage(IMPLEMENT, FAIL).key, wf2.next_stage(FIX, FAIL).key)
+          == (FIX, FIX), _edges(wf2))
+    # Gates are held to the stricter half of the rule.
+    broken = _graph()
+    broken.edges = [e for e in broken.edges if (e.source, e.outcome) != (PR, FAIL)]
+    expect_error("gate 'pr' without a failure path rejected", broken, PR, FAIL)
+    check("the rejection names the exception, so a caller can read the rule off it",
+          IMPLEMENT in str(_error_message(broken))
+          and FIX in str(_error_message(broken)), _error_message(broken))
 
 
 def test_next_stage_rejects_what_the_graph_cannot_answer() -> None:
@@ -242,19 +434,21 @@ def test_review_disabled_leaves_review_out_entirely() -> None:
           wf.next_stage(TEST, PASS).key == PR, wf.next_stage(TEST, PASS))
     check("no edge mentions review",
           not any(REVIEW in (e.source, e.target) for e in wf.edges), _edges(wf))
-    check("review-disabled edges", _edges(wf) == [
-        (IMPLEMENT, PASS, TEST),
-        (IMPLEMENT, FAIL, FIX),
-        (TEST, PASS, PR),
-        (TEST, FAIL, FIX),
-        (FIX, PASS, TEST),
-        (FIX, FAIL, FIX),
-        (PR, PASS, DONE),
-        (PR, FAIL, FIX),
-    ], _edges(wf))
+    check("review-disabled edges",
+          _edges(wf) == [
+              (IMPLEMENT, PASS, TEST),
+              (TEST, PASS, PR),
+              (TEST, FAIL, FIX),
+              (PR, FAIL, FIX),
+              (PR, PASS, DONE),
+              (FIX, PASS, TEST),
+          ], _edges(wf))
+    check("review-disabled graph is 5 stages / 6 edges",
+          (len(wf.stages), len(wf.edges)) == (5, 6),
+          (len(wf.stages), len(wf.edges)))
     check("test still fails to fix", wf.next_stage(TEST, FAIL).key == FIX)
     check("review-disabled traversal",
-          _keys(wf.stages_in_order()) == [IMPLEMENT, TEST, FIX, PR, DONE],
+          _keys(wf.stages_in_order()) == [IMPLEMENT, TEST, PR, FIX, DONE],
           _keys(wf.stages_in_order()))
     check("review is optional in the enabled variant",
           default_workflow().stage(REVIEW).optional is True)
@@ -266,25 +460,25 @@ def test_review_disabled_leaves_review_out_entirely() -> None:
 
 def test_successors_and_predecessors() -> None:
     wf = default_workflow()
-    check("implement leads to test and fix",
-          _keys(wf.successors(IMPLEMENT)) == [TEST, FIX],
+    check("implement leads to test", _keys(wf.successors(IMPLEMENT)) == [TEST],
           _keys(wf.successors(IMPLEMENT)))
     check("test leads to review then fix",
           _keys(wf.successors(TEST)) == [REVIEW, FIX], _keys(wf.successors(TEST)))
     check("review leads to pr then fix",
           _keys(wf.successors(REVIEW)) == [PR, FIX], _keys(wf.successors(REVIEW)))
-    check("pr leads to done then fix",
-          _keys(wf.successors(PR)) == [DONE, FIX], _keys(wf.successors(PR)))
-    check("fix leads to test then itself",
-          _keys(wf.successors(FIX)) == [TEST, FIX], _keys(wf.successors(FIX)))
+    check("pr leads to fix then done",
+          _keys(wf.successors(PR)) == [FIX, DONE], _keys(wf.successors(PR)))
+    check("fix leads back to test", _keys(wf.successors(FIX)) == [TEST],
+          _keys(wf.successors(FIX)))
     check("done leads nowhere", wf.successors(DONE) == [])
     check("test is led to by implement and fix",
           _keys(wf.predecessors(TEST)) == [IMPLEMENT, FIX],
           _keys(wf.predecessors(TEST)))
     check("every failure leads to fix",
-          _keys(wf.predecessors(FIX)) == [IMPLEMENT, TEST, FIX, REVIEW, PR],
+          _keys(wf.predecessors(FIX)) == [TEST, REVIEW, PR],
           _keys(wf.predecessors(FIX)))
-    check("pr is led to by review", _keys(wf.predecessors(PR)) == [REVIEW])
+    check("pr is led to by review", _keys(wf.predecessors(PR)) == [REVIEW],
+          _keys(wf.predecessors(PR)))
     check("done is led to by pr", _keys(wf.predecessors(DONE)) == [PR])
     check("implement starts alone", wf.predecessors(IMPLEMENT) == [])
     check("successors and predecessors are stages",
@@ -294,10 +488,11 @@ def test_successors_and_predecessors() -> None:
 def test_stages_in_order_is_bfs_and_deterministic() -> None:
     wf = default_workflow()
     order = _keys(wf.stages_in_order())
-    # BFS from implement: its two outcomes (test, fix) come first, then what
-    # those reach. Deterministic because edges are walked in declaration order.
+    # BFS from implement: test (its only successor), then test's own successors
+    # (review, fix), then what those reach. Deterministic because edges are
+    # walked in declaration order.
     check("traversal is BFS from entry",
-          order == [IMPLEMENT, TEST, FIX, REVIEW, PR, DONE], order)
+          order == [IMPLEMENT, TEST, REVIEW, FIX, PR, DONE], order)
     check("traversal covers every stage", set(order) == set(wf.stages), order)
     check("traversal is stable", _keys(wf.stages_in_order()) == order)
     check("traversal of a rebuilt graph matches",
@@ -374,19 +569,45 @@ def test_validate_rejects_an_unknown_target() -> None:
 
 
 def test_validate_rejects_a_missing_fail_edge() -> None:
-    wf = _graph()
-    wf.edges = [e for e in wf.edges if (e.source, e.outcome) != (TEST, FAIL)]
-    expect_error("missing fail edge rejected", wf, TEST, FAIL)
+    """Every gate of both default graphs needs its failure path.
 
-    wf2 = _graph()
-    wf2.edges = [e for e in wf2.edges if (e.source, e.outcome) != (REVIEW, FAIL)]
-    expect_error("gate without a failure path rejected", wf2, REVIEW, FAIL)
+    Dropping a gate's ``fail`` edge is the case the rule exists for: the stage
+    would pass everything it can reach. The two stages an iteration starts from
+    (``iteration_starts()``) are the documented exception, and
+    ``test_the_two_start_stages_fail_through_the_loop_not_an_edge`` pins that half.
+    """
+    for self_review in (True, False):
+        wf = default_workflow(self_review=self_review)
+        for gate in _keys(wf.gates()):
+            broken = _graph(self_review=self_review)
+            broken.edges = [e for e in broken.edges
+                            if (e.source, e.outcome) != (gate, FAIL)]
+            expect_error(
+                f"gate '{gate}' without a failure path rejected "
+                f"(self_review={self_review})",
+                broken,
+                gate,
+                FAIL,
+            )
 
 
-def test_validate_rejects_a_missing_pass_edge() -> None:
+def test_validate_rejects_a_stage_with_no_way_onward() -> None:
+    """A non-terminal stage with no outgoing edge at all cannot be run."""
     wf = _graph()
     wf.edges = [e for e in wf.edges if (e.source, e.outcome) != (TEST, PASS)]
     expect_error("missing pass edge rejected", wf, TEST, PASS)
+
+    wf2 = _graph()
+    wf2.edges = [e for e in wf2.edges if e.source != IMPLEMENT]
+    expect_error("entry that goes nowhere rejected", wf2, IMPLEMENT, PASS)
+
+    wf3 = _graph()
+    wf3.edges = [e for e in wf3.edges if (e.source, e.outcome) != (PR, PASS)]
+    expect_error("pr with no success path rejected", wf3, PR, PASS)
+
+    wf4 = _graph()
+    wf4.edges = [e for e in wf4.edges if e.source != FIX]
+    expect_error("fix that never returns to the gates rejected", wf4, FIX, PASS)
 
 
 def test_validate_rejects_an_unreachable_stage() -> None:
@@ -418,18 +639,25 @@ def test_validate_rejects_a_cycle_that_bypasses_fix() -> None:
 
 
 def test_validate_allows_the_cycles_the_fix_loop_forms() -> None:
-    # test -> fix -> test, review -> fix -> test and fix -> fix all pass through
-    # fix, which is the one stage the pipeline is allowed to repeat.
+    # test -> fix -> test, review -> fix -> test and a fix that re-runs itself all
+    # pass through fix, which is the one stage the pipeline is allowed to repeat.
     wf = default_workflow()
-    check("fix cycle is accepted", wf.validate() is None)
-    check("fix self-loop is accepted",
-          (wf.next_stage(FIX, FAIL).key, wf.next_stage(FIX, PASS).key) == (FIX, TEST))
+    check("default graph validates with its fix loop", wf.validate() is None,
+          _edges(wf))
+    check("fix returns to test", wf.next_stage(FIX, PASS).key == TEST)
+    check("the fix loop is a real cycle",
+          FIX in {e.target for e in wf.edges
+                  if (e.source, e.outcome) == (TEST, FAIL)})
 
     wf2 = _graph()
-    wf2.edges = [Edge(FIX, FAIL, IMPLEMENT) if (e.source, e.outcome) == (FIX, FAIL)
-                 else e for e in wf2.edges]
-    check("implement -> fix -> implement is accepted", wf2.validate() is None,
-          _edges(wf2))
+    wf2.edges += [Edge(FIX, FAIL, FIX)]
+    check("fix self-loop is accepted", wf2.validate() is None, _edges(wf2))
+
+    wf3 = _graph()
+    wf3.edges = [e for e in wf3.edges if e.source != FIX] + [
+        Edge(FIX, PASS, IMPLEMENT), Edge(FIX, FAIL, IMPLEMENT)]
+    check("implement -> test -> fix -> implement is accepted", wf3.validate() is None,
+          _edges(wf3))
 
 
 def test_validate_rejects_a_missing_entry_or_terminal() -> None:
@@ -498,18 +726,30 @@ def test_a_valid_custom_graph_is_accepted() -> None:
 # ---------------------------------------------------------------------------
 
 def test_module_is_pure() -> None:
-    """workflow.py imports nothing from runner/engine and touches no git/IO."""
+    """workflow.py imports nothing from runner/engine and touches no git/IO.
+
+    Read out of the module's own syntax tree rather than its text, so a line of
+    prose that happens to open with "from" is not mistaken for an import.
+    """
+    import ast
+
     from slop_churner import workflow
 
-    src = Path(workflow.__file__).read_text()
-    imported = [
-        line.split()[1]
-        for line in src.splitlines()
-        if line.startswith("import ") or line.startswith("from ")
-    ]
+    tree = ast.parse(Path(workflow.__file__).read_text())
+    imported: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imported += [alias.name for alias in node.names]
+        elif isinstance(node, ast.ImportFrom):
+            imported.append(("." * node.level) + (node.module or ""))
     check("workflow imports only graph plumbing",
           set(imported) <= {"__future__", "collections", "dataclasses", "typing",
                             ".errors"}, imported)
+    check("workflow imports no runner/engine/git/IO module",
+          not any(name.lstrip(".").split(".")[0] in
+                  {"runner", "engine", "subprocess", "os", "sys", "json",
+                   "sqlite3", "pathlib", "gitutil"}
+                  for name in imported), imported)
 
 
 def test_default_handlers_are_the_ones_runner_exposes() -> None:
@@ -543,16 +783,19 @@ def main() -> int:
         test_default_graph_edges,
         test_default_graph_validates,
         test_next_stage_covers_every_case,
+        test_the_two_start_stages_fail_through_the_loop_not_an_edge,
         test_next_stage_rejects_what_the_graph_cannot_answer,
         test_stage_accessor_returns_the_same_object,
         test_review_disabled_leaves_review_out_entirely,
         test_successors_and_predecessors,
         test_stages_in_order_is_bfs_and_deterministic,
+        test_gates_and_iteration_starts_split_the_stages,
+        test_docs_describe_the_graph_they_build,
         test_to_dict_from_dict_round_trip,
         test_to_dict_is_json_safe_and_shape_is_stable,
         test_validate_rejects_an_unknown_target,
         test_validate_rejects_a_missing_fail_edge,
-        test_validate_rejects_a_missing_pass_edge,
+        test_validate_rejects_a_stage_with_no_way_onward,
         test_validate_rejects_an_unreachable_stage,
         test_validate_rejects_a_cycle_that_bypasses_fix,
         test_validate_allows_the_cycles_the_fix_loop_forms,
