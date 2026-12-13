@@ -26,7 +26,9 @@ What is covered:
 * the stored graph round-trips: `load_workflow` answers
   `workflow.default_workflow()` exactly, `Workflow.from_dict(wf.to_dict())`
   equals it, and `get_workflow`'s rows carry the same content
-  `Workflow.to_dict()` does;
+  `Workflow.to_dict()` does — the table's own columns decide what is compared,
+  and `thinking` is named as the one field `to_dict` carries that no column holds
+  yet, so every stage a stored graph rebuilds reads `DEFAULT_THINKING`;
 * an edited prompt is stored on the editing run's own stage row and survives a
   re-open untouched (the seed did not overwrite it), including as the body
   `prompts.render_template` is handed; the shared template row keeps the shipped
@@ -65,6 +67,7 @@ from slop_churner import prompts  # noqa: E402
 from slop_churner.errors import SlopChurnerError  # noqa: E402
 from slop_churner.store import Store  # noqa: E402
 from slop_churner.workflow import (  # noqa: E402
+    DEFAULT_THINKING,
     DONE,
     FAIL,
     FIX,
@@ -274,7 +277,11 @@ def test_get_workflow_round_trips_through_workflow(tmp: Path) -> None:
     `position` and `stage_key` are DB bookkeeping (entry/terminal are properties
     of the graph, not columns), so the check that matters is that the rows
     rebuild the same `Workflow` — stage for stage, edge for edge, in the order
-    `Workflow.to_dict` reports — and that that object survives `from_dict`.
+    `Workflow.to_dict` reports — and that that object survives `from_dict`. The
+    one field `to_dict` carries that this schema cannot hold, the stage's
+    thinking level, is stated outright below rather than left out of the
+    comparison unnoticed: a row names no level, so the level a stored graph
+    rebuilds with is `workflow.DEFAULT_THINKING` for every stage.
     """
     store = Store(tmp / "round.db")
     rid = new_run(store)
@@ -297,8 +304,29 @@ def test_get_workflow_round_trips_through_workflow(tmp: Path) -> None:
                 for s in wf["stages"]}
     stored = {key: {**{k: v for k, v in stage.items() if k != "key"}, "stage_key": key}
               for key, stage in loaded.to_dict()["stages"].items()}
-    check("get_workflow's stages are to_dict's stages plus position",
-          reported == stored, (reported, stored))
+    # `workflow_stages` has no column for a thinking level (this task puts the
+    # level on the graph, not in the schema), so the one field `to_dict` carries
+    # that a row cannot hold is *named* here rather than filtered out quietly:
+    # the fields compared below are the table's own columns, and every one of
+    # them is still compared field for field. A later task that gives the table a
+    # level column has to widen these checks on purpose instead of finding them
+    # already loosened.
+    columns = {r["name"] for r in store._conn.execute(
+        "PRAGMA table_info(workflow_stages)").fetchall()}
+    row_fields = columns - {"run_id", "prompt_body", "position"}
+    check("a stage row reports exactly the workflow columns its table has",
+          {k for k in reported[REVIEW]} == row_fields,
+          (sorted(reported[REVIEW]), sorted(row_fields)))
+    check("thinking is the only field to_dict carries that no column can hold",
+          {k for k in stored[REVIEW] if k not in row_fields} == {"thinking"},
+          (sorted(stored[REVIEW]), sorted(row_fields)))
+    check("get_workflow's stages are to_dict's stages plus position, on every field a row holds",
+          {key: {k: v for k, v in stage.items() if k in row_fields}
+           for key, stage in stored.items()} == reported, (reported, stored))
+    check("no row names a level, so every stage a stored graph rebuilds thinks at the default",
+          {stage.thinking for stage in loaded.stages_in_order()} == {DEFAULT_THINKING}
+          and loaded.to_dict()["stages"][REVIEW]["thinking"] == DEFAULT_THINKING,
+          {key: stage.thinking for key, stage in loaded.stages.items()})
     check("get_workflow's positions are stages_in_order's",
           [s["stage_key"] for s in wf["stages"]]
           == [stage.key for stage in loaded.stages_in_order()],
