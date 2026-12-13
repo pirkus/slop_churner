@@ -178,6 +178,10 @@ def main() -> int:
         "transcript", "tstep", "/transcript", 'name === "agent_output"',
         # review verdict shown on the step card chip (s.verdict from the DB/event)
         "stageLabel", "s.verdict", '"rejected"',
+        # workflow canvas: stage graph, labelled edges, per-stage prompt editors
+        "workflowPanel", "wfnode", "wfarc", "wfedge", "wfprompt", "wferr",
+        "Save", "Reset to default", "/workflow", 'name === "workflow_updated"',
+        "Stage order and edges are fixed",
         # PR/MR availability-aware checkbox (server-side gh/glab detection)
         'id="f-pr" checked', "Accept — create PR", "Open pull request", "open a PR/MR after accepting the changes", "f-pr-hint",
         "pr_enabled", "/api/forge", "loadForgeStatus", "formwarn",
