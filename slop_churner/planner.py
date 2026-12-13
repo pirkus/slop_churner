@@ -5,7 +5,7 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import events, prompts
+from . import events, prompts, workflow
 from .agent import AgentResult, run_agent
 from .config import Config
 from .errors import SlopChurnerError
@@ -128,5 +128,9 @@ def build_state(cfg: Config, request: str, plan: Plan) -> State:
         prompt=request,
         base_branch=cfg.base_branch,
         test_cmd=test_cmd,
+        # The plan's pipeline travels with the state: every later invocation of
+        # this run (a resume, a retry) reads the same stage graph out of
+        # state.json instead of re-deriving it from this config.
+        workflow=workflow.default_workflow(self_review=cfg.self_review).to_dict(),
         tasks=plan.tasks,
     )

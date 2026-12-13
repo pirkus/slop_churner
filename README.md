@@ -250,8 +250,10 @@ You can also set `SLOP_CHURNER_AGENT` instead of passing `--agent`.
 Everything slop-churner writes lives in two places, both easy to delete:
 
 - **`.slop-churner/`** inside the target repo (auto-added to `.git/info/exclude`):
-  - `state.json` — task list, statuses, iteration counts, last errors, and each
-    task's pre-task baseline commit (the self-review stage's diff baseline).
+  - `state.json` — task list, statuses, iteration counts, last errors, each
+    task's pre-task baseline commit (the self-review stage's diff baseline),
+    and the run's stage graph (`slop_churner/workflow.py` as a dict), so a
+    resume or a retry walks the pipeline the run was planned with.
   - `tasks.json` — the planner's raw output.
   - `logs/taskNN-<slug>/NN-<stage>.log` — every agent/test/PR transcript.
 - **`<repo>-slop-churner/`** as a sibling of the target repo: the per-task worktrees
@@ -365,4 +367,5 @@ python3 tests/review_db_test.py  # review verdict in the steps DB (event -> DB -
 python3 tests/review_report_test.py  # final-iteration review rejection: reported findings
 python3 tests/store_test.py   # store archive support + schema migrations
 python3 tests/workflow_db_test.py  # per-run stage graph + seeded prompt templates in the DB
+python3 tests/workflow_state_test.py  # the stage graph in state.json: build/save/load/resume
 ```
