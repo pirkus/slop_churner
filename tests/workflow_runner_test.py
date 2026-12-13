@@ -21,6 +21,15 @@ routing *is* the graph's:
   web run hands the engine) walks `implement, test, pr` just as a config with
   `self_review=False` and no stored graph does — and the stored graph wins over a
   `cfg.self_review` that still says yes;
+* every agent call is built at *its own stage's* `thinking` level: the stub agent
+  records the argv `agent._build_cmd` would have run from the level the runner
+  handed the call, so a graph naming `implement=high`, `review=off`, `fix=medium`
+  is seen to send `--thinking high`, `--thinking off` and `--thinking medium` on
+  those three calls (`cfg.thinking` is only the level the stages were seeded
+  with); a stage the graph disabled is skipped whatever its level; a graph whose
+  stages name no level — an old `state.json`, stored stage rows — runs every
+  stage at `DEFAULT_THINKING`; and the no-graph fallback is seeded from
+  `cfg.thinking`;
 * `cfg.max_iterations` bounds *attempts* (one implement-or-fix run each) exactly as
   before, and a task that runs out fails with `last_error` still leading with
   `stage=<the stage that last failed>`;
@@ -32,7 +41,8 @@ routing *is* the graph's:
 Agent, test and PR stages are stubbed the way tests/retry_test.py stubs them: the
 runner looks `run_agent`, `run_tests` and `open_pr` up on its own module, so
 swapping those three names drives every stage without an agent, a test command or
-a merge, and every call is recorded so a test can see which prompt a stage sent.
+a merge, and every call is recorded so a test can see which prompt a stage sent and
+what `--thinking` level the argv it was handed asked for.
 
 Run:  python3 -m pytest -q tests/workflow_runner_test.py
       python3 tests/workflow_runner_test.py
@@ -48,7 +58,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from slop_churner import runner  # noqa: E402
+from slop_churner import agent, runner  # noqa: E402
 from slop_churner.agent import AgentResult  # noqa: E402
 from slop_churner.config import Config  # noqa: E402
 from slop_churner.errors import SlopChurnerError  # noqa: E402
@@ -56,6 +66,7 @@ from slop_churner.state import State, Status, Task  # noqa: E402
 from slop_churner.store import Store  # noqa: E402
 from slop_churner.web import _build_cfg, _workflow_graph  # noqa: E402
 from slop_churner.workflow import (  # noqa: E402
+    DEFAULT_THINKING,
     DONE,
     FIX,
     IMPLEMENT,
@@ -114,6 +125,27 @@ def stage_of_prompt(prompt: str) -> str:
     raise AssertionError(f"stub agent was sent a prompt for no known stage: {prompt[:60]!r}")
 
 
+def thinking_of(argv: list[str]) -> str | None:
+    """The level `argv` asks pi for, or None when it asks for none.
+
+    The `tests/thinking_test.py` reader, applied to the argv a stubbed walk
+    recorded instead of the argv a stub binary reported being invoked with.
+    """
+    return argv[argv.index("--thinking") + 1] if "--thinking" in argv else None
+
+
+def graph_with_levels(**levels: str) -> dict:
+    """Today's graph with the named stages' thinking levels restated.
+
+    The shape per-stage levels arrive in: one stage of the graph a run stores
+    edited at a time, rather than the whole run set through `cfg.thinking`.
+    """
+    graph = default_workflow().to_dict()
+    for key, level in levels.items():
+        graph["stages"][key]["thinking"] = level
+    return graph
+
+
 # ---------------------------------------------------------------------------
 # Stage stand-ins (the tests/retry_test.py stubbing pattern)
 # ---------------------------------------------------------------------------
@@ -130,10 +162,18 @@ class StubAgent:
         self.infra = infra
         #: (stage key, prompt) for every agent stage the walk ran, in order.
         self.calls: list[tuple[str, str]] = []
+        #: (stage key, argv) for the same calls: the argv `agent._build_cmd` builds
+        #: from the level the runner handed that call, which is where a stage's
+        #: `thinking` level becomes a `--thinking` flag. The runner calls every agent
+        #: stage with a live `on_output`, so the argv is built in pi JSON mode and
+        #: with no `--tools`, exactly as `_run_agent` would build it.
+        self.argv: list[tuple[str, list[str]]] = []
 
     def __call__(self, cfg: Config, prompt: str, **kw) -> AgentResult:
         stage = stage_of_prompt(prompt)
         self.calls.append((stage, prompt))
+        self.argv.append((stage, agent._build_cmd(cfg, prompt, json_mode=True,
+                                                  thinking=kw.get("thinking"))))
         on_output = kw.get("on_output")
         if on_output is not None:
             on_output(f"[{stage}] stub output\n")
@@ -199,13 +239,13 @@ class Walk:
                  reviews: list[str] | None = None, tests: list[bool] | None = None,
                  pr_ok: bool = True, infra: bool = False, max_iterations: int = 3,
                  self_review: bool = True, dry_run: bool = False,
-                 saved: bool = False) -> None:
+                 saved: bool = False, thinking: str = DEFAULT_THINKING) -> None:
         repo = tmp / "proj"
         repo.mkdir(parents=True, exist_ok=True)
         make_repo(repo)
         self.cfg = Config(repo=repo, base_branch="main", agent_cmd="pi",
                           max_iterations=max_iterations, test_cmd="true",
-                          self_review=self_review, auto_stash=False)
+                          self_review=self_review, thinking=thinking, auto_stash=False)
         state = State(prompt="add a subtract function", base_branch="main",
                       test_cmd="true", tasks=[
                           Task(id=1, title="Add a subtract function",
@@ -263,6 +303,19 @@ class Walk:
             raise AssertionError(f"stage '{stage}' ran {len(prompts)} time(s), "
                                  f"asked for #{index}")
         return prompts[index]
+
+    def argv_for(self, stage: str, index: int = 0) -> list[str]:
+        """The argv the ``index``th agent call of stage ``stage`` was built with."""
+        argvs = [a for s, a in self.agent.argv if s == stage]
+        if len(argvs) <= index:
+            raise AssertionError(f"stage '{stage}' ran {len(argvs)} agent call(s), "
+                                 f"asked for #{index}")
+        return argvs[index]
+
+    @property
+    def agent_levels(self) -> list[tuple[str, str | None]]:
+        """(stage key, `--thinking` level) for every agent call the walk made."""
+        return [(s, thinking_of(a)) for s, a in self.agent.argv]
 
 
 @contextlib.contextmanager
@@ -461,6 +514,106 @@ def test_store_seeded_workflow_with_review_off_walks_the_cli_loop(tmp: Path) -> 
 
 
 # ---------------------------------------------------------------------------
+# Every agent stage thinks at its own level
+# ---------------------------------------------------------------------------
+
+def test_each_agent_stage_runs_at_its_own_thinking_level(tmp: Path) -> None:
+    """`implement=high`, `review=off`, `fix=medium` reach the three calls separately."""
+    graph = graph_with_levels(implement="high", review="off", fix="medium")
+    w = Walk(tmp, workflow=graph, tests=[False], thinking="low", saved=True)
+    check("the graph states one level per stage",
+          {w.state.workflow["stages"][k]["thinking"]
+           for k in (IMPLEMENT, REVIEW, FIX)} == {"high", "off", "medium"},
+          w.state.workflow["stages"])
+    check("the levels survived state.json",
+          all(w.state.workflow["stages"][k]["thinking"] == v
+              for k, v in ((IMPLEMENT, "high"), (REVIEW, "off"), (FIX, "medium"))),
+          w.state.workflow["stages"])
+    check("a red test brought the fix stage in, so all three agent stages ran",
+          w.stages == [IMPLEMENT, TEST, FIX, TEST, REVIEW, PR], w.stages)
+    check("implement's call asks for implement's level",
+          thinking_of(w.argv_for(IMPLEMENT)) == "high", w.argv_for(IMPLEMENT))
+    check("the fixer asks for fix's level",
+          thinking_of(w.argv_for(FIX)) == "medium", w.argv_for(FIX))
+    check("the reviewer asks for review's level: 'off' is a level, not an omission",
+          thinking_of(w.argv_for(REVIEW)) == "off", w.argv_for(REVIEW))
+    check("the three calls carry the three levels, each its own",
+          w.agent_levels == [(IMPLEMENT, "high"), (FIX, "medium"), (REVIEW, "off")],
+          w.agent_levels)
+    check("nothing fell back to the run's default level",
+          all(level is not None and level != w.cfg.thinking
+              for _, level in w.agent_levels), (w.cfg.thinking, w.agent_levels))
+    check("task is done", w.task.status == Status.DONE, w.task.status)
+
+
+def test_a_disabled_stage_is_skipped_at_any_level(tmp: Path) -> None:
+    """`enabled=False` outranks a level: a disabled stage asks no agent for anything."""
+    graph = graph_with_levels(review="max")
+    graph["stages"][REVIEW]["enabled"] = False
+    w = Walk(tmp, workflow=graph)
+    check("the disabled stage still names a level on the graph",
+          w.state.workflow["stages"][REVIEW]["thinking"] == "max"
+          and w.state.workflow["stages"][REVIEW]["enabled"] is False,
+          w.state.workflow["stages"][REVIEW])
+    check("the disabled stage still ran nothing",
+          w.stages == [IMPLEMENT, TEST, PR], w.stages)
+    check("the disabled stage asked no agent for any level",
+          w.agent_levels == [(IMPLEMENT, DEFAULT_THINKING)], w.agent_levels)
+    check("task is done", w.task.status == Status.DONE, w.task.status)
+
+
+def test_a_graph_whose_stages_name_no_level_runs_at_the_default(tmp: Path) -> None:
+    """A graph saved before stages had levels (an old state.json, stored stage rows).
+
+    `Stage.from_dict` answers `DEFAULT_THINKING` for a stage dict that names no
+    level, so such a graph is runnable rather than broken — and it is runnable at
+    the default level even when this invocation's `cfg.thinking` names another
+    one: the graph the run was planned with decides its stages' effort, while
+    `cfg.thinking` is only the level a graph gets seeded at.
+    """
+    graph = default_workflow().to_dict()
+    for stage in graph["stages"].values():
+        stage.pop("thinking")
+    check("the stored graph names no level for any stage",
+          all("thinking" not in s for s in graph["stages"].values()), graph["stages"])
+
+    w = Walk(tmp, workflow=graph, thinking="max", saved=True)
+    check("the run's own default is a level no stage of that graph was seeded at",
+          w.cfg.thinking == "max", w.cfg.thinking)
+    check("rebuilding it gives every stage the default level",
+          all(s.thinking == DEFAULT_THINKING
+              for s in Workflow.from_dict(w.state.workflow).stages.values()),
+          w.state.workflow["stages"])
+    check("state.json keeps the level-less stages verbatim (they are stored as given)",
+          all("thinking" not in s for s in w.state.workflow["stages"].values()),
+          w.state.workflow["stages"])
+    check("every agent call ran at the default level",
+          w.agent_levels == [(IMPLEMENT, DEFAULT_THINKING), (REVIEW, DEFAULT_THINKING)],
+          w.agent_levels)
+    check("the pipeline itself is untouched", w.stages == [IMPLEMENT, TEST, REVIEW, PR],
+          w.stages)
+    check("task is done", w.task.status == Status.DONE, w.task.status)
+
+
+def test_the_fallback_graph_is_seeded_at_the_run_default(tmp: Path) -> None:
+    """No graph on the state: the fallback default carries `cfg.thinking` too.
+
+    ``planner.build_state`` and ``engine._apply_workflow`` are not the only places
+    today's default graph gets built: ``runner._workflow_for`` builds one for a
+    state that has none, and seeds its stages at ``cfg.thinking`` the same way.
+    """
+    level = "xhigh"
+    w = Walk(tmp, thinking=level)
+    check("the state has no graph, so the fallback built one",
+          w.state.workflow is None)
+    check("the graph the walk walked is default_workflow(thinking=cfg.thinking)",
+          runner._workflow_for(w.cfg, w.state) == default_workflow(thinking=level))
+    check("every agent call asks for the run's level",
+          w.agent_levels == [(IMPLEMENT, level), (REVIEW, level)], w.agent_levels)
+    check("task is done", w.task.status == Status.DONE, w.task.status)
+
+
+# ---------------------------------------------------------------------------
 # Attempts, and running out of them
 # ---------------------------------------------------------------------------
 
@@ -587,6 +740,14 @@ def main() -> int:
         ("disabled review stage runs nothing", test_disabled_review_stage_runs_nothing),
         ("store-seeded workflow with review off walks the cli loop",
          test_store_seeded_workflow_with_review_off_walks_the_cli_loop),
+        ("each agent stage runs at its own thinking level",
+         test_each_agent_stage_runs_at_its_own_thinking_level),
+        ("disabled stage is skipped at any level",
+         test_a_disabled_stage_is_skipped_at_any_level),
+        ("graph whose stages name no level runs at the default",
+         test_a_graph_whose_stages_name_no_level_runs_at_the_default),
+        ("fallback graph is seeded at the run default",
+         test_the_fallback_graph_is_seeded_at_the_run_default),
         ("exhausting max_iterations names the last stage",
          test_exhausting_max_iterations_names_the_last_stage),
         ("pr failure walks back to fix", test_pr_failure_walks_back_to_fix),

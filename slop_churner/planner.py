@@ -130,7 +130,10 @@ def build_state(cfg: Config, request: str, plan: Plan) -> State:
         test_cmd=test_cmd,
         # The plan's pipeline travels with the state: every later invocation of
         # this run (a resume, a retry) reads the same stage graph out of
-        # state.json instead of re-deriving it from this config.
-        workflow=workflow.default_workflow(self_review=cfg.self_review).to_dict(),
+        # state.json instead of re-deriving it from this config. `cfg.thinking` is
+        # part of that config too — the run-wide default every stage of the planned
+        # pipeline is seeded at, and the level a resumed run keeps asking for.
+        workflow=workflow.default_workflow(
+            self_review=cfg.self_review, thinking=cfg.thinking).to_dict(),
         tasks=plan.tasks,
     )

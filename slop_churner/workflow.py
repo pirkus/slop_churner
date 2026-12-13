@@ -99,15 +99,16 @@ each place a graph is saved, answered outright rather than assumed:
   ``DEFAULT_THINKING``, ``Store.get_workflow`` reports none, and the graph
   ``web`` restates from those rows for ``engine.run`` is level-less for the same
   reason — the same "no opinion" a graph the level predates is;
-* a level reaches an agent through ``Config.thinking``, not through the graph:
+* a level reaches an agent through the call its own stage makes: ``runner`` hands
+  each agent stage's ``Stage.thinking`` to ``run_agent(thinking=…)``, and
   ``agent.py`` appends ``--thinking <level>`` to the ``pi`` command it builds —
-  the level the call was handed (``run_agent(thinking=…)``), otherwise the run's
-  ``cfg.thinking``, and no flag at all for a blank level or an agent command that
-  is not ``pi``. No stage handler hands its *own* stage's level to the call it
-  makes yet, so a stage's level is what that stage's agent call is *meant* to ask
-  for while what it asks for is the run's. Only a stage whose handler runs an
-  agent (``run_agent``) has a use for one; a stage that runs no agent carries one
-  so the graph stays uniform, and sends nothing.
+  the level the call was handed, otherwise the run's ``cfg.thinking``, and no flag
+  at all for a blank level or an agent command that is not ``pi``. So the level a
+  stage names is the level that stage's agent call asks for, and ``cfg.thinking``
+  is only the level a graph is seeded with (``default_workflow(thinking=…)``, from
+  ``planner.build_state`` / ``engine._apply_workflow``). Only a stage whose handler
+  runs an agent (``run_agent``) has a use for one; a stage that runs no agent
+  carries one so the graph stays uniform, and sends nothing.
 
 So a level is kept exactly where the graph is kept as a graph (``state.json``),
 and every read of a graph that names none — an old ``state.json``, a stored stage
@@ -216,12 +217,10 @@ class Stage:
     """One node of the pipeline: a step the runner knows how to execute.
 
     ``thinking`` is the reasoning level this step asks for, one of
-    ``THINKING_LEVELS`` and ``DEFAULT_THINKING`` when unset. Only an
-    agent-running stage has a use for one, and no stage handler hands its own
-    stage's level to the call it makes yet — the level an agent call sends is the
-    run's ``cfg.thinking``, or the one its caller passed (see "How hard a stage
-    thinks" in the module docstring) — so this is what the stage's agent call is
-    meant to ask for rather than a flag something passes:
+    ``THINKING_LEVELS`` and ``DEFAULT_THINKING`` when unset — and the level
+    ``runner`` hands this stage's ``run_agent`` call, so it is the ``--thinking``
+    flag that stage's agent call carries (see "How hard a stage thinks" in the
+    module docstring). Only a stage whose handler runs an agent has a use for one:
     a stage whose handler runs no agent carries one so the graph stays uniform,
     and sends nothing. A raw constructor argument (as every other field here is)
     — ``normalize_thinking`` interprets a level that comes from data, and

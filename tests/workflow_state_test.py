@@ -4,18 +4,21 @@
 gave each web run its own copy of it in SQLite. This task makes the graph part
 of the *run state* too, which is what a CLI run — a resume, a `retry` — reads
 back: `planner.build_state` writes today's `default_workflow(self_review=...)`
-into `State.workflow`, `State.save`/`State.load` carry it through state.json,
-and `engine.run`/`_run_inner` accept an optional `workflow=` dict a driver (the
-web worker) can hand in. A state written before this key existed still loads
-(`workflow is None`) and gets today's default back on its next run, so nothing
-about resuming an old run changes.
+into `State.workflow` — every stage seeded at `cfg.thinking`, the run's thinking
+default — `State.save`/`State.load` carry it through state.json (the dict
+verbatim, levels included), and `engine.run`/`_run_inner` accept an optional
+`workflow=` dict a driver (the web worker) can hand in. A state written before
+this key existed still loads (`workflow is None`) and gets today's default back on
+its next run, so nothing about resuming an old run changes.
 
 What is covered:
 
 * `planner.build_state` records `default_workflow(self_review=cfg.self_review)`
   as a JSON-safe dict that `Workflow.from_dict` rebuilds and `validate()`
   accepts — 6 stages / 8 edges with review on, review absent with
-  `self_review=False` so a green test passes straight to `pr`;
+  `self_review=False` so a green test passes straight to `pr`; every stage of the
+  planned graph carries `cfg.thinking`, and a resumed state with no graph gets
+  those same levels back from `engine._apply_workflow`'s fallback;
 * `State.save` writes the graph and `State.load` reads it back identical, and a
   state with no graph saves and loads as `None` (the key is present, not
   invented on load); every key state.json already had is still there;
@@ -49,6 +52,7 @@ from slop_churner import cli, engine, planner  # noqa: E402
 from slop_churner.config import Config  # noqa: E402
 from slop_churner.state import State, Status, Task  # noqa: E402
 from slop_churner.workflow import (  # noqa: E402
+    DEFAULT_THINKING,
     DONE,
     FAIL,
     FIX,
@@ -131,6 +135,17 @@ def edges_of(graph: dict | None) -> list[tuple[str, str, str]]:
     return [(e["source"], e["outcome"], e["target"]) for e in (graph or {}).get("edges") or []]
 
 
+def thinking_levels(graph: dict | None) -> dict[str, str | None]:
+    """``stage_key -> thinking level``, for reading a stored graph's levels back.
+
+    A stage that names none (a graph written before stages had levels) reads as
+    ``None`` here, which is the state's own answer rather than the level
+    ``Stage.from_dict`` would fill in when the runner rebuilds the graph.
+    """
+    return {key: stage.get("thinking")
+            for key, stage in ((graph or {}).get("stages") or {}).items()}
+
+
 # ---------------------------------------------------------------------------
 # The plan carries today's pipeline into the state
 # ---------------------------------------------------------------------------
@@ -174,6 +189,50 @@ def test_build_state_records_the_default_graph(tmp: Path) -> None:
           (TEST, PASS, PR) in edges_of(no_review)
           and Workflow.from_dict(no_review).next_stage(TEST, PASS).key == PR,
           no_review["edges"])
+
+
+# ---------------------------------------------------------------------------
+# The plan seeds every stage at the run's thinking default
+# ---------------------------------------------------------------------------
+
+def test_build_state_seeds_the_graph_at_the_runs_thinking_level(tmp: Path) -> None:
+    """`cfg.thinking` is the level the planned pipeline carries into state.json."""
+    repo = tmp / "repo"
+    make_repo(repo)
+
+    graph = planner.build_state(cfg_for(repo, thinking="high"), PROMPT, plan()).workflow
+    check("every stage of the planned graph asks for the run's level",
+          set(thinking_levels(graph).values()) == {"high"}, thinking_levels(graph))
+    check("the planned graph is default_workflow(thinking=cfg.thinking)",
+          graph == default_workflow(thinking="high").to_dict(), graph)
+    check("the levels are JSON-safe, so state.json round-trips them",
+          json.loads(json.dumps(thinking_levels(graph))) == thinking_levels(graph),
+          thinking_levels(graph))
+
+    planned = planner.build_state(cfg_for(repo), PROMPT, plan()).workflow
+    check("a run that names no level plans every stage at the workflow default",
+          set(thinking_levels(planned).values()) == {DEFAULT_THINKING},
+          thinking_levels(planned))
+
+    # `_apply_workflow`'s fallback is the other place a default graph is built — a
+    # resumed run whose state.json recorded none — and it seeds the same levels.
+    cfg = cfg_for(repo, thinking="high")
+    _write_old_state(cfg)
+    silent(lambda: engine.run(cfg, PROMPT, dry_run=True))
+    resumed = saved_workflow(repo)
+    check("the fallback graph a resumed run seeds carries this run's level",
+          resumed == default_workflow(thinking=cfg.thinking).to_dict(), resumed)
+    check("it is persisted with them, so the next resume reads them off disk",
+          json.loads(cfg.state_path.read_text())["workflow"] == resumed
+          and Workflow.from_dict(resumed).stages[IMPLEMENT].thinking == "high",
+          thinking_levels(resumed))
+
+    # A stored graph's levels then belong to the run, not to a later invocation.
+    silent(lambda: engine.run(cfg_for(repo, thinking="max"), PROMPT, dry_run=True))
+    kept = saved_workflow(repo)
+    check("the resume kept the levels the plan seeded",
+          kept == resumed and set(thinking_levels(kept).values()) == {"high"},
+          thinking_levels(kept))
 
 
 # ---------------------------------------------------------------------------
@@ -429,6 +488,7 @@ def test_cli_flags_and_output_are_unchanged(tmp: Path) -> None:
 def main() -> int:
     for fn in (
         test_build_state_records_the_default_graph,
+        test_build_state_seeds_the_graph_at_the_runs_thinking_level,
         test_state_save_load_round_trips_the_workflow,
         test_old_state_loads_without_a_workflow,
         test_a_resumed_state_keeps_the_graph_it_started_with,
