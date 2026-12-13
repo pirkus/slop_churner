@@ -19,6 +19,7 @@ from pathlib import Path
 from . import isolation
 from .config import Config
 from .errors import SlopChurnerError
+from .workflow import THINKING_LEVELS
 
 
 def normalize_provider_url(value: str) -> str:
@@ -62,29 +63,68 @@ def provider_models(provider_url: str, api_key: str | None = None) -> list[str]:
                              and m["id"].strip()))
 
 
-def _models_from_catalog() -> list[str]:
-    """Read model IDs from pi's models catalog file, if present and valid.
+#: The thinking levels a model gets when nothing in the catalog says otherwise:
+#: ``workflow.THINKING_LEVELS`` without the two levels pi only offers on request
+#: (``xhigh``/``max``, which a model has to map to a provider value to offer).
+#: Both the fallback of ``model_thinking_levels`` and the levels a reasoning model
+#: is assumed to support until its ``thinkingLevelMap`` says otherwise.
+DEFAULT_THINKING_LEVELS: tuple[str, ...] = ("off", "minimal", "low", "medium", "high")
 
-    Layout: ``{"providers": {"<name>": {"models": [{"id": "..."}, ...]}}}``
-    under ``$PI_CODING_AGENT_DIR/models.json`` (default ``~/.pi/agent``).
-    """
+#: The levels ``pi`` adds to those only when a model maps them (see
+#: ``model_thinking_levels`` and pi's ``docs/models.md``, "Map thinking levels").
+OPT_IN_THINKING_LEVELS: tuple[str, ...] = ("xhigh", "max")
+
+
+def _catalog_path() -> Path:
+    """Where pi keeps its model catalog: ``$PI_CODING_AGENT_DIR/models.json``."""
     base = os.environ.get("PI_CODING_AGENT_DIR")
-    catalog = Path(base) / "models.json" if base else Path.home() / ".pi" / "agent" / "models.json"
+    return Path(base) / "models.json" if base else Path.home() / ".pi" / "agent" / "models.json"
+
+
+def _catalog_models() -> list[dict]:
+    """Read the model records from pi's models catalog file, if present and valid.
+
+    Layout: ``{"providers": {"<name>": {"models": [{...}, ...]}}}`` under
+    ``$PI_CODING_AGENT_DIR/models.json`` (default ``~/.pi/agent``). The records
+    are returned whole — both the id-only callers (``_models_from_catalog``,
+    behind ``list_models``) and the thinking-level reader
+    (``model_thinking_levels``) come through this one read — in provider and file
+    order, de-duplicated by ``id`` so a model listed twice keeps its first record
+    and appears once. Records with no usable ``id`` are dropped, since nothing
+    can name them. A missing, unreadable or malformed catalog yields ``[]``: this
+    never raises.
+    """
     try:
-        data = json.loads(catalog.read_text())
+        data = json.loads(_catalog_path().read_text())
         providers = data.get("providers") if isinstance(data, dict) else None
         if not isinstance(providers, dict):
             return []
-        ids: list[str] = []
+        records: list[dict] = []
+        seen: set[str] = set()
         for prov in providers.values():
             models = prov.get("models") if isinstance(prov, dict) else None
             for m in models or []:
                 mid = m.get("id") if isinstance(m, dict) else None
-                if isinstance(mid, str) and mid and mid not in ids:
-                    ids.append(mid)
-        return ids
+                if isinstance(mid, str) and mid and mid not in seen:
+                    seen.add(mid)
+                    records.append(m)
+        return records
     except Exception:
         return []
+
+
+def _models_from_catalog() -> list[str]:
+    """Model IDs from pi's models catalog file, in catalog order (see ``_catalog_models``).
+
+    Layout: ``{"providers": {"<name>": {"models": [{"id": "..."}, ...]}}}``
+    under ``$PI_CODING_AGENT_DIR/models.json`` (default ``~/.pi/agent``).
+    """
+    ids: list[str] = []
+    for record in _catalog_models():
+        mid = record.get("id")
+        if isinstance(mid, str) and mid and mid not in ids:
+            ids.append(mid)
+    return ids
 
 
 def _models_from_cli(agent_cmd: str, timeout: int = 10) -> list[str]:
@@ -128,6 +168,96 @@ def list_models(agent_cmd: str = "pi") -> list[str]:
     if os.path.basename(agent_cmd) != "pi":
         return []
     return _models_from_catalog() or _models_from_cli(agent_cmd)
+
+
+def _catalog_entry(model: str) -> dict | None:
+    """The catalog record for ``model``, or ``None`` when the catalog names none.
+
+    An exact ``id`` match wins. Otherwise a ``provider/id`` form is accepted on
+    either side: a requested ``openai/gpt-5.1`` finds the record whose id is
+    ``gpt-5.1``, and a record whose id is already ``openai/gpt-5.1`` is found by
+    the plain id. Only the leading segment is dropped, so two providers offering
+    a model of the same name stay two different models.
+    """
+    target = model.strip() if isinstance(model, str) else ""
+    if not target:
+        return None
+    records = _catalog_models()
+    for record in records:
+        if record["id"] == target:
+            return record
+    for record in records:
+        mid = record["id"]
+        if "/" in target and mid == target.split("/", 1)[1]:
+            return record
+        if "/" in mid and mid.split("/", 1)[1] == target:
+            return record
+    return None
+
+
+def model_thinking_levels(model: str, agent_cmd: str = "pi") -> tuple[str, ...]:
+    """The thinking levels ``model`` supports, ordered by ``workflow.THINKING_LEVELS``.
+
+    ``workflow.THINKING_LEVELS`` is the whole vocabulary a stage may name; this
+    answers which of them the selected model can actually be given, read from the
+    model's own record in pi's catalog (see ``_catalog_models``). The rule is
+    pi's own (pi's ``docs/models.md``, "Map thinking levels"): ``reasoning`` says
+    whether the model thinks at all, and ``thinkingLevelMap`` says which levels it
+    is offered —
+
+    * ``reasoning`` absent or falsy: ``("off",)``. A model that cannot think has
+      exactly one level, whatever a stage asks for.
+    * ``reasoning`` true: ``DEFAULT_THINKING_LEVELS`` minus every level the map
+      sets to ``null`` (pi hides a level mapped to ``null``), plus ``xhigh`` and
+      ``max``, which pi offers only when the map gives them a string. A level the
+      map leaves out keeps pi's default mapping, so it stays available.
+
+    In ``models.json`` the whole rule is data::
+
+        {
+          "providers": {
+            "openai-codex": {"models": [
+              {"id": "gpt-5.1-codex", "reasoning": true,
+               "thinkingLevelMap": {"minimal": null, "xhigh": "xhigh"}},
+              {"id": "gpt-5.1", "reasoning": true},
+              {"id": "gpt-4.1", "reasoning": false}
+            ]}
+          }
+        }
+
+    ``gpt-5.1-codex`` -> ``off, low, medium, high, xhigh`` (``minimal`` is hidden
+    by its ``null``, ``xhigh`` is mapped to a string so it is offered, ``max`` is
+    not mapped so it is not); ``gpt-5.1`` -> the full ``DEFAULT_THINKING_LEVELS``;
+    ``gpt-4.1`` -> ``("off",)``.
+
+    A model may be named as ``provider/id`` — the id part is what is matched (see
+    ``_catalog_entry``). This never raises, and answers ``DEFAULT_THINKING_LEVELS``
+    whenever the catalog cannot say anything about the model: a non-``pi`` agent
+    command (nothing here reads another agent's model records), a missing or
+    malformed catalog, or a model the catalog does not list. That fallback is also
+    the documented answer for a provider-backed run: ``provider_models`` reads the
+    provider's ``/v1/models`` list, which names ids only, so no ``reasoning`` or
+    ``thinkingLevelMap`` field is known for the selected model and the levels pi
+    would offer by default are the honest answer.
+    """
+    try:
+        record = _catalog_entry(model) if os.path.basename(agent_cmd) == "pi" else None
+        if record is None:
+            return DEFAULT_THINKING_LEVELS
+        if not record.get("reasoning"):
+            return ("off",)
+        level_map = record.get("thinkingLevelMap")
+        level_map = level_map if isinstance(level_map, dict) else {}
+        offered = set(DEFAULT_THINKING_LEVELS) - {
+            level for level, value in level_map.items() if value is None
+        }
+        offered |= {
+            level for level in OPT_IN_THINKING_LEVELS
+            if isinstance(level_map.get(level), str)
+        }
+        return tuple(level for level in THINKING_LEVELS if level in offered)
+    except Exception:
+        return DEFAULT_THINKING_LEVELS
 
 
 # ``isolation.run`` ships exactly one directory into the sandbox: ``cwd``, the
