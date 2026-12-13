@@ -4,6 +4,8 @@ import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .workflow import DEFAULT_THINKING, normalize_thinking
+
 ISOLATION_MODES: tuple[str, ...] = ("none", "firecracker")
 
 
@@ -14,6 +16,7 @@ class Config:
     run_branch: str | None = None   # staging branch; tasks merge here (default "slop-churner/run")
     agent_cmd: str = os.environ.get("SLOP_CHURNER_AGENT", "pi")
     model: str | None = None
+    thinking: str = DEFAULT_THINKING  # how hard the agent thinks; see workflow.THINKING_LEVELS
     provider_url: str | None = None
     provider_api_key: str | None = field(default=None, repr=False)
     max_iterations: int = 3          # implement/test/PR attempts per task
@@ -33,6 +36,7 @@ class Config:
         if not (self.repo / ".git").exists():
             from .errors import SlopChurnerError
             raise SlopChurnerError(f"{self.repo} is not a git repository")
+        self.thinking = normalize_thinking(self.thinking)
         self.isolation = (self.isolation or "").strip().lower() or "none"
         if self.isolation not in ISOLATION_MODES:
             from .errors import SlopChurnerError
