@@ -193,13 +193,18 @@ Features:
   spelling every transition out (`test → fix`). The node the selected task is on
   is highlighted — `implementing` / `testing` / `fixing` / `review` / `pr` /
   `done` map to the stage doing it, and a task that failed keeps the stage it
-  failed on flagged — so the panel answers "where is this run?". Each agent
-  stage carries its own prompt editor on the node it belongs to (**Save**,
-  **Reset to default**), so an edit is saved one stage at a time through
-  `PUT /api/runs/<id>/workflow` and the panel is rebuilt from the workflow the
-  server answers with (and from the `workflow_updated` event). Like the plan
-  itself, the editors are open only while the run is `awaiting_approval` and
-  read-only afterwards; stage order and edges are drawn, not editable.
+  stopped on flagged `.failed`, read off the run's own records (its transcript
+  step keys `<task_id>:<stage>`, or its `steps` rows where an agent streamed
+  nothing) so a page loaded onto an already-failed run flags what someone
+  watching it fail saw. `task_updated` re-flags the canvas even for the update
+  that fails a task, which names no stage itself — so the panel answers "where
+  is this run?", live or reloaded. Each agent stage carries its own prompt
+  editor on the node it belongs to (**Save**, **Reset to default**), so an edit
+  is saved one stage at a time through `PUT /api/runs/<id>/workflow` and the
+  panel is rebuilt from the workflow the server answers with (and from the
+  `workflow_updated` event). Like the plan itself, the editors are open only
+  while the run is `awaiting_approval` and read-only afterwards; stage order and
+  edges are drawn, not editable.
 
 History is kept in a local SQLite database (`$SLOP_CHURNER_DB`, else
 `~/.slop-churner/slop-churner.db`) with `runs`, `tasks` and `steps` tables, so old runs and
@@ -435,8 +440,9 @@ acceptance; they do not affect local task execution.
   `remove_stage` are refused with 400 by `PUT /api/runs/<id>/workflow` and
   `POST /api/runs/<id>/workflow/reset` alike. Every body they do save is the
   run's own (see the workflow endpoints above); what is not done yet is having
-  the runner send those saved bodies instead of `prompts.DEFAULT_TEMPLATES`, and
-  the web canvas draws and edits that graph without being able to redraw it.
+  the runner send those saved bodies instead of `prompts.DEFAULT_TEMPLATES`; and
+  the web canvas draws the graph and edits its stage prompts, without being able
+  to redraw the graph or flip a stage on and off (that stays an API call).
 
 ## Development
 

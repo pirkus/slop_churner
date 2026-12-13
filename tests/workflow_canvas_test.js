@@ -54,8 +54,19 @@ assert.ok(/const wfTask = canvasTask\(data\.tasks\);[\s\S]{0,300}workflowPanel\(
   'renderRun draws the canvas from the fetched workflow and the task the run is on');
 assert.ok(/function updateTaskRow[\s\S]{0,520}wfNoteStage\(d\)/.test(html),
   'a patched task row keeps the stage a task failed on flagged');
-assert.ok(/function syncTaskRows[\s\S]{0,780}refreshWorkflow\(\)/.test(html),
-  'the SSE-lost poll fallback re-flags the canvas as well');
+assert.ok(/function syncTaskRows[\s\S]{0,900}wfFlagTask\(canvasTask\(tasks\)\)/.test(html),
+  'the SSE-lost poll fallback re-picks (and so re-flags) the canvas task');
+assert.ok(/function wfFlagTask[\s\S]{0,520}refreshWorkflow\(\)/.test(html),
+  'a change of the flagged task redraws the canvas');
+assert.ok(/name === "task_updated"[\s\S]{0,700}wfFollowTask\(data\)/.test(html),
+  'every task_updated re-picks the flagged task, so the one that fails the task is redrawn');
+assert.ok(/api\("\/api\/runs\/" \+ id \+ "\/transcript"\)/.test(html)
+  && /async function selectRun[\s\S]{0,1700}wfNoteTranscript\(steps\)[\s\S]{0,400}renderRun\(data\)/.test(html),
+  'a run loaded fresh seeds the stage a task ran from the persisted transcript, before the first render');
+assert.ok(/async function selectRun[\s\S]{0,1700}await wfNoteFailedStage\(canvasTask\(selectedTasks\)\)[\s\S]{0,200}renderRun\(data\)/.test(html),
+  'and refines the failed task it is about to flag from that task\'s step rows first');
+assert.ok(/function wfNoteFailedStage[\s\S]{0,700}api\(`\/api\/runs\/\$\{selectedRun\}\/tasks\/\$\{id\}`\)/.test(html),
+  'a failed task the transcript never spoke about is flagged from its saved step rows');
 
 // -- minimal fake DOM --------------------------------------------------------
 function element(name, ns) {
@@ -180,10 +191,8 @@ function nodeOf(panel, stage) {
 }
 function editorOf(panel, stage) {
   const node = nodeOf(panel, stage);
-  const boxes = findAll(node, 'wfenabled');
   return { node, ta: findOne(node, 'wfprompt'), save: findOne(node, 'wfsave'),
-           reset: findOne(node, 'wfreset'), err: findOne(node, 'wferr'),
-           box: boxes.length === 1 ? boxes[0] : null };
+           reset: findOne(node, 'wfreset'), err: findOne(node, 'wferr') };
 }
 
 const awaiting = { task_id: 1, status: 'pending' };   // nothing running yet
@@ -326,8 +335,123 @@ function assertClassesNamed(el, ...expected) {
   assert.deepEqual(findAll(panel, 'wfnode').filter((n) => hasClass(n, 'active')), []);
 }
 
+// -- ... the same way when the run was already failed when the page loaded ---
+// Nothing was watched live there: the stage comes from the run's own records,
+// which is what selectRun feeds the canvas before it first renders (its step
+// rows then refine the one the canvas flags, see liveFlagChecks).
+{
+  vm.runInContext('wfStageMemo.clear()', context);
+  context.__steps = [
+    { key: 'planning', text: 'planning…' },
+    { key: '1:implement', text: 'did 1' },
+    { key: '2:implement', text: 'did 2' },
+    { key: '3:implement', text: 'tried 3' },
+    { key: '3:review', text: 'REJECT: …' },
+    { key: '3:fix', text: 'still broken' },
+  ];
+  vm.runInContext('wfNoteTranscript(__steps)', context);
+  const panel = build(workflow, { task_id: 1, status: 'failed' });
+  assert.ok(hasClass(nodeOf(panel, 'implement'), 'failed'),
+    'task 1 is flagged on the stage its transcript ends at');
+  const three = build(workflow, { task_id: 3, status: 'failed' });
+  assert.ok(hasClass(nodeOf(three, 'fix'), 'failed'),
+    'the transcript alone already flags a stage (refined from its step rows next)');
+  assert.deepEqual(findAll(three, 'wfnode').filter((n) => hasClass(n, 'active')), [],
+    'a failure is flagged as a failure, not as the run sitting on a stage');
+  assert.equal(vm.runInContext('wfStageMemo.has("2")', context), true,
+    'the transcript says what every task ran, not only the failed one');
+}
+
+// The half of the flagging that needs an answer from the server runs inside
+// the async block under the editors.
+async function liveFlagChecks() {
+  // -- a failed task is flagged on the stage its own step rows end at ---------
+  // The runner writes a step for every stage it starts, so its last row is the
+  // stage the task was marked with when it failed — the node a live viewer saw
+  // go red — where the transcript only names the last agent that streamed.
+  vm.runInContext('wfStageMemo.clear()', context);
+  vm.runInContext('wfNoteTranscript(__steps)', context);   // says task 3 stopped at 'fix'
+  assert.equal(vm.runInContext('wfStageMemo.get("3")', context), 'fix');
+  context.calls.length = 0;
+  context.apiResult = { task: { task_id: 3, status: 'failed' }, running: false, steps: [
+    { stage: 'implement', ok: true }, { stage: 'test', ok: false },
+    { stage: 'fix', ok: true }, { stage: 'test', ok: false },
+  ] };
+  await vm.runInContext('wfNoteFailedStage({ task_id: 3, status: "failed" })', context);
+  assert.deepEqual(context.calls.map((c) => c.path), ['/api/runs/7/tasks/3'],
+    'one request, for the task the canvas is about to flag');
+  assert.equal(vm.runInContext('wfStageMemo.get("3")', context), 'test',
+    'the stage a failed task stopped on comes from its step rows');
+  const stopped = build(workflow, { task_id: 3, status: 'failed' });
+  assert.ok(hasClass(nodeOf(stopped, 'test'), 'failed'),
+    'the failing stage is the one flagged');
+  assert.ok(!hasClass(nodeOf(stopped, 'fix'), 'failed'),
+    'not merely the last stage that streamed agent output');
+
+  // A task whose agents streamed nothing has no transcript key at all; the same
+  // rows answer for it.
+  vm.runInContext('wfStageMemo.clear()', context);
+  context.calls.length = 0;
+  context.apiResult = { task: { task_id: 9, status: 'failed' }, running: false,
+                        steps: [{ stage: 'implement', ok: true }, { stage: 'test', ok: false }] };
+  await vm.runInContext('wfNoteFailedStage({ task_id: 9, status: "failed" })', context);
+  assert.equal(vm.runInContext('wfStageMemo.get("9")', context), 'test');
+  context.calls.length = 0;
+  context.apiResult = null;
+  const nine = build(workflow, { task_id: 9, status: 'failed' });
+  assert.ok(hasClass(nodeOf(nine, 'test'), 'failed'));
+  assert.equal(context.calls.length, 0, 'the panel itself asks for nothing new');
+
+  // A running run asks for nothing: its task status already names the stage.
+  vm.runInContext('wfStageMemo.clear()', context);
+  context.calls.length = 0;
+  await vm.runInContext('wfNoteFailedStage({ task_id: 5, status: "testing" })', context);
+  assert.equal(context.calls.length, 0, 'no extra request while a task is running');
+
+  // -- the flag follows a task live: the update that fails it is not missed ---
+  // (the same event order the runner emits: a stage status, then 'failed')
+  vm.runInContext('wfStageMemo.clear()', context);
+  vm.runInContext('selectedWorkflow = workflow', context);
+  vm.runInContext('selectedTasks = []; selectedWorkflowTask = null', context);
+  vm.runInContext('wfFollowTask({ id: 6, status: "testing" })', context);
+  const active = findById(detail, 'workflow');
+  assert.ok(hasClass(nodeOf(active, 'test'), 'active'), 'a running task flags its stage');
+
+  vm.runInContext('wfFollowTask({ id: 6, status: "failed", last_error: "tests failed" })', context);
+  assert.equal(findAll(detail, 'workflow').length, 1, 'one panel, not one per event');
+  const drawn = findById(detail, 'workflow');
+  assert.notEqual(drawn, active, 'the event that fails a task redraws the canvas');
+  assert.ok(hasClass(nodeOf(drawn, 'test'), 'failed'),
+    'the redraw flags the stage the task was on, as a failure');
+  assert.ok(!hasClass(nodeOf(drawn, 'test'), 'active'),
+    'the node that was .active is now .failed, not left .active');
+  assert.deepEqual(findAll(drawn, 'wfnode').filter((n) => hasClass(n, 'active')), [],
+    'and nothing stays .active');
+  assert.equal(vm.runInContext('wfStageMemo.get("6")', context), 'test',
+    'the stage it was on when it failed is what the panel has to flag');
+  assert.equal(vm.runInContext('selectedWorkflowTask.status', context), 'failed');
+
+  vm.runInContext('wfFollowTask({ id: 6, status: "failed", last_error: "tests failed" })', context);
+  assert.equal(findById(detail, 'workflow'), drawn,
+    'a task that did not move does not redraw the panel');
+
+  // The poll fallback re-flags the same way (it patches drift, then re-picks).
+  vm.runInContext('selectedTasks = [{ task_id: 6, status: "failed" }]', context);
+  vm.runInContext('wfFlagTask(canvasTask([{ task_id: 6, status: "failed", last_error: "x" }]))',
+    context);
+  assert.equal(findById(detail, 'workflow'), drawn,
+    're-picking the same task in the same status changes nothing');
+  vm.runInContext('wfFlagTask(canvasTask([{ task_id: 6, status: "fixing" }]))', context);
+  const moved = findById(detail, 'workflow');
+  assert.notEqual(moved, drawn,
+    'a task that moved on to the next stage re-flags the canvas');
+  assert.ok(hasClass(nodeOf(moved, 'fix'), 'active'),
+    'and flags the stage it moved to');
+}
+
 // -- per-stage editors: prefilled, and saved one stage at a time -------------
 (async () => {
+  await liveFlagChecks();
   const panel = build(workflow, awaiting);
 
   // The review node carries its own text plus Save / Reset to default.
@@ -338,10 +462,11 @@ function assertClassesNamed(el, ...expected) {
   assert.equal(review.save.disabled, false);
   assert.equal(review.reset.textContent, 'Reset to default');
   assert.equal(review.reset.disabled, false);
-  // Only an optional stage gets a switch (the server refuses 'enabled' elsewhere).
-  assert.equal(review.box.checked, true);
-  assert.equal(review.box.disabled, false);
-  assert.equal(findAll(nodeOf(panel, 'implement'), 'wfenabled').length, 0);
+  // The canvas edits what a stage says, not which stages run: a disabled stage
+  // is drawn .off, and no node carries an enable/disable control.
+  assert.equal(findAll(panel, 'wfenabled').length, 0,
+    'no stage-switch control on any node');
+  assert.equal(findAll(panel, 'wfcheck').length, 0, 'no stage-switch control on any node');
 
   // Stages that send no prompt show a disabled editor and say why.
   for (const stage of ['test', 'pr', 'done']) {
@@ -353,7 +478,8 @@ function assertClassesNamed(el, ...expected) {
     assert.equal(e.reset.disabled, true);
   }
 
-  // Save: PUT with only this stage changed.
+  // Save: PUT with only this stage changed (the canvas edits prompts; turning a
+  // stage on or off is not something this panel offers).
   context.calls.length = 0;
   context.apiResult = { ok: true, workflow: (() => {
     const saved = JSON.parse(JSON.stringify(workflow));
@@ -366,8 +492,8 @@ function assertClassesNamed(el, ...expected) {
   assert.equal(call.path, '/api/runs/7/workflow');
   assert.equal(call.opts.method, 'PUT');
   assert.deepEqual(JSON.parse(call.opts.body),
-    { stages: [{ stage_key: 'review', prompt: 'CUSTOM review {test_output}', enabled: true }] },
-    'only the edited stage is sent, with its prompt and its switch');
+    { stages: [{ stage_key: 'review', prompt: 'CUSTOM review {test_output}' }] },
+    'only the edited stage is sent, with its prompt');
 
   // The panel is rebuilt from the workflow the server answered with.
   const live = findById(detail, 'workflow');
@@ -418,7 +544,6 @@ function assertClassesNamed(el, ...expected) {
     assert.equal(e.save.disabled, true);
     assert.equal(e.reset.disabled, true);
   }
-  assert.equal(editorOf(running, 'review').box.disabled, true);
   // The canvas still tells the story while it cannot be edited.
   assert.ok(hasClass(nodeOf(running, 'test'), 'active'),
     'a running run still flags the stage it is on');

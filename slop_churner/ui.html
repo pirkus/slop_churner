@@ -221,8 +221,6 @@
   .wfnode.failed { border-color: var(--red); box-shadow: 0 0 0 1px var(--red); }
   .wfnode.failed .wflabel { color: var(--red); }
   .wfnode textarea.wfprompt { flex: 1; min-height: 52px; font: 12px/1.45 var(--mono); margin-top: 6px; }
-  .wfnode .wfcheck { color: var(--dim); font-size: 11px; }
-  .wfnode .wfcheck input { width: auto; }
   .wfnode .wfbuttons { display: flex; gap: 6px; margin-top: 6px; }
   .wfnode .wfbuttons button { padding: 4px 10px; font-size: 12px; }
   .wfnode .wfbuttons button.wfsave { background: var(--accent); color: #06121f; }
@@ -441,20 +439,28 @@ async function selectRun(id) {
   // The workflow panel rides along with the run: the graph is worth showing at
   // every status (it is what the run was approved with), and the editors need
   // it live. A missing workflow is no reason to lose the rest of the detail.
-  const [data, wf] = await Promise.all([
+  // The transcript rides along with the run for the same reason the workflow
+  // does: it is what the canvas flags a stage from before anything is rendered
+  // (see wfNoteTranscript), and it is what makes task output survive a reload.
+  const [data, wf, steps] = await Promise.all([
     api("/api/runs/" + id),
     api("/api/runs/" + id + "/workflow").catch(() => null),
+    api("/api/runs/" + id + "/transcript").then((r) => (r && r.steps) || [])
+      .catch(() => []),   // no transcript yet (or server hiccup)
   ]);
   selectedStatus = data.status;
   selectedWorkflow = wf;
-  wfStageMemo.clear();   // task ids repeat across runs; forget the old stages
-  wfNoteStages(data.tasks);
+  selectedTasks = data.tasks || [];
+  // What the canvas flags, seeded from the server before the first render:
+  // the persisted transcript records which stage each task last ran, a failed
+  // task is refined from its own step rows, and the live task statuses say
+  // where a running task sits now. Task ids repeat across runs, so the memo is
+  // emptied first.
+  wfStageMemo.clear();
+  wfNoteTranscript(steps);
+  wfNoteStages(selectedTasks);
+  await wfNoteFailedStage(canvasTask(selectedTasks));
   renderRun(data);
-  // Rebuild from the persisted history (this is what makes the output
-  // survive a page reload), then stream new lines on top.
-  let steps = [];
-  try { steps = (await api("/api/runs/" + id + "/transcript")).steps; }
-  catch { /* no transcript yet (or server hiccup) */ }
   // Task output renders inside its task row; the transcript box only
   // carries run-level (planning) output.
   const topSteps = steps.filter((s) => !/^\d+:/.test(s.key));
@@ -1126,21 +1132,83 @@ const WF_LABEL_T = 0.4;  // along the curve, nearer its source than its target
 const WF_LABEL_OFF = 9;  // px sideways from the curve, to the left of travel
 
 // A failed task is not a stage: the node that stays flagged is the stage it was
-// on when it failed, remembered from the last live status it reported. A page
-// loaded onto an already-failed run has nothing to remember and flags nothing —
-// the run header and the task row carry that failure instead.
+// on when it failed. Which stage that is comes from the server, not from what
+// this page happened to watch, so a run that failed before this page opened
+// flags the same node the live viewer saw fail:
+//   * a running task's status (`testing` → the `test` stage);
+//   * its transcript step keys, `<task_id>:<stage>` — what each agent stage left
+//     in the DB, and all an already-failed run has to say where it stopped.
 const wfStageMemo = new Map();
 let selectedWorkflowTask = null;   // the task whose status the canvas flags
+let selectedTasks = [];            // this run's task rows, patched by SSE/poll
 let wfSaved = null;                // {key, text}: the save the next panel confirms
+
+function wfTaskId(t) {
+  if (t == null) return null;
+  const id = t.task_id != null ? t.task_id : t.id;   // API row vs SSE payload
+  return id != null ? String(id) : null;
+}
 
 function wfNoteStage(t) {
   const stage = WF_STATUS_STAGE[t.status];
-  const id = t.task_id != null ? t.task_id : t.id;   // API row vs SSE payload
-  if (stage && id != null) wfStageMemo.set(String(id), stage);
+  const id = wfTaskId(t);
+  if (stage && id != null) wfStageMemo.set(id, stage);
 }
 
 function wfNoteStages(tasks) {
   for (const t of (tasks || [])) wfNoteStage(t);
+}
+
+// Seed the memo from a run's persisted transcript: every per-task step key is
+// `<task_id>:<stage>`, so the last key a task wrote is the last stage it ran —
+// cheap, since the transcript is fetched for the task output anyway. Agent
+// stages only: a run that stopped at `test` last streamed its agent output at
+// `fix`, which is why wfNoteFailedStage refines the answer for the stage the
+// canvas is about to flag.
+function wfNoteTranscript(steps) {
+  for (const s of (steps || [])) {
+    const m = /^(\d+):(.+)$/.exec(s.key || "");
+    if (m) wfStageMemo.set(m[1], m[2]);
+  }
+}
+
+// The stage a failed task stopped on, from that task's own step rows (`stage`
+// per row — the same rows the task row's cards are built from, and the runner
+// writes one for every stage it starts, so its last row is the stage the task
+// was marked with when it failed: the node a live viewer watched go red). One
+// request, only for the task the canvas is about to flag; the transcript stays
+// the answer when the server has nothing to say.
+async function wfNoteFailedStage(task) {
+  const id = wfTaskId(task);
+  if (id == null || task.status !== "failed") return;
+  try {
+    const r = await api(`/api/runs/${selectedRun}/tasks/${id}`);
+    for (const s of ((r && r.steps) || [])) if (s.stage) wfStageMemo.set(id, s.stage);
+  } catch { /* nothing left to ask the server about */ }
+}
+
+// The event that flips a task to 'failed' is exactly the one the canvas must not
+// miss: 'failed' is not a stage, so re-pick the followed task from the run's
+// tasks (a failure is what canvasTask falls back to) and redraw — otherwise the
+// panel holds the previous stage as .active until the next poll or run_finished.
+function wfFollowTask(task) {
+  const id = wfTaskId(task);
+  const at = selectedTasks.findIndex((t) => wfTaskId(t) === id);
+  if (at >= 0) selectedTasks[at] = task;
+  else if (id != null) selectedTasks.push(task);
+  wfNoteStage(task);
+  wfFlagTask(canvasTask(selectedTasks));
+}
+
+// Redraw the canvas only when the task it flags changed: another task, or the
+// same one in another status (which is what turns .active into .failed).
+function wfFlagTask(task) {
+  const kept = task && selectedWorkflowTask
+    && wfTaskId(task) === wfTaskId(selectedWorkflowTask)
+    && task.status === selectedWorkflowTask.status;
+  if (kept) return;
+  selectedWorkflowTask = task || null;
+  refreshWorkflow();
 }
 
 // The task the canvas follows: the one the runner is on now, else the last one
@@ -1311,22 +1379,6 @@ function wfNode(cell, workflow, activeKey, isFailed, editable) {
   if (!hasPrompt) ta.disabled = true;
   node.appendChild(ta);
 
-  // Only an `optional` stage has a switch to flip (today: the self-review).
-  let box = null;
-  if (s.optional) {
-    const check = document.createElement("label");
-    check.className = "wfcheck";
-    box = document.createElement("input");
-    box.type = "checkbox";
-    box.className = "wfenabled";
-    box.checked = !!s.enabled;
-    box.disabled = !editable;
-    const word = document.createElement("span");
-    esc(word, "run this stage");
-    check.append(box, word);
-    node.appendChild(check);
-  }
-
   const buttons = document.createElement("div");
   buttons.className = "wfbuttons";
   const save = document.createElement("button");
@@ -1352,26 +1404,24 @@ function wfNode(cell, workflow, activeKey, isFailed, editable) {
   }
   node.append(buttons, err, note);
 
-  const editors = { ta, box, save, reset, live: editable && hasPrompt };
+  const editors = { ta, save, reset, live: editable && hasPrompt };
   wfSetEditable(editors, editors.live);
   save.onclick = () => wfSaveStage(s, editors, err);
   reset.onclick = () => wfResetStage(s, editors, err);
   return node;
 }
 
-// Save/Reset (and the optional stage's switch) work only for a stage that has
-// text to edit, only while the run awaits approval, and not mid-request.
+// Save/Reset work only for a stage that has text to edit, only while the run
+// awaits approval, and not mid-request.
 function wfSetEditable(editors, on) {
   editors.save.disabled = !on;
   editors.reset.disabled = !on;
-  if (editors.box) editors.box.disabled = !on;
 }
 
 async function wfSaveStage(stage, editors, errEl) {
   // One entry for one stage: the endpoint takes one entry per stage to change,
   // so saving this node cannot touch any other stage's prompt.
   const edit = { stage_key: stage.stage_key, prompt: editors.ta.value };
-  if (stage.optional && editors.box) edit.enabled = editors.box.checked;
   errEl.textContent = "";
   wfSetEditable(editors, false);
   try {
@@ -1515,7 +1565,7 @@ function workflowPanel(workflow, task) {
 
   const hint = document.createElement("div");
   hint.className = "wfhint";
-  hint.textContent = "Stage order and edges are fixed for now — a stage's instructions (and the optional stage's switch) are what edits change.";
+  hint.textContent = "Stage order and edges are fixed for now — a stage's own instructions are what Save changes.";
   wrap.appendChild(hint);
   wfSaved = null;   // the confirmation was drawn on the node that was edited
   return wrap;
@@ -1633,12 +1683,12 @@ function syncTaskRows(tasks) {
     const row = findTaskRow(t.task_id);
     if (row) updateTaskRow(row, t);
   }
-  // The canvas flags the stage the runner is on, so drifted statuses re-flag it.
-  const active = tasks.find((t) => WF_STATUS_STAGE[t.status]);
-  if (active) {
-    selectedWorkflowTask = active;
-    refreshWorkflow();
-  }
+  // The canvas flags the stage the runner is on, so drifted statuses re-flag it
+  // — including a status that names no stage at all: a task that turned
+  // 'failed' now shows the stage the server says it last ran, as .failed.
+  wfNoteStages(tasks);
+  selectedTasks = tasks;
+  wfFlagTask(canvasTask(tasks));
 }
 
 // Re-attach a still-in-flight task output step to its row after a reload:
@@ -1710,11 +1760,9 @@ function openSSE(id) {
       // streaming block and reset its open state.
       const row = document.querySelector(`.taskrow[data-tid="${data.id}"]`);
       if (row && selectedRun === id) updateTaskRow(row, data);
-      // The canvas flags the stage the runner is on, so it follows the task.
-      if (selectedRun === id && WF_STATUS_STAGE[data.status]) {
-        selectedWorkflowTask = data;
-        refreshWorkflow();
-      }
+      // The canvas flags the stage the runner is on, so it follows the task —
+      // including the update that fails it (see wfFollowTask).
+      if (selectedRun === id) wfFollowTask(data);
     } else if (name === "workflow_updated") {
       // A stage prompt was saved — here or in another tab. Rebuild the panel
       // from the server's copy rather than trusting the local textareas.
