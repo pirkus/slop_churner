@@ -364,4 +364,5 @@ python3 tests/retry_test.py   # offline retry/failure-handling test (dirty base,
 python3 tests/review_db_test.py  # review verdict in the steps DB (event -> DB -> API, migration)
 python3 tests/review_report_test.py  # final-iteration review rejection: reported findings
 python3 tests/store_test.py   # store archive support + schema migrations
+python3 tests/workflow_db_test.py  # per-run stage graph + seeded prompt templates in the DB
 ```
