@@ -4,7 +4,7 @@ import argparse
 import sys
 from pathlib import Path
 
-from . import __version__, engine, gitutil
+from . import __version__, engine, gitutil, workflow
 from .config import Config, ISOLATION_MODES
 from .errors import SlopChurnerError
 from .state import State, Status
@@ -27,6 +27,7 @@ def _cfg(args: argparse.Namespace) -> Config:
         agent_timeout=args.agent_timeout,
         test_timeout=args.test_timeout,
         isolation=getattr(args, "isolation", "none"),
+        thinking=getattr(args, "thinking", workflow.DEFAULT_THINKING),
     )
 
 
@@ -266,6 +267,12 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("request", nargs="?", help="what to build (or edit .slop-churner/PROMPT.md)")
     sp.add_argument("--task", type=int, default=None, help="run only this task id")
     sp.add_argument("--force-plan", action="store_true", help="re-plan even if state exists")
+    sp.add_argument("--thinking", choices=list(workflow.THINKING_LEVELS),
+                    default=workflow.DEFAULT_THINKING,
+                    help="how hard the agent thinks: the default thinking level "
+                         "for every stage of the run (default: low); individual "
+                         "stages can be overridden from the web UI's workflow "
+                         "canvas before approving a plan")
     sp.add_argument("--yes", action="store_true",
                     help="auto-accept the staged changes at the end (no prompt)")
     sp.add_argument("--pr", action="store_true", default=True,
