@@ -200,9 +200,13 @@ Features:
   watching it fail saw. `task_updated` re-flags the canvas even for the update
   that fails a task, which names no stage itself — so the panel answers "where
   is this run?", live or reloaded. Each agent stage carries its own prompt
-  editor on the node it belongs to (**Save**, **Reset to default**), so an edit
-  is saved one stage at a time through `PUT /api/runs/<id>/workflow` and the
-  panel is rebuilt from the workflow the server answers with (and from the
+  editor on the node it belongs to (**Save**, **Reset to default**) and a
+  **thinking** level select built from the payload's `thinking_levels` (the
+  levels *this run's* model supports, opened on the level the stage carries even
+  when that list does not name it), so an edit is saved one stage at a time
+  through `PUT /api/runs/<id>/workflow` as `{stage_key, prompt, thinking}` — or
+  `{stage_key, thinking}` for an agent stage with no prompt — and the panel is
+  rebuilt from the workflow the server answers with (and from the
   `workflow_updated` event). Like the plan itself, the editors are open only
   while the run is `awaiting_approval` and read-only afterwards; stage order and
   edges are drawn, not editable.
@@ -469,19 +473,19 @@ acceptance; they do not affect local task execution.
 - The planner is a single agent call; a critic/refine pass could improve task
   quality.
 - The workflow API edits what a stage says, how hard it thinks and whether the
-  optional stage runs; the canvas edits what a stage says and whether it runs, and
-  offers no level picker yet for the `thinking` the API accepts. Neither edits the
+  optional stage runs; the canvas edits all three — a stage's prompt, its
+  `thinking` level and the optional stage's **enabled** switch. Neither edits the
   graph's *shape*: `edges`, `entry`, `terminal`,
   `add_stage` and `remove_stage` are refused with 400 by
   `PUT /api/runs/<id>/workflow` and `POST /api/runs/<id>/workflow/reset` alike,
   and the canvas offers no control that the API refuses — it draws the nodes and
-  arrows, edits each stage's prompt and carries the optional stage's **enabled**
-  checkbox (on the node and in the plan review area), but nothing adds a stage,
-  reorders them or moves an edge. So turning self-review off is a flag on the
-  stage row, never a deletion from the graph. Every body they do save is the
-  run's own (see the workflow endpoints above); what is not done yet is having
-  the runner send those saved bodies instead of `prompts.DEFAULT_TEMPLATES`, and
-  making the stage set itself editable.
+  arrows, edits each stage's prompt and thinking level and carries the optional
+  stage's **enabled** checkbox (on the node and in the plan review area), but
+  nothing adds a stage, reorders them or moves an edge. So turning self-review
+  off is a flag on the stage row, never a deletion from the graph. Every body
+  they do save is the run's own (see the workflow endpoints above); what is not
+  done yet is having the runner send those saved bodies instead of
+  `prompts.DEFAULT_TEMPLATES`, and making the stage set itself editable.
 
 ## Development
 

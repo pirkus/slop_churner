@@ -179,9 +179,10 @@ def main() -> int:
         # review verdict shown on the step card chip (s.verdict from the DB/event)
         "stageLabel", "s.verdict", '"rejected"',
         # workflow canvas: stage graph, labelled edges, per-stage prompt editors
+        # and a per-stage thinking level built from the payload's thinking_levels
         "workflowPanel", "wfnode", "wfarc", "wfedge", "wfprompt", "wferr",
         "Save", "Reset to default", "/workflow", 'name === "workflow_updated"',
-        "Stage order and edges are fixed",
+        "Stage order and edges are fixed", "wfthinking", "thinking_levels",
         # the stage a task stopped on is read off the run's own records, and the
         # canvas re-flags on every task_updated (see workflow_canvas_test.js)
         "wfNoteTranscript", "wfNoteFailedStage", "wfFollowTask", "wfFlagTask",
