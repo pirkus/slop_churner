@@ -224,6 +224,14 @@
   .wfnode .wfbuttons { display: flex; gap: 6px; margin-top: 6px; }
   .wfnode .wfbuttons button { padding: 4px 10px; font-size: 12px; }
   .wfnode .wfbuttons button.wfsave { background: var(--accent); color: #06121f; }
+  /* An agent stage's thinking level: the level its run_agent call asks pi for
+     (--thinking), saved through the same PUT /workflow the prompt editor uses.
+     The options are the levels *this run's model* answers in thinking_levels. */
+  .wfnode .wfthinkrow { display: flex; align-items: center; gap: 6px; margin-top: 6px; }
+  .wfnode .wfthinkrow label { display: flex; align-items: center; gap: 6px; flex: 1; min-width: 0; }
+  .wfnode .wfthinkword { color: var(--dim); font: 11px var(--mono); }
+  .wfnode select.wfthinking { flex: 1; min-width: 0; font: 11px var(--mono); padding: 3px 4px; }
+  .wfnode select.wfthinking:disabled { opacity: .55; }
   /* An optional stage's switch: the same PUT /workflow the prompt editors use,
      so "does this run self-review?" is a box, not an API call the user has to
      know the shape of. */
@@ -1146,7 +1154,9 @@ function ensureErrorBlock(row, tid, text) {
 // drops one of the stage's required placeholders (400). Stage order and edges
 // are not editable through the API yet, so the canvas draws them and says so —
 // but whether an *optional* stage runs is: a stage the store marks `optional`
-// gets an 'enabled' checkbox on its node, PUTing `{stage_key, enabled}`.
+// gets an 'enabled' checkbox on its node, PUTing `{stage_key, enabled}`. And
+// how hard a stage thinks is editable too: an agent stage gets a level select
+// built from the payload's `thinking_levels`, PUTing `{stage_key, thinking}`.
 
 const WF_STATUS_STAGE = {            // task status -> the stage doing it
   implementing: "implement",
@@ -1163,11 +1173,36 @@ function wfOptionalStages(workflow) {
   return ((((workflow || {}).stages) || []).filter((s) => s && s.optional));
 }
 
+// The only handler that thinks: `run_tests` and `open_pr` run a command and
+// `done` runs nothing, so a level on those is a field the graph keeps for
+// uniformity, not something a stage can be asked for (see workflow's "How hard
+// a stage thinks") — only an agent stage gets a level select on its node.
+const WF_AGENT_HANDLER = "run_agent";
+
+// What a level select offers when the payload names no levels: the ones pi
+// offers every reasoning model — `workflow.THINKING_LEVELS` without `xhigh` and
+// `max`, which only a model that maps them gets. `GET /workflow` answers the
+// levels *this run's model* supports in `thinking_levels`; this is the fallback
+// for a payload that says nothing.
+const WF_THINKING_LEVELS = ["off", "minimal", "low", "medium", "high"];
+
+// What a stage with no level of its own reads as: `workflow.DEFAULT_THINKING`,
+// which is what `workflow.normalize_thinking` answers for a stage whose row
+// predates the thinking column.
+const WF_DEFAULT_THINKING = "low";
+
+function wfThinkingLevels(workflow) {
+  const named = Array.isArray((workflow || {}).thinking_levels)
+    ? (workflow.thinking_levels.map((l) => String(l ?? "").trim()).filter(Boolean))
+    : [];
+  return named.length ? Array.from(new Set(named)) : WF_THINKING_LEVELS.slice();
+}
+
 // The canvas is a grid the SVG arrows are aimed at: node boxes have a fixed
 // size, so an edge can leave the side of a node that faces its target.
 const WF_COLS = 3;       // stages per canvas row before the rows wrap
 const WF_NODE_W = 212;   // px
-const WF_NODE_H = 186;   // px (room for an optional stage's enabled switch)
+const WF_NODE_H = 214;   // px (room for an optional stage's switch and a level select)
 const WF_GAP_X = 66;     // px between two nodes in a row: room for an arrow
 const WF_GAP_Y = 58;     // px between two rows
 const WF_PITCH_X = WF_NODE_W + WF_GAP_X;
@@ -1428,8 +1463,9 @@ function wfNode(cell, workflow, activeKey, isFailed, editable) {
   if (s.optional) node.appendChild(wfToggleRow(s, editable, err, selectedRun).row);
 
   if (off) {
-    // No prompt editor on a stage this run switched off: nothing is sent there,
-    // so there is no text to edit (and the node's .off class already says why).
+    // No prompt editor or level select on a stage this run switched off:
+    // nothing is sent there, so there is no text to edit and no level to ask
+    // for (and the node's .off class already says why).
     if (saved) { note.className = "wfnote saved"; esc(note, saved); }
     else esc(note, "switched off: this stage runs nothing");
     node.append(err, note);
@@ -1440,6 +1476,9 @@ function wfNode(cell, workflow, activeKey, isFailed, editable) {
   // `open_pr` ship an empty body and `done` runs nothing, so their textarea is
   // empty and disabled — the server refuses text for them (400).
   const hasPrompt = String(s.prompt ?? s.default_prompt ?? "") !== "";
+  // Only a stage that runs an agent has a level to ask for: an agent stage that
+  // ships no text still has its own thinking level to save.
+  const hasThinking = s.handler === WF_AGENT_HANDLER;
   const ta = document.createElement("textarea");
   ta.className = "wfprompt";
   ta.value = s.prompt || s.default_prompt || "";
@@ -1448,6 +1487,8 @@ function wfNode(cell, workflow, activeKey, isFailed, editable) {
   ta.placeholder = hasPrompt ? "what this stage tells the agent"
     : isTerminal ? "this stage ends the task" : "this stage runs a command";
   if (!hasPrompt) ta.disabled = true;
+  const thinking = hasThinking ? wfThinkingRow(s, workflow, editable) : null;
+  if (thinking) node.appendChild(thinking.row);
   node.appendChild(ta);
 
   const buttons = document.createElement("div");
@@ -1468,11 +1509,55 @@ function wfNode(cell, workflow, activeKey, isFailed, editable) {
   }
   node.append(buttons, err, note);
 
-  const editors = { ta, save, reset, live: editable && hasPrompt };
+  const editors = { ta, save, reset, thinking: thinking ? thinking.sel : null,
+                    hasPrompt, live: editable && (hasPrompt || hasThinking) };
   wfSetEditable(editors, editors.live);
   save.onclick = () => wfSaveStage(s, editors, err);
   reset.onclick = () => wfResetStage(s, editors, err);
   return node;
+}
+
+// One agent stage's thinking level: a `<select>` of the levels this run's model
+// answers in `thinking_levels`, opened on the level the stage itself carries and
+// wired into the node's Save (see wfSaveStage) — the graph edit that is neither
+// a prompt edit nor a switch. Like the prompt editor it is writable only while
+// the plan is up for review; the server refuses a level for a run past that
+// gate (409) exactly as it refuses a prompt.
+function wfThinkingRow(stage, workflow, editable) {
+  const levels = wfThinkingLevels(workflow);
+  // The node opens on the level the server holds for this stage, so a level this
+  // run's model does not offer (a saved `xhigh`, or one another model maps) stays
+  // selectable as its own option instead of being redrawn as a level the stage
+  // was never set at.
+  const saved = String(stage.thinking ?? "").trim() || WF_DEFAULT_THINKING;
+  const unoffered = levels.includes(saved) ? null : saved;
+
+  const row = document.createElement("div");
+  row.className = "wfthinkrow";
+  row.dataset.stage = stage.stage_key;
+  const label = document.createElement("label");
+  const word = document.createElement("span");
+  word.className = "wfthinkword";
+  esc(word, "thinking");
+  const sel = document.createElement("select");
+  sel.className = "wfthinking";
+  sel.disabled = !editable;            // read-only panel, or a run being executed
+  for (const level of levels) {
+    const opt = document.createElement("option");
+    opt.value = level;
+    esc(opt, level);
+    sel.appendChild(opt);
+  }
+  if (unoffered) {
+    const opt = document.createElement("option");
+    opt.value = unoffered;
+    esc(opt, `${unoffered} (not offered by this run's model)`);
+    sel.appendChild(opt);
+  }
+  sel.value = saved;                   // the option the node opens on
+  label.append(word, sel);
+  row.appendChild(label);
+  return { row, sel };
 }
 
 // One optional stage's switch: a checkbox labelled "enabled", wired to
@@ -1534,17 +1619,27 @@ async function wfToggleStage(stage, box, editable, errEl, runId) {
   }
 }
 
-// Save/Reset work only for a stage that has text to edit, only while the run
-// awaits approval, and not mid-request.
+// Save/Reset work only for a stage that has something to change — text, a
+// thinking level, or both — only while the run awaits approval, and not
+// mid-request.
 function wfSetEditable(editors, on) {
+  // Save hands the server whatever this node can edit; Reset is the prompt's own
+  // button, because a stage that ships no text has no built-in prompt to put
+  // back (`POST /workflow/reset` refuses one).
   editors.save.disabled = !on;
-  editors.reset.disabled = !on;
+  editors.reset.disabled = !on || !editors.hasPrompt;
+  if (editors.thinking) editors.thinking.disabled = !on;
 }
 
 async function wfSaveStage(stage, editors, errEl) {
   // One entry for one stage: the endpoint takes one entry per stage to change,
-  // so saving this node cannot touch any other stage's prompt.
-  const edit = { stage_key: stage.stage_key, prompt: editors.ta.value };
+  // so saving this node cannot touch any other stage's prompt or level. Only the
+  // keys this node can carry: text for a stage that sends a prompt (the server
+  // refuses text for one that sends none), and the level of a stage that runs an
+  // agent — which is all an agent stage with no prompt has to save.
+  const edit = { stage_key: stage.stage_key };
+  if (editors.hasPrompt) edit.prompt = editors.ta.value;
+  if (editors.thinking) edit.thinking = editors.thinking.value;
   errEl.textContent = "";
   wfSetEditable(editors, false);
   try {
@@ -1711,7 +1806,8 @@ function workflowPanel(workflow, task) {
   const hint = document.createElement("div");
   hint.className = "wfhint";
   hint.textContent = "Stage order and edges are fixed for now — Save changes a "
-    + "stage's own instructions, the enabled box whether an optional stage runs.";
+    + "stage's own instructions and how hard it thinks, the enabled box whether "
+    + "an optional stage runs.";
   wrap.appendChild(hint);
   wfSaved = null;   // the confirmation was drawn on the node that was edited
   return wrap;

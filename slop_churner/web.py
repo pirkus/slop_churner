@@ -3,8 +3,8 @@
 Serves a single-page dashboard where you can:
   - create a run from a prompt + tunable parameters,
   - review and edit the proposed plan, then approve or reject it,
-  - read and edit the run's stage graph prompts (and turn the optional stage
-    off) before approving,
+  - read and edit the run's stage graph prompts and thinking levels (and turn
+    the optional stage off) before approving,
   - watch jobs progress live (SSE),
   - browse every step's log (implement/fix, test, pr),
   - cancel a running job or retry a failed task.
@@ -212,7 +212,8 @@ def _isolation_mode(params: dict[str, Any]) -> str:
 
 #: Body keys that would reshape the graph itself. The workflow endpoints —
 #: `PUT /api/runs/{id}/workflow` and `POST /api/runs/{id}/workflow/reset` alike —
-#: edit what a stage *says* (and whether an optional stage runs), not which stages
+#: edit what a stage *says* and how hard it *thinks* (and whether an optional
+#: stage runs), not which stages
 #: exist or in which order they run; a request that asks for the latter is refused
 #: outright rather than half-applied, so nobody loses the half they did get without
 #: noticing the other half was dropped. Checked for both endpoints because a reset
@@ -223,7 +224,33 @@ _GRAPH_EDIT_KEYS: tuple[str, ...] = (
 )
 
 
-def _api_workflow(wf: dict[str, Any]) -> dict[str, Any]:
+def _run_thinking_levels(params: dict[str, Any]) -> list[str]:
+    """The thinking levels this run's model can actually be asked to think at.
+
+    Read off the run's *stored* params — its agent command, its model id — with
+    ``agent.model_thinking_levels``, which answers a model's levels from pi's
+    model catalog. Two cases have nothing for the catalog to answer and name
+    ``agent.DEFAULT_THINKING_LEVELS``: a provider-backed run (its model was picked
+    from the provider's ``/v1/models`` list, which exposes ids only — no
+    ``reasoning`` flag, no ``thinkingLevelMap``, so nothing is known about the
+    selected model beyond its name), and a model the catalog does not list at all.
+
+    Reported beside the graph so a UI can build each stage's level picker out of
+    what this run's model offers rather than out of the whole vocabulary. A
+    ``PUT /api/runs/{id}/workflow`` still accepts any level
+    ``workflow.THINKING_LEVELS`` names — a stage naming a level pi clamps down, or
+    one a different model offers, is the graph the user wrote, not a broken
+    request. Only three params are read here and one derived list is answered:
+    ``provider_api_key`` is never part of anything this reports.
+    """
+    model = params.get("model")
+    if params.get("provider_url") or not isinstance(model, str) or not model.strip():
+        return list(agent.DEFAULT_THINKING_LEVELS)
+    return list(agent.model_thinking_levels(model.strip(), params.get("agent") or "pi"))
+
+
+def _api_workflow(wf: dict[str, Any],
+                  params: dict[str, Any] | None = None) -> dict[str, Any]:
     """``Store.get_workflow`` rows in the shape the workflow endpoints answer with.
 
     The store reports the bodies in their own ``prompts`` map — each one already
@@ -234,6 +261,13 @@ def _api_workflow(wf: dict[str, Any]) -> dict[str, Any]:
     shipped text ``POST /api/runs/{id}/workflow/reset`` puts back. A stage with no
     template at all (``done`` runs nothing) answers ``None`` for both instead of
     being left out, so a UI renders every stage it was handed.
+
+    Every stage row carries its own ``thinking`` level (``Store.get_workflow``
+    reports the column), so it goes out with the rest of the stage; beside the
+    graph, ``thinking_levels`` is what *this run's model* supports (see
+    ``_run_thinking_levels``), built from the run's stored ``params`` when the
+    caller hands them. Levels are the only thing read off those params, so the
+    params themselves — and the provider API key among them — are not reported.
     """
     return {
         "entry": wf["entry"],
@@ -248,6 +282,7 @@ def _api_workflow(wf: dict[str, Any]) -> dict[str, Any]:
             for stage in wf["stages"]
         ],
         "edges": wf["edges"],
+        "thinking_levels": _run_thinking_levels(params or {}),
     }
 
 
@@ -261,6 +296,11 @@ def _workflow_graph(wf: dict[str, Any] | None) -> dict[str, Any] | None:
     rebuilds it with ``from_dict``, so the restating happens here rather than in
     the store or the engine. ``None`` stays ``None``: a run with no stored graph
     gets the default one, exactly as a CLI run does.
+
+    Every field of the stage is carried across, ``thinking`` included: a level
+    ``PUT /api/runs/{id}/workflow`` saved on that run's row is the level
+    ``Stage.from_dict`` rebuilds the stage at, hence the level that stage's agent
+    call is built at (see ``workflow``'s "How hard a stage thinks").
     """
     if wf is None:
         return None
@@ -275,6 +315,7 @@ def _workflow_graph(wf: dict[str, Any] | None) -> dict[str, Any] | None:
                 "template_key": s["template_key"],
                 "optional": bool(s["optional"]),
                 "enabled": bool(s["enabled"]),
+                "thinking": s["thinking"],
             }
             for s in wf["stages"]
         },
@@ -735,11 +776,13 @@ class Handler(BaseHTTPRequestHandler):
         self._json(200, {"ok": True, "plan": plan})
 
     def _get_workflow(self, run_id: int) -> None:
-        """This run's stage graph, plus the prompt text each stage sends.
+        """This run's stage graph, plus the prompt text and thinking level each stage carries.
 
         Readable at *any* status: a running, failed or parked run still has the
         pipeline it was approved with, and showing it is the whole point of
-        storing one per run. Only an unknown run is a 404.
+        storing one per run. Only an unknown run is a 404. Alongside the stages,
+        ``thinking_levels`` names the levels this run's model supports, so the
+        picker a UI builds per stage offers what this run can actually be given.
         """
         if self.ctx.store.get_run(run_id) is None:
             self._json(404, {"error": "no such run"})
@@ -748,7 +791,7 @@ class Handler(BaseHTTPRequestHandler):
         if wf is None:  # a run row with no stage rows (never seeded)
             self._json(404, {"error": f"run {run_id} has no workflow"})
             return
-        self._json(200, _api_workflow(wf))
+        self._json(200, _api_workflow(wf, self._run_params(run_id)))
 
     def _workflow_edit_gate(self, run_id: int) -> dict[str, Any] | None:
         """Status gate + the run's stored workflow for an edit; None when refused.
@@ -773,9 +816,24 @@ class Handler(BaseHTTPRequestHandler):
             return None
         return wf
 
+    def _run_params(self, run_id: int) -> dict[str, Any]:
+        """What the run's own row says about how it runs, minus its provider key.
+
+        The workflow endpoints need three of these params and no more (``agent``,
+        ``model``, ``provider_url``) to answer the levels this run's model
+        supports. Reading them through here keeps the one thing that must never
+        leave the server — ``provider_api_key`` — out of every path that asks,
+        and out of every answer, since only a derived list of level names is ever
+        reported.
+        """
+        row = self.ctx.store.get_run(run_id) or {}
+        params = dict(row.get("params") or {})
+        params.pop("provider_api_key", None)
+        return params
+
     def _workflow_updated(self, run_id: int) -> None:
         """Answer an applied edit with the run's workflow and tell open UIs."""
-        wf = _api_workflow(self.ctx.store.get_workflow(run_id))
+        wf = _api_workflow(self.ctx.store.get_workflow(run_id), self._run_params(run_id))
         self.ctx.hub.publish(run_id, {"name": "workflow_updated", "data": wf})
         self._json(200, {"ok": True, "workflow": wf})
 
@@ -792,15 +850,17 @@ class Handler(BaseHTTPRequestHandler):
             return False
         self._json(400, {"error": f"{', '.join(reshaping)} not supported: stage "
                                  "order/edges are not editable yet (a workflow "
-                                 "request can change a stage's 'prompt' and, for "
-                                 "an optional stage, its 'enabled' switch)"})
+                                 "request can change a stage's 'prompt', its "
+                                 "'thinking' level and, for an optional stage, "
+                                 "its 'enabled' switch)"})
         return True
 
     def _update_workflow(self, run_id: int) -> None:
-        """Edit this run's stage prompts (and the optional stage's switch).
+        """Edit this run's stage prompts, thinking levels and optional switch.
 
-        Body: ``{'stages': [{'stage_key': 'review', 'prompt': '…', 'enabled':
-        true}, …]}`` — one entry per stage to change, in any order. Two things
+        Body: ``{'stages': [{'stage_key': 'review', 'prompt': '…', 'thinking':
+        'high', 'enabled': true}, …]}`` — one entry per stage to change, in any
+        order, and an entry may name any one of the three on its own. Two things
         are checked before anything is stored, so a request whose third stage is
         malformed cannot leave the first two edited:
 
@@ -808,8 +868,14 @@ class Handler(BaseHTTPRequestHandler):
         * each `prompt` must be text carrying that stage's
           `prompts.REQUIRED_PLACEHOLDERS` (the contract `prompts.render_template`
           enforces when the prompt is built — checked here so a run is never
-          approved with a prompt that would blow up mid-flight), and each
-          `enabled` change must name a stage the graph marks `optional`.
+          approved with a prompt that would blow up mid-flight), each `thinking`
+          must be a level `workflow.normalize_thinking` knows (an unknown one is
+          a 400 naming the levels that are), and each `enabled` change must name
+          a stage the graph marks `optional`.
+
+        A level is accepted for *any* stage of the run, not only the stages that
+        run an agent: a stage that runs none carries one so the graph stays
+        uniform, and sends nothing (see `workflow`'s "How hard a stage thinks").
         """
         wf = self._workflow_edit_gate(run_id)
         if wf is None:
@@ -847,7 +913,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(400, {"error": f"stage '{stage_key}' is edited twice"})
                 return
             seen.add(stage_key)
-            extra = sorted(set(item) - {"stage_key", "prompt", "enabled"})
+            extra = sorted(set(item) - {"stage_key", "prompt", "thinking", "enabled"})
             if extra:
                 self._json(400, {"error": f"stage '{stage_key}' carries unsupported "
                                          f"field(s): {', '.join(extra)}"})
@@ -881,6 +947,26 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 edit["prompt"] = text
 
+            if "thinking" in item:
+                level = item["thinking"]
+                if level is not None and not isinstance(level, str):
+                    self._json(400, {"error": f"stage '{stage_key}' 'thinking' must "
+                                             "be a string"})
+                    return
+                # `workflow.normalize_thinking` is the one reader of a level, so a
+                # request writes exactly what the stage row and the rebuilt `Stage`
+                # will read back: blank or null is `workflow.DEFAULT_THINKING`,
+                # case and surrounding spaces do not matter, and a level outside
+                # `workflow.THINKING_LEVELS` is refused here with the message that
+                # names the levels that are allowed. Levels the run's model may not
+                # offer are accepted (see `_run_thinking_levels`): the vocabulary a
+                # graph may name is wider than one model's offerings.
+                try:
+                    edit["thinking"] = workflow.normalize_thinking(level)
+                except SlopChurnerError as exc:
+                    self._json(400, {"error": f"stage '{stage_key}': {exc}"})
+                    return
+
             if "enabled" in item:
                 enabled = item["enabled"]
                 if not isinstance(enabled, bool):
@@ -894,15 +980,18 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 edit["enabled"] = enabled
 
-            if "prompt" not in edit and "enabled" not in edit:
-                self._json(400, {"error": f"stage '{stage_key}' must carry a 'prompt' "
-                                         "or an 'enabled' change"})
+            if "prompt" not in edit and "thinking" not in edit \
+                    and "enabled" not in edit:
+                self._json(400, {"error": f"stage '{stage_key}' must carry a 'prompt', "
+                                         "a 'thinking' level or an 'enabled' change"})
                 return
             edits.append(edit)
 
         for e in edits:
             if "prompt" in e:
                 self.ctx.store.set_stage_prompt(run_id, e["stage_key"], e["prompt"])
+            if "thinking" in e:
+                self.ctx.store.set_stage_thinking(run_id, e["stage_key"], e["thinking"])
             if "enabled" in e:
                 self.ctx.store.set_stage_enabled(run_id, e["stage_key"], e["enabled"])
         self._workflow_updated(run_id)
@@ -917,6 +1006,9 @@ class Handler(BaseHTTPRequestHandler):
         ship an empty body) has no built-in text to go back to. A reset is an edit,
         just to the shipped text instead of the caller's own, so it is refused on
         the same grounds as one.
+
+        Resettable text only: a thinking level is not a prompt, so a level this run
+        edited stays where `PUT /api/runs/{id}/workflow` put it.
         """
         wf = self._workflow_edit_gate(run_id)
         if wf is None:

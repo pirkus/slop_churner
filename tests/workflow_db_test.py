@@ -26,7 +26,10 @@ What is covered:
 * the stored graph round-trips: `load_workflow` answers
   `workflow.default_workflow()` exactly, `Workflow.from_dict(wf.to_dict())`
   equals it, and `get_workflow`'s rows carry the same content
-  `Workflow.to_dict()` does;
+  `Workflow.to_dict()` does — every field `to_dict` carries is a column of the
+  table now, the stage's thinking level included, and a seeded row names the
+  level the graph the seed built carried (`DEFAULT_THINKING` for a run seeded
+  with no opinion);
 * an edited prompt is stored on the editing run's own stage row and survives a
   re-open untouched (the seed did not overwrite it), including as the body
   `prompts.render_template` is handed; the shared template row keeps the shipped
@@ -35,6 +38,14 @@ What is covered:
   `SlopChurnerError` instead of storing a prompt nothing will read;
 * `set_stage_enabled` turns `review` off (rows kept, `enabled = 0`, still
   there on reopen) and refuses to turn off `implement` / `test` / `pr` / `done`;
+* `set_stage_thinking` stores one stage's reasoning level on that run's own row
+  (`workflow_stages.thinking`, `DEFAULT_THINKING` on every stage of a freshly
+  seeded run), reads the level through `workflow.normalize_thinking` (so
+  `' High '` is `'high'` and a blank level is the default), survives reopening,
+  belongs to the one run it was made for, and leaves the stage's prompt alone —
+  while `set_stage_prompt`/`reset_stage_prompt` leave the level alone in turn;
+  an unknown level is refused naming `THINKING_LEVELS`, and an unknown stage is
+  refused naming the run's stages;
 * `seed_run_workflow` re-seeds a run that has no rows of its own and leaves a
   run that has them (and its edits) exactly as they were;
 * `reset_stage_prompt` drops that run's saved body so its stage sends the shipped
@@ -46,8 +57,10 @@ What is covered:
   afterwards and each run's copy is its own to edit (see `_carry_over_template_edits`);
 * a database written before these tables existed gains them, its pre-existing
   runs gain the default graph on the next open, a pre-existing `prompt_templates`
-  table gains the missing columns and keeps its rows (no re-seed), and deleting a
-  run takes its stages and edges with it.
+  table gains the missing columns and keeps its rows (no re-seed), a pre-existing
+  `workflow_stages` table gains the `thinking` column and its existing rows read
+  the default level (no re-seed), and deleting a run takes its stages and edges
+  with it.
 
 Run:  python3 -m pytest -q tests/workflow_db_test.py
       python3 tests/workflow_db_test.py
@@ -65,6 +78,7 @@ from slop_churner import prompts  # noqa: E402
 from slop_churner.errors import SlopChurnerError  # noqa: E402
 from slop_churner.store import Store  # noqa: E402
 from slop_churner.workflow import (  # noqa: E402
+    DEFAULT_THINKING,
     DONE,
     FAIL,
     FIX,
@@ -73,6 +87,7 @@ from slop_churner.workflow import (  # noqa: E402
     PR,
     REVIEW,
     TEST,
+    THINKING_LEVELS,
     Workflow,
     default_workflow,
 )
@@ -142,6 +157,23 @@ def saved_body(store: Store, run_id: int, stage_key: str) -> str | None:
     ).fetchone()["prompt_body"]
 
 
+def saved_thinking(store: Store, run_id: int, stage_key: str) -> str:
+    """What `workflow_stages.thinking` holds for one run's stage.
+
+    Read straight off the column, so a test can tell "this run saved this level"
+    from "some other run's level is being reported here".
+    """
+    return store._conn.execute(
+        "SELECT thinking FROM workflow_stages WHERE run_id = ? AND stage_key = ?",
+        (run_id, stage_key),
+    ).fetchone()["thinking"]
+
+
+def levels(wf: dict) -> dict[str, str]:
+    """``stage_key -> thinking level`` for one `get_workflow` report."""
+    return {s["stage_key"]: s["thinking"] for s in wf["stages"]}
+
+
 def edge_rows(store: Store, run_id: int) -> list[tuple[str, str, str]]:
     """``(source, outcome, target)``, in the order they were seeded."""
     return [
@@ -173,6 +205,15 @@ def expect_error(name: str, fn, *needles: str) -> None:
             check(name, needle in message, message)
         return
     raise AssertionError(f"{name}: the store accepted a request it must refuse")
+
+
+def error_text(fn) -> str:
+    """The message ``fn()`` must raise, for a check on what it does *not* say."""
+    try:
+        fn()
+    except SlopChurnerError as exc:
+        return str(exc)
+    raise AssertionError("the store accepted a request it must refuse")
 
 
 # ---------------------------------------------------------------------------
@@ -244,6 +285,13 @@ def test_create_run_seeds_the_default_workflow(tmp: Path) -> None:
           [s["stage_key"] for s in wf["stages"] if s["optional"]] == [REVIEW],
           [s["stage_key"] for s in wf["stages"]])
     check("every stage starts enabled", all(s["enabled"] for s in wf["stages"]))
+    check("every stage starts at the level the seeded graph carried",
+          levels(wf) == {stage.key: stage.thinking
+                         for stage in expected.stages_in_order()},
+          levels(wf))
+    check("a run seeded with no opinion thinks every stage at the default",
+          levels(wf) == {s["stage_key"]: DEFAULT_THINKING for s in wf["stages"]},
+          levels(wf))
     check("position is the traversal order, entry at 0",
           [s["position"] for s in wf["stages"]] == list(range(6)),
           [s["position"] for s in wf["stages"]])
@@ -274,7 +322,10 @@ def test_get_workflow_round_trips_through_workflow(tmp: Path) -> None:
     `position` and `stage_key` are DB bookkeeping (entry/terminal are properties
     of the graph, not columns), so the check that matters is that the rows
     rebuild the same `Workflow` — stage for stage, edge for edge, in the order
-    `Workflow.to_dict` reports — and that that object survives `from_dict`.
+    `Workflow.to_dict` reports — and that that object survives `from_dict`. Every
+    field `to_dict` carries is a column `workflow_stages` holds now, the stage's
+    thinking level included, so the comparison below is field for field over the
+    whole stage and nothing has to be filtered out to make it pass.
     """
     store = Store(tmp / "round.db")
     rid = new_run(store)
@@ -297,8 +348,27 @@ def test_get_workflow_round_trips_through_workflow(tmp: Path) -> None:
                 for s in wf["stages"]}
     stored = {key: {**{k: v for k, v in stage.items() if k != "key"}, "stage_key": key}
               for key, stage in loaded.to_dict()["stages"].items()}
-    check("get_workflow's stages are to_dict's stages plus position",
-          reported == stored, (reported, stored))
+    # The fields compared below are the table's own columns, and `workflow_stages`
+    # has a column for every field a `Stage` is serialised with (a stage's own
+    # `key` is the row's `stage_key`), so the comparison is field for field over
+    # the whole stage — including `thinking`, which a seeded row names and
+    # `load_workflow` hands back to the stage it rebuilds.
+    columns = {r["name"] for r in store._conn.execute(
+        "PRAGMA table_info(workflow_stages)").fetchall()}
+    row_fields = columns - {"run_id", "prompt_body", "position"}
+    check("a stage row reports exactly the workflow columns its table has",
+          {k for k in reported[REVIEW]} == row_fields,
+          (sorted(reported[REVIEW]), sorted(row_fields)))
+    check("to_dict carries no field a column cannot hold",
+          {k for k in stored[REVIEW]} == row_fields,
+          (sorted(stored[REVIEW]), sorted(row_fields)))
+    check("get_workflow's stages are to_dict's stages plus position, field for field",
+          {key: {k: v for k, v in stage.items() if k in row_fields}
+           for key, stage in stored.items()} == reported, (reported, stored))
+    check("a seeded row names the level its stage had, and the loaded graph keeps it",
+          levels(wf) == {key: stage.thinking for key, stage in loaded.stages.items()}
+          and loaded.to_dict()["stages"][REVIEW]["thinking"] == DEFAULT_THINKING,
+          levels(wf))
     check("get_workflow's positions are stages_in_order's",
           [s["stage_key"] for s in wf["stages"]]
           == [stage.key for stage in loaded.stages_in_order()],
@@ -538,6 +608,210 @@ def test_stage_enabled_takes_only_the_optional_stage_off(tmp: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
+# How hard each stage thinks, stored per run and per stage
+# ---------------------------------------------------------------------------
+
+def test_a_fresh_run_starts_every_stage_at_the_default_level(tmp: Path) -> None:
+    """A seeded run's stage rows each name a level, and it is the graph's own.
+
+    ``workflow_stages.thinking`` is a column of the stage, so what a fresh run
+    reports is what the graph it was seeded from carried — today
+    ``workflow.DEFAULT_THINKING`` for all six stages, because
+    ``_seed_run_workflow`` seeds `default_workflow(self_review=True)`, which is
+    built with no opinion about effort. The level is not a display detail either:
+    ``load_workflow`` hands it back to the ``Stage`` it rebuilds, which is what
+    ``runner`` hands that stage's agent call.
+    """
+    store = Store(tmp / "thinking.db")
+    rid = new_run(store)
+    wf = store.get_workflow(rid)
+
+    check("every stage of a freshly seeded run reports a level",
+          all("thinking" in s for s in wf["stages"]), wf["stages"])
+    check("every stage of a freshly seeded run reports the default level",
+          [s["thinking"] for s in wf["stages"]] == [DEFAULT_THINKING] * 6,
+          levels(wf))
+    check("the levels are the seeded graph's own",
+          levels(wf) == {stage.key: stage.thinking
+                         for stage in default_workflow().stages_in_order()},
+          levels(wf))
+    check("the level is stored on the stage row, not derived on read",
+          [saved_thinking(store, rid, key) for key in (IMPLEMENT, TEST, REVIEW,
+                                                       FIX, PR, DONE)]
+          == [DEFAULT_THINKING] * 6,
+          {key: saved_thinking(store, rid, key) for key in store.stage_keys(rid)})
+    check("the loaded graph thinks where its rows say to",
+          {stage.thinking for stage in store.load_workflow(rid).stages_in_order()}
+          == {DEFAULT_THINKING}, levels(wf))
+
+    store.close()
+    store = Store(tmp / "thinking.db")
+    check("reopening still reports the default level on every stage",
+          [s["thinking"] for s in store.get_workflow(rid)["stages"]]
+          == [DEFAULT_THINKING] * 6, levels(store.get_workflow(rid)))
+    store.close()
+
+
+def test_thinking_level_is_the_run_s_own_and_survives_reopening(tmp: Path) -> None:
+    """`set_stage_thinking` edits one stage of one run, and keeps that edit.
+
+    The level belongs on the stage so a pipeline can ask its steps for different
+    effort; it belongs on *this run's* row so one run's picky fixer is nobody
+    else's pipeline. Both halves are checked here, plus the point of storing it at
+    all: the level read back after a restart is the level the rebuilt graph runs
+    with.
+    """
+    store = Store(tmp / "thinking-edit.db")
+    before = new_run(store)  # a run that was parked before the edit happened
+    rid = new_run(store)
+
+    updated = store.set_stage_thinking(rid, FIX, "high")
+    check("set_stage_thinking returns the updated workflow",
+          updated == store.get_workflow(rid), (updated["stages"], levels(updated)))
+    check("the edited stage reports the new level", levels(updated)[FIX] == "high",
+          levels(updated))
+    check("no other stage of that run moved",
+          {key: level for key, level in levels(updated).items() if key != FIX}
+          == {key: DEFAULT_THINKING for key in levels(updated) if key != FIX},
+          levels(updated))
+    check("the level is saved on this run's own stage row",
+          saved_thinking(store, rid, FIX) == "high", saved_thinking(store, rid, FIX))
+    check("the run that only existed before the edit keeps its own levels",
+          all(level == DEFAULT_THINKING
+              for level in levels(store.get_workflow(before)).values()),
+          levels(store.get_workflow(before)))
+    check("the loaded graph runs the stage at the stored level",
+          store.load_workflow(rid).stage(FIX).thinking == "high"
+          and store.load_workflow(rid).stage(TEST).thinking == DEFAULT_THINKING
+          and store.load_workflow(rid).validate() is None,
+          {key: stage.thinking for key, stage in store.load_workflow(rid).stages.items()})
+    check("a level edit touches no prompt of this run",
+          store.get_workflow(rid)["prompts"] == store.get_workflow(before)["prompts"]
+          and saved_body(store, rid, FIX) is None,
+          sorted(store.get_workflow(rid)["prompts"]))
+
+    store.close()
+    store = Store(tmp / "thinking-edit.db")
+    check("the level survives reopening", levels(store.get_workflow(rid))[FIX] == "high",
+          levels(store.get_workflow(rid)))
+    check("the reopened seed did not re-write the stage rows",
+          len(stage_rows(store, rid)) == 6 and len(edge_rows(store, rid)) == 8,
+          stage_rows(store, rid))
+    check("the reopened graph still runs the stage at the stored level",
+          store.load_workflow(rid) != default_workflow()
+          and store.load_workflow(rid).stage(FIX).thinking == "high"
+          and store.load_workflow(rid).validate() is None,
+          store.load_workflow(rid).to_dict()["stages"][FIX])
+    check("reopening leaves the other run on the default",
+          all(level == DEFAULT_THINKING
+              for level in levels(store.get_workflow(before)).values()),
+          levels(store.get_workflow(before)))
+
+    # Two runs of one database keep their own levels, in both directions.
+    store.set_stage_thinking(before, FIX, "max")
+    check("a second run's level is its own",
+          levels(store.get_workflow(before))[FIX] == "max"
+          and levels(store.get_workflow(rid))[FIX] == "high",
+          {r: levels(store.get_workflow(r))[FIX] for r in (before, rid)})
+    store.set_stage_thinking(rid, FIX, "minimal")
+    check("editing one run cannot move the other's stage",
+          levels(store.get_workflow(before))[FIX] == "max"
+          and levels(store.get_workflow(rid))[FIX] == "minimal",
+          {r: levels(store.get_workflow(r))[FIX] for r in (before, rid)})
+    later = new_run(store)
+    check("a run created after the edits starts on the default",
+          all(level == DEFAULT_THINKING
+              for level in levels(store.get_workflow(later)).values()),
+          levels(store.get_workflow(later)))
+
+    # normalize_thinking is the reader, so a level written sloppily is the same
+    # level, and a level of "no opinion" is the default rather than an error.
+    check("a level given padded and mixed-case is stored normalized",
+          levels(store.set_stage_thinking(rid, REVIEW, "  High "))[REVIEW] == "high"
+          and saved_thinking(store, rid, REVIEW) == "high",
+          saved_thinking(store, rid, REVIEW))
+    check("a blank level means the default level",
+          levels(store.set_stage_thinking(rid, REVIEW, ""))[REVIEW] == DEFAULT_THINKING
+          and levels(store.set_stage_thinking(rid, REVIEW, None))[REVIEW] == DEFAULT_THINKING,
+          saved_thinking(store, rid, REVIEW))
+    check("a stage that runs no agent carries a level too (and sends nothing)",
+          levels(store.set_stage_thinking(rid, DONE, "off"))[DONE] == "off"
+          and levels(store.set_stage_thinking(rid, TEST, "off"))[TEST] == "off",
+          levels(store.get_workflow(rid)))
+    check("a run whose stages name different levels is still a valid graph",
+          store.load_workflow(rid).validate() is None, store.load_workflow(rid))
+
+    # The two editors stay in their own column: a prompt edit is prompt-only and a
+    # level edit is level-only.
+    levels_before = levels(store.get_workflow(rid))
+    store.set_stage_prompt(rid, REVIEW, CUSTOM_REVIEW)
+    check("a prompt edit leaves every stage's level where it was",
+          levels(store.get_workflow(rid)) == levels_before,
+          (levels_before, levels(store.get_workflow(rid))))
+    store.set_stage_thinking(rid, REVIEW, "xhigh")
+    check("a level edit leaves the prompt this run saved alone",
+          store.stage_prompt(rid, REVIEW) == CUSTOM_REVIEW
+          and saved_body(store, rid, REVIEW) == CUSTOM_REVIEW,
+          store.stage_prompt(rid, REVIEW)[:60])
+    check("and leaves every other stage's prompt alone",
+          {key: body for key, body in store.get_workflow(rid)["prompts"].items()
+           if key != REVIEW}
+          == {key: prompts.DEFAULT_TEMPLATES[key] for key in BUILTIN_KEYS - {REVIEW}},
+          sorted(store.get_workflow(rid)["prompts"]))
+    restored = store.reset_stage_prompt(rid, REVIEW)
+    check("a prompt reset restores the shipped body and keeps the level",
+          restored["prompts"][REVIEW] == prompts.DEFAULT_TEMPLATES[REVIEW]
+          and levels(restored)[REVIEW] == "xhigh"
+          and saved_thinking(store, rid, REVIEW) == "xhigh",
+          (restored["prompts"][REVIEW][:40], levels(restored)))
+    store.close()
+
+
+def test_thinking_edits_reject_an_unknown_level_or_stage(tmp: Path) -> None:
+    store = Store(tmp / "thinking-bad.db")
+    rid = new_run(store)
+
+    expect_error("set_stage_thinking refuses a level pi would not accept",
+                 lambda: store.set_stage_thinking(rid, REVIEW, "whenever"), "whenever")
+    expect_error("the refusal names the levels that are allowed",
+                 lambda: store.set_stage_thinking(rid, REVIEW, "whenever"),
+                 ", ".join(THINKING_LEVELS))
+    expect_error("the refusal names the level a blank one stands for",
+                 lambda: store.set_stage_thinking(rid, REVIEW, "whenever"),
+                 DEFAULT_THINKING)
+    for bad in ("yes", "extra-high", "9", "HIGHISH"):
+        expect_error(f"'{bad}' is not a level either",
+                     lambda bad=bad: store.set_stage_thinking(rid, REVIEW, bad),
+                     bad.casefold())
+    check("a refused level stored nothing",
+          all(level == DEFAULT_THINKING
+              for level in levels(store.get_workflow(rid)).values()),
+          levels(store.get_workflow(rid)))
+
+    expect_error("set_stage_thinking refuses a stage the run does not have",
+                 lambda: store.set_stage_thinking(rid, "lint", "high"), "lint")
+    expect_error("the refusal names the stages the run does have",
+                 lambda: store.set_stage_thinking(rid, "lint", "high"), IMPLEMENT, REVIEW)
+    expect_error("set_stage_thinking refuses a run that does not exist",
+                 lambda: store.set_stage_thinking(999, REVIEW, "high"), "999")
+    check("the stage is checked before the level is read",
+          "lint" in error_text(lambda: store.set_stage_thinking(rid, "lint", "whenever")))
+    check("so a broken request reports the stage, not the level it never got to",
+          "whenever" not in error_text(
+              lambda: store.set_stage_thinking(rid, "lint", "whenever")))
+    check("nothing was stored by any of the refusals",
+          all(saved_thinking(store, rid, key) == DEFAULT_THINKING
+              for key in store.stage_keys(rid)),
+          {key: saved_thinking(store, rid, key) for key in store.stage_keys(rid)})
+    check("no level refusal touched a prompt either",
+          all(saved_body(store, rid, key) is None for key in store.stage_keys(rid))
+          and store.get_workflow(rid)["prompts"]
+          == {key: prompts.DEFAULT_TEMPLATES[key] for key in BUILTIN_KEYS},
+          {key: saved_body(store, rid, key) for key in store.stage_keys(rid)})
+    store.close()
+
+
+# ---------------------------------------------------------------------------
 # The public seed: a run that has no rows of its own gets today's pipeline
 # ---------------------------------------------------------------------------
 
@@ -770,11 +1044,163 @@ def test_old_template_table_gains_its_columns_and_keeps_its_rows(tmp: Path) -> N
     check("a fresh workflow_stages table has every column",
           {r[1] for r in fresh._conn.execute("PRAGMA table_info(workflow_stages)")}
           == {"run_id", "stage_key", "label", "handler", "template_key", "optional",
-              "enabled", "position", "prompt_body"})
+              "enabled", "position", "prompt_body", "thinking"})
+    thinking_col = {r["name"]: r for r in fresh._conn.execute(
+        "PRAGMA table_info(workflow_stages)").fetchall()}["thinking"]
+    check("a fresh thinking column is NOT NULL and defaults to the default level",
+          thinking_col["notnull"] == 1 and thinking_col["dflt_value"] == "'low'",
+          tuple(thinking_col))
     check("a fresh workflow_edges table has every column",
           {r[1] for r in fresh._conn.execute("PRAGMA table_info(workflow_edges)")}
           == {"run_id", "source", "outcome", "target"})
     fresh.close()
+
+
+def make_pre_thinking_db(path: Path) -> tuple[int, int]:
+    """A database as the build before `workflow_stages.thinking` wrote it.
+
+    Every table exactly as that build created it — including a `workflow_stages`
+    with every column of its own *but* the level one — and two runs that were
+    seeded with today's graph, so the migration has rows to give the column to
+    rather than a run to re-seed. Returns the two run ids (inserted with explicit
+    ids so the test can name them).
+    """
+    conn = sqlite3.connect(str(path))
+    conn.executescript("""
+    CREATE TABLE runs (
+        id          INTEGER PRIMARY KEY AUTOINCREMENT,
+        repo        TEXT NOT NULL,
+        prompt      TEXT NOT NULL,
+        params      TEXT NOT NULL DEFAULT '{}',
+        plan_test_cmd TEXT,
+        archived    INTEGER NOT NULL DEFAULT 0,
+        status      TEXT NOT NULL DEFAULT 'queued',
+        error       TEXT,
+        pr_url      TEXT,
+        created_at  TEXT NOT NULL,
+        updated_at  TEXT NOT NULL,
+        finished_at TEXT
+    );
+    CREATE TABLE prompt_templates (
+        key        TEXT PRIMARY KEY,
+        label      TEXT NOT NULL,
+        body       TEXT NOT NULL,
+        is_builtin INTEGER NOT NULL DEFAULT 1,
+        updated_at TEXT NOT NULL
+    );
+    CREATE TABLE workflow_stages (
+        run_id       INTEGER NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+        stage_key    TEXT NOT NULL,
+        label        TEXT NOT NULL,
+        handler      TEXT NOT NULL DEFAULT '',
+        template_key TEXT,
+        optional     INTEGER NOT NULL DEFAULT 0,
+        enabled      INTEGER NOT NULL DEFAULT 1,
+        position     INTEGER NOT NULL DEFAULT 0,
+        prompt_body  TEXT,
+        PRIMARY KEY (run_id, stage_key)
+    );
+    CREATE TABLE workflow_edges (
+        run_id  INTEGER NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+        source  TEXT NOT NULL,
+        outcome TEXT NOT NULL,
+        target  TEXT NOT NULL,
+        PRIMARY KEY (run_id, source, outcome)
+    );
+    INSERT INTO runs (id, repo, prompt, params, created_at, updated_at)
+    VALUES (1, 'repo', 'old run one', '{}', 't', 't');
+    INSERT INTO runs (id, repo, prompt, params, created_at, updated_at)
+    VALUES (2, 'repo', 'old run two', '{}', 't', 't');
+    """)
+
+    wf = default_workflow(self_review=True)
+    conn.executemany(
+        "INSERT INTO prompt_templates (key, label, body, is_builtin, updated_at) "
+        "VALUES (?, ?, ?, 1, 't')",
+        [(key, wf.stage(key).label, body)
+         for key, body in prompts.DEFAULT_TEMPLATES.items()],
+    )
+    for run_id in (1, 2):
+        conn.executemany(
+            "INSERT INTO workflow_stages (run_id, stage_key, label, handler, "
+            "template_key, optional, enabled, position) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            [(run_id, stage.key, stage.label, stage.handler, stage.template_key,
+              int(stage.optional), int(stage.enabled), position)
+             for position, stage in enumerate(wf.stages_in_order())],
+        )
+        conn.executemany(
+            "INSERT INTO workflow_edges (run_id, source, outcome, target) "
+            "VALUES (?, ?, ?, ?)",
+            [(run_id, edge.source, edge.outcome, edge.target) for edge in wf.edges],
+        )
+    conn.commit()
+    conn.close()
+    return 1, 2
+
+
+def test_old_stage_rows_gain_the_thinking_column_and_read_low(tmp: Path) -> None:
+    """A stage row written before levels were stored reads as the default.
+
+    `CREATE TABLE IF NOT EXISTS` leaves an old `workflow_stages` untouched, so the
+    column has to be added the way every other column this store grew was added —
+    and a table full of run history cannot be re-seeded to get it, because these
+    rows (and any edit they hold) *are* that history. What every existing row must
+    then report is the level every stage of the graph that build seeded asked for.
+    """
+    db = tmp / "pre-thinking.db"
+    a, b = make_pre_thinking_db(db)
+    store = Store(db)
+
+    cols = {r["name"]: r for r in store._conn.execute(
+        "PRAGMA table_info(workflow_stages)").fetchall()}
+    check("an old stage table gains the thinking column", "thinking" in cols,
+          sorted(cols))
+    check("the column the migration adds is NOT NULL and defaults to the default level",
+          cols["thinking"]["notnull"] == 1 and cols["thinking"]["dflt_value"] == "'low'",
+          tuple(cols["thinking"]))
+    check("the migration fills every row that was already there",
+          [r["thinking"] for r in store._conn.execute(
+              "SELECT thinking FROM workflow_stages")] == [DEFAULT_THINKING] * 12,
+          [r["thinking"] for r in store._conn.execute("SELECT thinking FROM workflow_stages")])
+
+    for run_id in (a, b):
+        wf = store.get_workflow(run_id)
+        check(f"pre-existing run {run_id} reports the default level on every stage",
+              [s["thinking"] for s in wf["stages"]] == [DEFAULT_THINKING] * 6,
+              levels(wf))
+        check(f"pre-existing run {run_id} keeps the graph its rows hold",
+              store.load_workflow(run_id) == default_workflow()
+              and store.load_workflow(run_id).validate() is None, levels(wf))
+        check(f"pre-existing run {run_id} is not re-seeded to gain its levels",
+              len(stage_rows(store, run_id)) == 6 and len(edge_rows(store, run_id)) == 8,
+              stage_rows(store, run_id))
+        check(f"pre-existing run {run_id} keeps the prompts its rows fall back to",
+              set(wf["prompts"]) == BUILTIN_KEYS, sorted(wf["prompts"]))
+
+    check("a migrated stage row is editable like any other",
+          levels(store.set_stage_thinking(a, FIX, "high"))[FIX] == "high"
+          and saved_thinking(store, a, FIX) == "high", saved_thinking(store, a, FIX))
+    check("and editing one migrated run leaves the other's default alone",
+          levels(store.get_workflow(b))[FIX] == DEFAULT_THINKING,
+          {r: levels(store.get_workflow(r))[FIX] for r in (a, b)})
+    later = new_run(store)
+    check("a new run on the migrated db seeds its own levels from the graph",
+          all(level == DEFAULT_THINKING
+              for level in levels(store.get_workflow(later)).values())
+          and saved_thinking(store, later, FIX) == DEFAULT_THINKING,
+          levels(store.get_workflow(later)))
+    store.close()
+
+    store = Store(db)
+    check("reopening does not add the column twice or reset a stored level",
+          levels(store.get_workflow(a))[FIX] == "high"
+          and len(stage_rows(store, a)) == 6,
+          levels(store.get_workflow(a)))
+    check("reopening leaves the untouched run on the default",
+          all(level == DEFAULT_THINKING
+              for level in levels(store.get_workflow(b)).values()),
+          levels(store.get_workflow(b)))
+    store.close()
 
 
 # ---------------------------------------------------------------------------
@@ -870,9 +1296,13 @@ def main() -> int:
         test_a_run_reset_leaves_other_runs_edits_alone,
         test_prompt_edits_reject_stages_the_run_does_not_have,
         test_stage_enabled_takes_only_the_optional_stage_off,
+        test_a_fresh_run_starts_every_stage_at_the_default_level,
+        test_thinking_level_is_the_run_s_own_and_survives_reopening,
+        test_thinking_edits_reject_an_unknown_level_or_stage,
         test_seed_run_workflow_fills_a_run_that_has_none,
         test_old_db_gains_the_workflow_tables_and_its_runs_get_seeded,
         test_old_template_table_gains_its_columns_and_keeps_its_rows,
+        test_old_stage_rows_gain_the_thinking_column_and_read_low,
         test_an_old_shared_template_edit_is_copied_onto_the_runs_that_sent_it,
     ):
         with tempfile.TemporaryDirectory(prefix="slop-churner-workflow-db-") as d:

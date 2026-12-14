@@ -25,6 +25,18 @@ assert.ok(/api\(`\/api\/runs\/\$\{selectedRun\}\/workflow`/.test(source)
 assert.ok(/function wfToggleRow\(stage, editable, errEl, runId\)/.test(source)
   && /JSON\.stringify\(\{ stages: \[\{ stage_key: stage\.stage_key, enabled: wanted \}\] \}\)/.test(source),
   'an optional stage must carry an enabled switch PUTing {stage_key, enabled}');
+// How hard a stage thinks is the other half of the same PUT: `thinking` on the
+// stage entry (web._update_workflow -> Store.set_stage_thinking), offered as the
+// levels the payload names in `thinking_levels`.
+assert.ok(/function wfThinkingRow\(stage, workflow, editable\)/.test(source)
+  && /sel\.className = "wfthinking"/.test(source)
+  && /s\.handler === WF_AGENT_HANDLER/.test(source),
+  'a run_agent stage must carry a thinking select on its node');
+assert.ok(/workflow\.thinking_levels/.test(source) && /WF_THINKING_LEVELS/.test(source),
+  'the level select is built from the payload thinking_levels, falling back to a fixed list');
+assert.ok(/if \(editors\.hasPrompt\) edit\.prompt = editors\.ta\.value/.test(source)
+  && /if \(editors\.thinking\) edit\.thinking = editors\.thinking\.value/.test(source),
+  'a stage save PUTs {stage_key, prompt, thinking}, or just {stage_key, thinking} for an agent stage with no prompt');
 
 // -- the styling the panel's classes are the hook for ------------------------
 for (const [needle, why] of [
@@ -34,6 +46,8 @@ for (const [needle, why] of [
   ['.wfnode.terminal {', 'a distinct style for the terminal stage'],
   ['textarea.wfprompt', 'the per-stage prompt editor'],
   ['.wfnode .wfbuttons', 'the Save / Reset to default row'],
+  ['.wfnode select.wfthinking {', 'the per-stage thinking level select'],
+  ['.wfnode .wfthinkrow {', 'the row a level select sits on'],
   ['.wftoggle {', 'the enabled switch an optional stage carries'],
   ['.wferr {', 'the line a 400/409 is shown on'],
   ['.wfhint {', 'the "stage order and edges are fixed" hint'],
@@ -168,25 +182,30 @@ function assertClasses(el, ...extra) {
 }
 
 // -- the workflow the API hands the panel (`GET /api/runs/<id>/workflow`) ----
+// Every stage row carries the `thinking` level the API reports for it, and the
+// payload names the levels *this run's model* supports in `thinking_levels` —
+// deliberately narrower than the fallback list the page uses when no levels are
+// named, so "which list is on the node" is a thing a test can tell apart.
 const REVIEW_PROMPT = 'Review {title} ({task_id}) against {base}; tests:\n{test_output}';
 const workflow = {
   entry: 'implement',
   terminal: 'done',
+  thinking_levels: ['off', 'low', 'medium', 'high', 'xhigh'],
   stages: [
     { stage_key: 'implement', label: 'Implement', handler: 'run_agent', template_key: 'implement',
-      optional: false, enabled: true, position: 0,
+      optional: false, enabled: true, thinking: 'medium', position: 0,
       prompt: 'Build {title} ({task_id}): {description}', default_prompt: 'Build {title} ({task_id}): {description}' },
     { stage_key: 'test', label: 'Tests', handler: 'run_tests', template_key: null,
-      optional: false, enabled: true, position: 1, prompt: '', default_prompt: '' },
+      optional: false, enabled: true, thinking: 'low', position: 1, prompt: '', default_prompt: '' },
     { stage_key: 'review', label: 'Self-review', handler: 'run_agent', template_key: 'review',
-      optional: true, enabled: true, position: 2, prompt: REVIEW_PROMPT, default_prompt: REVIEW_PROMPT },
+      optional: true, enabled: true, thinking: 'high', position: 2, prompt: REVIEW_PROMPT, default_prompt: REVIEW_PROMPT },
     { stage_key: 'fix', label: 'Fix', handler: 'run_agent', template_key: 'fix',
-      optional: false, enabled: true, position: 3,
+      optional: false, enabled: true, thinking: 'low', position: 3,
       prompt: 'Repair {title} at {stage} (iteration {iteration}): {error}', default_prompt: 'Repair {title} at {stage} (iteration {iteration}): {error}' },
     { stage_key: 'pr', label: 'PR merge', handler: 'open_pr', template_key: null,
-      optional: false, enabled: true, position: 4, prompt: '', default_prompt: '' },
+      optional: false, enabled: true, thinking: 'low', position: 4, prompt: '', default_prompt: '' },
     { stage_key: 'done', label: 'Done', handler: '', template_key: null,
-      optional: false, enabled: true, position: 5, prompt: null, default_prompt: null },
+      optional: false, enabled: true, thinking: 'low', position: 5, prompt: null, default_prompt: null },
   ],
   edges: [
     { source: 'implement', outcome: 'pass', target: 'test' },
@@ -244,6 +263,15 @@ function editorOf(panel, stage) {
   const node = nodeOf(panel, stage);
   return { node, ta: findOne(node, 'wfprompt'), save: findOne(node, 'wfsave'),
            reset: findOne(node, 'wfreset'), err: findOne(node, 'wferr') };
+}
+// A node's level select, or null: only an agent stage that still runs has one.
+function thinkingOf(node) {
+  const hits = findAll(node, 'wfthinking');
+  assert.ok(hits.length <= 1, `${node.dataset.stage} carries more than one level select`);
+  return hits[0] || null;
+}
+function optionsOf(sel) {
+  return (sel.children || []).filter((c) => c.name === 'option');
 }
 
 const awaiting = { task_id: 1, status: 'pending' };   // nothing running yet
@@ -379,6 +407,8 @@ function assertClassesNamed(el, ...expected) {
   assert.equal(findAll(offReview, 'wfbuttons').length, 0, '...and its Save / Reset row');
   assert.equal(findOne(offReview, 'wfcheck').checked, false,
     'the off stage still carries its switch, unchecked');
+  assert.equal(findAll(offReview, 'wfthinking').length, 0,
+    'a switched-off stage drops its level select too: nothing runs to ask for a level');
   assert.ok(findOne(offReview, 'wfnote').textContent.includes('switched off'),
     'the node says the stage runs nothing');
 }
@@ -508,6 +538,69 @@ async function liveFlagChecks() {
     'and flags the stage it moved to');
 }
 
+// -- a thinking level select on every stage that runs an agent --------------
+{
+  const panel = build(workflow, awaiting);
+  assert.deepEqual(findAll(panel, 'wfnode').filter((n) => thinkingOf(n)).map((n) => n.dataset.stage),
+    ['implement', 'review', 'fix'],
+    'one level select per run_agent stage, in stage order');
+  for (const [stage, runs] of [['test', 'a command'], ['pr', 'a command'], ['done', 'nothing']]) {
+    assert.equal(thinkingOf(nodeOf(panel, stage)), null,
+      `'${stage}' runs ${runs}, so its node carries no level to pick`);
+  }
+  const implement = thinkingOf(nodeOf(panel, 'implement'));
+  const reviewSel = thinkingOf(nodeOf(panel, 'review'));
+  assert.equal(findOne(nodeOf(panel, 'implement'), 'wfthinkword').textContent, 'thinking',
+    'the select says what it is picking');
+
+  // The options are the levels *this run's model* answers in `thinking_levels` —
+  // here deliberately narrower than the page's fallback list, so a node drawing
+  // the payload's list instead of its own guess is something the test can see.
+  assert.deepEqual(optionsOf(implement).map((o) => o.value), workflow.thinking_levels,
+    'the options are the payload thinking_levels, in the order the server named them');
+  assert.deepEqual(optionsOf(reviewSel).map((o) => o.value), workflow.thinking_levels,
+    'every agent stage is offered the same levels');
+  assert.ok(!optionsOf(implement).some((o) => o.value === 'minimal'),
+    'the fallback list is not what this node offers: the payload named the levels');
+
+  // What each select is opened on is that stage's own saved level.
+  assert.equal(implement.value, 'medium', 'implement thinks at the level its stage carries');
+  assert.equal(reviewSel.value, 'high', 'review at its own');
+  assert.equal(thinkingOf(nodeOf(panel, 'fix')).value, 'low', 'fix at its own');
+
+  // A level the run's model does not offer is still the level the stage has, so
+  // it stays an option and stays selected rather than being redrawn as another.
+  const odd = JSON.parse(JSON.stringify(workflow));
+  odd.stages[0].thinking = 'max';
+  const oddSel = thinkingOf(nodeOf(build(odd, awaiting), 'implement'));
+  assert.deepEqual(optionsOf(oddSel).map((o) => o.value), [...workflow.thinking_levels, 'max'],
+    'the offered levels keep their place and the unoffered one joins them');
+  assert.equal(oddSel.value, 'max', 'the node still opens on the level the server holds');
+  assert.match(optionsOf(oddSel).find((o) => o.value === 'max').textContent, /not offered/,
+    'and it says this run\'s model is not the one that offers it');
+
+  // No `thinking_levels` in the payload: the levels pi offers every model.
+  const bare = JSON.parse(JSON.stringify(workflow));
+  delete bare.thinking_levels;
+  const bareSel = thinkingOf(nodeOf(build(bare, awaiting), 'implement'));
+  assert.deepEqual(optionsOf(bareSel).map((o) => o.value),
+    ['off', 'minimal', 'low', 'medium', 'high'],
+    'a payload that names no levels gets the fallback list');
+  assert.equal(bareSel.value, 'medium', 'and the stage is still opened on its own level');
+
+  // A stage whose row predates the thinking column reads as workflow.DEFAULT_THINKING,
+  // and keeps that level selectable even when this run's model names a narrower set.
+  const legacy = JSON.parse(JSON.stringify(workflow));
+  delete legacy.stages[3].thinking;
+  assert.equal(thinkingOf(nodeOf(build(legacy, awaiting), 'fix')).value, 'low',
+    'a stage with no level of its own opens on the one a missing level reads as');
+  legacy.thinking_levels = ['off'];
+  const narrowSel = thinkingOf(nodeOf(build(legacy, awaiting), 'fix'));
+  assert.deepEqual(optionsOf(narrowSel).map((o) => o.value), ['off', 'low'],
+    'that level is not dropped when the run\'s model does not offer it');
+  assert.equal(narrowSel.value, 'low');
+}
+
 // -- per-stage editors: prefilled, and saved one stage at a time -------------
 (async () => {
   await liveFlagChecks();
@@ -515,12 +608,15 @@ async function liveFlagChecks() {
 
   // The review node carries its own text plus Save / Reset to default.
   const review = editorOf(panel, 'review');
+  const reviewThinking = thinkingOf(review.node);
   assert.equal(review.ta.value, REVIEW_PROMPT, 'the editor is prefilled with the stage prompt');
   assert.equal(review.ta.readOnly, false, 'awaiting_approval edits are writable');
   assert.equal(review.save.textContent, 'Save');
   assert.equal(review.save.disabled, false);
   assert.equal(review.reset.textContent, 'Reset to default');
   assert.equal(review.reset.disabled, false);
+  assert.equal(reviewThinking.value, 'high', 'the level select is opened on the stage level');
+  assert.equal(reviewThinking.disabled, false, 'and it is writable while the run awaits approval');
   // The canvas edits what a stage says *and* whether the optional one runs, but
   // only the stage the graph marks optional carries a switch.
   const toggles = findAll(panel, 'wftoggle');
@@ -547,24 +643,50 @@ async function liveFlagChecks() {
     assert.ok(findOne(e.node, 'wfnote').textContent.includes('no prompt'));
     assert.equal(e.save.disabled, true);
     assert.equal(e.reset.disabled, true);
+    assert.equal(thinkingOf(e.node), null, `${stage} runs no agent, so it has no level to save`);
   }
 
+  // -- an agent stage with no prompt has a level to save and nothing else ---
+  // Save stays enabled for it, and the entry carries only the level: text for a
+  // stage that ships no prompt is a 400 the node must not ask for.
+  const silent = JSON.parse(JSON.stringify(workflow));
+  silent.stages[0].prompt = '';
+  silent.stages[0].default_prompt = '';
+  const silentPanel = build(silent, awaiting);
+  const silentNode = nodeOf(silentPanel, 'implement');
+  const silentSave = findOne(silentNode, 'wfsave');
+  const silentThinking = thinkingOf(silentNode);
+  assert.equal(silentThinking.value, 'medium', 'its level select is still the stage level');
+  assert.equal(silentThinking.disabled, false, 'and still writable');
+  assert.equal(silentSave.disabled, false, 'Save is for the level when there is no prompt');
+  assert.equal(findOne(silentNode, 'wfreset').disabled, true,
+    'Reset is not: a stage with no built-in prompt has nothing to put back');
+  context.calls.length = 0;
+  context.apiResult = { ok: true, workflow };
+  silentThinking.value = 'high';
+  await silentSave.onclick();
+  assert.deepEqual(JSON.parse(context.calls[context.calls.length - 1].opts.body),
+    { stages: [{ stage_key: 'implement', thinking: 'high' }] },
+    'an agent stage with no prompt PUTs {stage_key, thinking} and no prompt key');
+
   // Save: PUT with only this stage changed (a prompt edit names the stage it
-  // edits and carries `prompt`, nothing about which stages run).
+  // edits and carries `prompt` plus the level its agent call will ask for).
   context.calls.length = 0;
   context.apiResult = { ok: true, workflow: (() => {
     const saved = JSON.parse(JSON.stringify(workflow));
     saved.stages[2].prompt = 'CUSTOM review {test_output}';
+    saved.stages[2].thinking = 'xhigh';
     return saved;
   })() };
   review.ta.value = 'CUSTOM review {test_output}';
+  reviewThinking.value = 'xhigh';
   await review.save.onclick();
   const call = context.calls[context.calls.length - 1];
   assert.equal(call.path, '/api/runs/7/workflow');
   assert.equal(call.opts.method, 'PUT');
   assert.deepEqual(JSON.parse(call.opts.body),
-    { stages: [{ stage_key: 'review', prompt: 'CUSTOM review {test_output}' }] },
-    'only the edited stage is sent, with its prompt');
+    { stages: [{ stage_key: 'review', prompt: 'CUSTOM review {test_output}', thinking: 'xhigh' }] },
+    'only the edited stage is sent, with its prompt and its thinking level');
 
   // The panel is rebuilt from the workflow the server answered with.
   const live = findById(detail, 'workflow');
@@ -576,6 +698,10 @@ async function liveFlagChecks() {
   const savedNote = findOne(nodeOf(live, 'review'), 'wfnote');
   assert.equal(savedNote.className, 'wfnote saved');
   assert.equal(savedNote.textContent, 'saved');
+  assert.equal(thinkingOf(nodeOf(live, 'review')).value, 'xhigh',
+    'the redrawn select reads the level back off the server copy, not off the select');
+  assert.equal(thinkingOf(nodeOf(live, 'implement')).value, 'medium',
+    'and no other stage moves: one entry per stage to change');
   assert.equal(findOne(nodeOf(live, 'fix'), 'wfnote').textContent, '');
   assert.equal(findOne(nodeOf(build(workflow, awaiting), 'review'), 'wfnote').textContent, '',
     'the confirmation is shown on the panel the save rebuilt, not on every later one');
@@ -690,6 +816,8 @@ async function liveFlagChecks() {
     assert.equal(e.ta.readOnly, true, `the ${stage} editor is readonly while the run is running`);
     assert.equal(e.save.disabled, true);
     assert.equal(e.reset.disabled, true);
+    assert.equal(thinkingOf(e.node).disabled, true,
+      `the ${stage} level select is locked on the same gate as its prompt editor`);
   }
   assert.equal(findOne(nodeOf(running, 'review'), 'wfcheck').disabled, true,
     'so is the optional stage’s switch: a run being executed has a fixed pipeline');
@@ -698,6 +826,8 @@ async function liveFlagChecks() {
     'a running run still flags the stage it is on');
   assert.equal(editorOf(running, 'review').ta.value, REVIEW_PROMPT,
     'the text stays readable when it stops being editable');
+  assert.equal(thinkingOf(nodeOf(running, 'implement')).value, 'medium',
+    'and so is the level each stage is set at');
 
   // Read-only is the panel's own gate, not a reason to draw less of the graph.
   assert.equal(findAll(running, 'wfnode').length, workflow.stages.length);
@@ -756,6 +886,9 @@ async function liveFlagChecks() {
     'and the canvas is redrawn with the review stage off before approving');
   assert.equal(findAll(canvas, 'wfprompt').length, workflow.stages.length - 1,
     'every stage that still runs keeps its editor, the switched-off one loses it');
+  assert.deepEqual(findAll(canvas, 'wfnode').filter((n) => thinkingOf(n)).map((n) => n.dataset.stage),
+    ['implement', 'fix'],
+    'the same for its level select: a stage this run switched off has no level to pick');
 
   // The switch next to Approve has to still be a switch after it is used. The
   // canvas box is thrown away by the redraw that answers its PUT, but this box
@@ -779,6 +912,8 @@ async function liveFlagChecks() {
     'the canvas node comes back into the pipeline');
   assert.equal(findAll(nodeOf(backOn, 'review'), 'wfprompt').length, 1,
     'with its prompt editor back');
+  assert.equal(thinkingOf(nodeOf(backOn, 'review')).value, 'high',
+    'and its level select, opened on the level the server holds');
   assert.equal(approveBox.checked, true);
   assert.equal(approveBox.disabled, false, 'and the approve-area switch is still in hand');
 

@@ -7,9 +7,9 @@ graph's entry stage, runs the handler that stage names, and asks
 ``Workflow.next_stage(key, 'pass'|'fail')`` what to run next. The graph comes
 from ``state.workflow`` — the pipeline the run was planned with, so a resume or
 a retry walks the same one — falling back to
-``workflow.default_workflow(self_review=cfg.self_review)``, which *is* the loop
-this file used to hardcode: implement → test → self-review → PR, every failed
-gate routed back to ``fix``.
+``workflow.default_workflow(self_review=cfg.self_review, thinking=cfg.thinking)``,
+which *is* the loop this file used to hardcode: implement → test → self-review →
+PR, every failed gate routed back to ``fix``.
 
 What a walk is made of:
 
@@ -22,6 +22,16 @@ What a walk is made of:
 * An *attempt* is one implement-or-fix run — the stages an iteration starts from
   (``Workflow.iteration_starts``). ``cfg.max_iterations`` caps attempts exactly
   as before, and it is the number the engine's budget adds up.
+* A stage's ``thinking`` level is the level that stage's agent call is asked for:
+  the agent handlers hand ``Stage.thinking`` to ``run_agent(thinking=…)``, so an
+  implement call carries ``implement``'s level, a fixer carries ``fix``'s and a
+  reviewer carries ``review``'s — which is the point of the level living on the
+  stage (see ``workflow.py``, "How hard a stage thinks"). ``cfg.thinking`` is the
+  run-wide default those stage levels were seeded with (``planner.build_state`` /
+  ``engine._apply_workflow``), not a level a stage is run at; a graph whose stages
+  name no level at all — an old ``state.json``, a graph restated from stage rows
+  without their ``thinking`` column — runs all of them at ``DEFAULT_THINKING``,
+  and a stage that runs no agent carries a level it never sends.
 * Outcomes route the walk. A gate that fails hands its own log to the next
   stage's prompt; a stage whose failure the graph has no edge for — today only
   the two stages an iteration starts from, whose hard failure (missing agent
@@ -97,12 +107,14 @@ def _workflow_for(cfg: Config, state: State) -> Workflow:
     state (and persist it), which is what makes a resumed or retried task walk
     the pipeline it started with. A state that has none — one written before
     ``state.json`` recorded a graph, or one a caller built by hand — gets today's
-    default for this config. Validated here because this is the code that has to
+    default for this config, its stages seeded at ``cfg.thinking`` like every
+    other default graph. Validated here because this is the code that has to
     run it: a graph that cannot be walked is a broken run, and the error says so
     rather than leaving the walk half-done.
     """
     if state.workflow is None:
-        return default_workflow(self_review=cfg.self_review)
+        return default_workflow(self_review=cfg.self_review,
+                                thinking=cfg.thinking)
     workflow = Workflow.from_dict(state.workflow)
     workflow.validate()
     return workflow
@@ -228,9 +240,15 @@ def run_task(
     # that stopped it at a stage it only previewed.
     stopped = False
 
-    def agent_stage(step_stage: str, label: str, prompt: str) -> AgentResult:
-        """Run one agent stage: fresh-context call, streamed output, logged transcript."""
-        agent = run_agent(cfg, prompt, cwd=wt,
+    def agent_stage(step_stage: str, label: str, prompt: str,
+                    thinking: str) -> AgentResult:
+        """Run one agent stage: fresh-context call, streamed output, logged transcript.
+
+        ``thinking`` is the level the *stage* asks for (``Stage.thinking``), handed
+        to ``run_agent`` so the agent call is built at that level: it is what makes
+        the same handler run three stages at three different efforts.
+        """
+        agent = run_agent(cfg, prompt, cwd=wt, thinking=thinking,
                           label=f"task {task.id}: {label}",
                           on_output=lambda line: emit("agent_output", {
                               "task_id": task.id, "stage": step_stage, "line": line}))
@@ -248,7 +266,8 @@ def run_task(
     def implement_stage(stage: Stage) -> StageResult:
         nonlocal committed_any, implement_output, last_error, last_stage
         print(f"    [{attempt}/{cfg.max_iterations}] implement…", flush=True)
-        agent = agent_stage(stage.key, "implement", prompts.implement_prompt(task))
+        agent = agent_stage(stage.key, "implement", prompts.implement_prompt(task),
+                            stage.thinking)
         emit("step", {
             "task_id": task.id, "iteration": attempt, "stage": stage.key,
             "ok": agent.ok, "output": agent.output,
@@ -272,7 +291,8 @@ def run_task(
         label = f"fix (after {last_stage} failure)"
         print(f"    [{attempt}/{cfg.max_iterations}] {label}…", flush=True)
         agent = agent_stage(stage.key, label,
-                            prompts.fix_prompt(task, last_stage, last_error))
+                            prompts.fix_prompt(task, last_stage, last_error),
+                            stage.thinking)
         emit("step", {
             "task_id": task.id, "iteration": attempt, "stage": stage.key,
             "ok": agent.ok, "output": agent.output,
@@ -314,7 +334,8 @@ def run_task(
             return StageResult(True, "", 0)
         print(f"    review: self-review…", flush=True)
         agent = agent_stage(stage.key, "self-review",
-                            prompts.review_prompt(task, task.base_commit, test_output))
+                            prompts.review_prompt(task, task.base_commit, test_output),
+                            stage.thinking)
 
         def emit_review_step(ok: bool, verdict: str, reason: str,
                              issues: list[str]) -> None:

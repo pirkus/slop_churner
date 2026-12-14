@@ -19,7 +19,13 @@ Two things that started out as code live here as data:
   (`slop_churner/workflow.py`) per run, written by `seed_run_workflow` from
   `workflow.default_workflow()`: what a run was asked to do is history, and
   `get_workflow` reports it (`load_workflow` rebuilds the live `Workflow`)
-  after a restart.
+  after a restart. Each stage row carries how hard that stage thinks
+  (`workflow_stages.thinking`, one of `workflow.THINKING_LEVELS` — the caller of
+  `set_stage_thinking` validates the level with `workflow.normalize_thinking`,
+  and a row written before the column existed reads as the default `'low'`), so
+  the pipeline a run stored keeps the effort its own stages were built to ask
+  for: one run's fixer thinking at `high` is that run's fix stage only, and
+  `load_workflow` hands the stored level straight back to the rebuilt `Stage`.
 
 DB location: $SLOP_CHURNER_DB, else ~/.slop-churner/slop-churner.db.
 """
@@ -155,6 +161,13 @@ CREATE TABLE IF NOT EXISTS workflow_stages (
     -- 'review' qualifies today); enabled: the run-time switch.
     optional     INTEGER NOT NULL DEFAULT 0,
     enabled      INTEGER NOT NULL DEFAULT 1,
+    -- The stage's reasoning/thinking level: one of workflow.THINKING_LEVELS
+    -- ('off' ... 'max'), validated against that vocabulary by the caller
+    -- (workflow.normalize_thinking, which is also what maps a caller's blank
+    -- level to workflow.DEFAULT_THINKING). 'low' is that same default, so a
+    -- row written before a level was stored per stage asks for the effort
+    -- every stage of that build's graph asked for.
+    thinking     TEXT NOT NULL DEFAULT 'low',
     -- Position in workflow.default_workflow().stages_in_order(): the entry
     -- stage is 0, so entry/terminal are recoverable from the rows.
     position     INTEGER NOT NULL DEFAULT 0,
@@ -230,6 +243,9 @@ class Store:
                     # edit of its own, so it reads the template row — which is
                     # exactly what such a database's stage rows were sending.
                     "prompt_body": "TEXT",
+                    # A stage row from before a level was stored per stage: the
+                    # level the whole graph that build seeded asked for.
+                    "thinking": "TEXT NOT NULL DEFAULT 'low'",
                 }),
                 ("workflow_edges", {
                     "source": "TEXT NOT NULL DEFAULT ''",
@@ -574,7 +590,9 @@ class Store:
         ``position`` recording the traversal — and edges in the order the graph
         declares them: edge order is what makes ``successors()`` and
         ``stages_in_order()`` answer the same way a loaded graph answered before
-        it was stored.
+        it was stored. Each row also carries the level the graph built that stage
+        at (`Stage.thinking`), so the seeded pipeline keeps the effort its stages
+        asked for rather than flattening them to the column default.
         """
         if self._conn.execute(
             "SELECT 1 FROM workflow_stages WHERE run_id = ? LIMIT 1", (run_id,)
@@ -586,9 +604,10 @@ class Store:
         for position, stage in enumerate(wf.stages_in_order()):
             self._conn.execute(
                 "INSERT INTO workflow_stages (run_id, stage_key, label, handler, "
-                "template_key, optional, enabled, position) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                "template_key, optional, enabled, position, thinking) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (run_id, stage.key, stage.label, stage.handler, stage.template_key,
-                 int(stage.optional), int(stage.enabled), position),
+                 int(stage.optional), int(stage.enabled), position, stage.thinking),
             )
         for edge in wf.edges:
             self._conn.execute(
@@ -672,6 +691,7 @@ class Store:
                     template_key=s["template_key"],
                     optional=bool(s["optional"]),
                     enabled=bool(s["enabled"]),
+                    thinking=workflow.normalize_thinking(s["thinking"]),
                 )
                 for s in stage_rows
             },
@@ -688,7 +708,11 @@ class Store:
         same content `Workflow.to_dict()` reports, in DB form:
 
         * ``stages`` in ``position`` order (entry first), each carrying every
-          column the run's copy of that stage has;
+          column the run's copy of that stage has — including ``thinking``, the
+          level that stage asks its agent to reason at (one of
+          ``workflow.THINKING_LEVELS``; every stage of a run ``seed_run_workflow``
+          built reports ``workflow.DEFAULT_THINKING``, which is what the stages of
+          a run seeded with no opinion ask for);
         * ``edges`` in declaration order, as ``{source, outcome, target}``;
         * ``prompts`` maps stage key to the body that stage's agent is sent.
           Each one is *this run's*: the body saved for it through
@@ -722,6 +746,7 @@ class Store:
                     "optional": bool(s["optional"]),
                     "enabled": bool(s["enabled"]),
                     "position": int(s["position"]),
+                    "thinking": s["thinking"],
                 }
                 for s in stage_rows
             ],
@@ -845,6 +870,39 @@ class Store:
             self._conn.execute(
                 "UPDATE workflow_stages SET enabled = ? WHERE run_id = ? AND stage_key = ?",
                 (int(bool(enabled)), run_id, stage_key),
+            )
+            self._conn.commit()
+        return self.get_workflow(run_id)
+
+    def set_stage_thinking(self, run_id: int, stage_key: str,
+                           level: str | None) -> dict[str, Any]:
+        """Set how hard one of a run's stages asks its agent to think.
+
+        ``level`` is read through `workflow.normalize_thinking`: blank or ``None``
+        means `workflow.DEFAULT_THINKING`, ``' HIGH '`` is the same level as
+        ``'high'``, and a level outside `workflow.THINKING_LEVELS` is a
+        `SlopChurnerError` naming the levels that exist. Like a prompt edit, it
+        lands on this run's own stage row (`workflow_stages.thinking`) and
+        nowhere else, so a pipeline can ask its steps for different effort — a
+        run's fixer thinking at ``high`` behind that run's tester thinking at
+        ``low`` — without touching any other run's pipeline or any other stage of
+        this one. The stored level is what `load_workflow` hands the rebuilt
+        `Stage`, hence what `runner` hands that stage's `run_agent` call, hence
+        the ``--thinking`` flag that stage's agent is given (see `workflow`'s "How
+        hard a stage thinks"); a stage that runs no agent still carries one, so
+        the graph stays uniform, and sends nothing. Only the level changes here:
+        `set_stage_prompt`/`reset_stage_prompt` keep the prompt text to themselves.
+        Raises `SlopChurnerError` for a stage the run's graph does not have (see
+        `_stage_row`). Returns the updated `get_workflow` dict.
+        """
+        self._stage_row(run_id, stage_key)
+        from . import workflow
+
+        level = workflow.normalize_thinking(level)
+        with self._lock:
+            self._conn.execute(
+                "UPDATE workflow_stages SET thinking = ? WHERE run_id = ? AND stage_key = ?",
+                (level, run_id, stage_key),
             )
             self._conn.commit()
         return self.get_workflow(run_id)
