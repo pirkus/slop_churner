@@ -101,10 +101,17 @@ each place a graph is saved, answered outright rather than assumed:
   stored graph at the level its own row names (read through ``normalize_thinking``,
   which is what answers ``DEFAULT_THINKING`` for the rows of a database written
   before the column existed), ``Store.get_workflow`` reports it, and
-  ``Store.set_stage_thinking`` edits one stage's level for one run. The one place
-  a stored level is still dropped is ``web._workflow_graph``, which copies the
-  stage fields ``engine.run`` walks and names no level, so a run started from the
-  web gets stages at ``DEFAULT_THINKING`` the way a graph the level predates does;
+  ``Store.set_stage_thinking`` edits one stage's level for one run. That column
+  is what the web API both reports and edits: ``GET /api/runs/{id}/workflow``
+  answers every stage with its own ``thinking`` plus a top-level
+  ``thinking_levels`` (the levels *that run's* model supports, from
+  ``agent.model_thinking_levels`` on the run's stored ``agent``/``model`` —
+  ``agent.DEFAULT_THINKING_LEVELS`` for a provider-backed run or a model the
+  catalog does not list), and ``PUT /api/runs/{id}/workflow`` accepts a
+  ``thinking`` on any one stage entry, validated through ``normalize_thinking``
+  and written with ``set_stage_thinking``; ``web._workflow_graph`` carries the
+  level into the graph it hands ``engine.run``, so the stage a run edited is the
+  stage the run executes at;
 * a level reaches an agent through the call its own stage makes: ``runner`` hands
   each agent stage's ``Stage.thinking`` to ``run_agent(thinking=…)``, and
   ``agent.py`` appends ``--thinking <level>`` to the ``pi`` command it builds —
