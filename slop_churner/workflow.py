@@ -80,8 +80,9 @@ the level the run asked for rather than guessing what the selected model can do.
 ``DEFAULT_THINKING`` (``low``) is the level a stage gets when nothing says
 otherwise — the ``thinking=`` argument of ``default_workflow``, the field default,
 and the answer ``Stage.from_dict`` gives to a graph saved before stages had a
-level at all (an old ``state.json``, or stage rows, which name no level today),
-which is what keeps a pre-``thinking`` graph loadable instead of broken.
+level at all (an old ``state.json``, or the stage rows of a database written
+before ``workflow_stages.thinking`` existed), which is what keeps a
+pre-``thinking`` graph loadable instead of broken.
 ``normalize_thinking`` is the one place a level is read: blank or ``None`` means
 the default, anything else is stripped and casefolded, and a level outside the
 vocabulary is a ``SlopChurnerError`` that names the levels that are allowed.
@@ -94,11 +95,16 @@ each place a graph is saved, answered outright rather than assumed:
 * ``Workflow.to_dict`` writes it into every stage, ``State.workflow`` stores that
   dict in ``state.json``, and ``runner`` rebuilds the graph from it with
   ``from_dict``, so a run's persisted graph keeps the levels it was built at;
-* a run's stored stage rows name no level: ``workflow_stages`` has no column for
-  one, so ``Store.load_workflow`` rebuilds every stage of a stored graph at
-  ``DEFAULT_THINKING``, ``Store.get_workflow`` reports none, and the graph
-  ``web`` restates from those rows for ``engine.run`` is level-less for the same
-  reason — the same "no opinion" a graph the level predates is;
+* a run's stored stage rows name a level of their own: ``workflow_stages`` has a
+  ``thinking`` column per stage, written by ``Store._seed_run_workflow`` from the
+  stage the graph built, so ``Store.load_workflow`` rebuilds every stage of a
+  stored graph at the level its own row names (read through ``normalize_thinking``,
+  which is what answers ``DEFAULT_THINKING`` for the rows of a database written
+  before the column existed), ``Store.get_workflow`` reports it, and
+  ``Store.set_stage_thinking`` edits one stage's level for one run. The one place
+  a stored level is still dropped is ``web._workflow_graph``, which copies the
+  stage fields ``engine.run`` walks and names no level, so a run started from the
+  web gets stages at ``DEFAULT_THINKING`` the way a graph the level predates does;
 * a level reaches an agent through the call its own stage makes: ``runner`` hands
   each agent stage's ``Stage.thinking`` to ``run_agent(thinking=…)``, and
   ``agent.py`` appends ``--thinking <level>`` to the ``pi`` command it builds —
@@ -110,9 +116,10 @@ each place a graph is saved, answered outright rather than assumed:
   runs an agent (``run_agent``) has a use for one; a stage that runs no agent
   carries one so the graph stays uniform, and sends nothing.
 
-So a level is kept exactly where the graph is kept as a graph (``state.json``),
-and every read of a graph that names none — an old ``state.json``, a stored stage
-row, a stage dict built by hand — answers ``DEFAULT_THINKING``.
+So a level is kept wherever the graph is kept — as a graph in ``state.json``, and
+as one column per stage in a run's ``workflow_stages`` rows — and every read of a
+graph that names none — an old ``state.json``, a stage row from before the column,
+a stage dict built by hand — answers ``DEFAULT_THINKING``.
 
 Validation
 ----------
@@ -194,9 +201,9 @@ def normalize_thinking(value: object) -> str:
     whitespace is dropped, case does not matter, and a level pi would not accept
     is refused here rather than surfacing later as an agent call that cannot run
     it. ``None`` and blank mean "no opinion", which is why a stage the level
-    predates (an old ``state.json``, a stage row — no stored stage row names a
-    level yet — or a stage dict a caller built without the field) reads as the
-    default instead of erroring.
+    predates (an old ``state.json``, the rows of a database written before the
+    ``thinking`` column, or a stage dict a caller built without the field) reads
+    as the default instead of erroring.
     """
     if value is None:
         return DEFAULT_THINKING
