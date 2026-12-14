@@ -12,8 +12,15 @@ Covered here, over HTTP with a stubbed agent (the `tests/web_smoke.py` style):
 
 * `GET /api/runs/{id}/workflow` reports the seeded graph — 6 stages, 8 edges,
   entry/terminal, each stage's prompt next to the built-in body a reset would
-  restore — answers 404 for an unknown run, and answers a *parked* run just as
-  happily as one awaiting approval;
+  restore, each stage's own `thinking` level — answers 404 for an unknown run, and
+  answers a *parked* run just as happily as one awaiting approval;
+* the same answer names `thinking_levels`: the levels *this run's* model supports,
+  read from the run's stored `agent`/`model` params against a stubbed
+  `$PI_CODING_AGENT_DIR/models.json` catalog (pi's rule: `minimal` mapped to null
+  is hidden, `xhigh` mapped to a string is offered, unmapped `max` is not),
+  `agent.DEFAULT_THINKING_LEVELS` for a provider-backed run — whose model came
+  from a `/v1/models` list that names ids only — and no provider API key anywhere
+  in what the endpoint reports;
 * a valid `PUT` saves a custom review prompt (a later `GET` reports it, the
   store says so directly) and publishes `workflow_updated` on the SSE stream so
   open UIs refresh;
@@ -39,12 +46,20 @@ Covered here, over HTTP with a stubbed agent (the `tests/web_smoke.py` style):
   stored graph — says the same "no" the graph says, so the approved run records
   exactly implement/test/pr;
 * `POST …/workflow/reset` puts the shipped text back, and both edits are 409
-  once the run leaves `awaiting_approval`;
+  once the run leaves `awaiting_approval`; a reset is prompt-only, so the level a
+  stage was edited to is still there after one;
 * two runs parked at once keep their own copy of everything these endpoints
   edit: each has its own graph (toggling one run's self-review leaves the
   other's on) and its own saved prompt bodies — a `PUT` on one run leaves the
   other, the stage it did not name, and a run created afterwards on the shipped
-  text, and a reset through one run undoes that run's edit only;
+  text, and a reset through one run undoes that run's edit only; and one run's
+  stage levels are its own too — editing one run's level leaves the level another
+  run parked beside it, and a run created afterwards, on the default;
+* the edited level is what the approved run actually runs at: the stub agent
+  records the argv `agent._build_cmd` built from the level the runner handed that
+  call, so a stage edited to `high` is seen to send `--thinking high` while the
+  agent stage nobody edited stays at `DEFAULT_THINKING`, and the graph the run was
+  approved with (`state.json`) holds every level the `PUT` named;
 * all of it over the same port's cleartext HTTP/2 as over HTTP/1.1, since the
   routes are dispatch-level (`tests/http2_smoke.py`'s h2c client).
 
@@ -54,6 +69,7 @@ Run:  python3 -m pytest -q tests/workflow_api_test.py
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import sys
 import tempfile
@@ -75,12 +91,14 @@ from slop_churner.config import Config  # noqa: E402
 from slop_churner.state import State  # noqa: E402
 from slop_churner.web import Handler, ServerContext, _H2, _build_cfg  # noqa: E402
 from slop_churner.workflow import (  # noqa: E402
+    DEFAULT_THINKING,
     DONE,
     FIX,
     IMPLEMENT,
     PR,
     REVIEW,
     TEST,
+    THINKING_LEVELS,
     Workflow,
     default_workflow,
 )
@@ -116,6 +134,95 @@ def check(name: str, cond: bool, detail=None) -> None:
 # Server + stubbed agent harness
 # ---------------------------------------------------------------------------
 
+#: Which prompt body belongs to which agent stage: how a test can tell what a
+#: handler sent (and at what level) without trusting the stage name the runner
+#: reports about itself. The `tests/workflow_runner_test.py` markers.
+PROMPT_MARKERS = (
+    (IMPLEMENT, "You are the implementation stage"),
+    (FIX, "You are the fix stage"),
+    (REVIEW, "You are the self-review stage"),
+)
+
+
+def stage_of_call(prompt: str, label: str | None) -> str:
+    """Which stage of the graph made this agent call.
+
+    The prompt body is the primary answer; the label the runner builds
+    (`'task 1: implement'`) is the fallback for a stage whose prompt this run
+    edited away from its shipped body.
+    """
+    for stage, marker in PROMPT_MARKERS:
+        if marker in prompt:
+            return stage
+    for stage in (IMPLEMENT, TEST, REVIEW, FIX, PR, DONE):
+        if label and stage in label:
+            return stage
+    raise AssertionError(f"stub agent was sent a prompt for no known stage: {prompt[:60]!r}")
+
+
+def thinking_of(argv: list[str]) -> str | None:
+    """The level `argv` asks pi for, or None when it asks for none.
+
+    The `tests/thinking_test.py` reader, applied to the argv a stubbed web run's
+    agent recorded instead of the argv a stub binary reported being invoked with.
+    """
+    return argv[argv.index("--thinking") + 1] if "--thinking" in argv else None
+
+
+class RecordingAgent(smoke.StubAgent):
+    """`tests/smoke.py`'s stub, plus the argv each agent stage call was built at.
+
+    `runner.run_agent` is swapped for this, so the level a run's stage row stores
+    is visible end to end: `runner` hands each agent stage's `Stage.thinking` to
+    `run_agent(thinking=…)`, and this records the argv `agent._build_cmd` builds
+    from that level — the same way `tests/workflow_runner_test.py` sees it. The
+    planner's own call is not a stage of the graph and is handed no level, so it
+    is run but not recorded.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        #: (stage key, argv) for every agent *stage* call, in call order.
+        self.argv: list[tuple[str, list[str]]] = []
+
+    def __call__(self, cfg, prompt, **kw):
+        if "thinking" in kw:
+            stage = stage_of_call(prompt, kw.get("label"))
+            self.argv.append((stage, agent._build_cmd(cfg, prompt, json_mode=True,
+                                                      thinking=kw["thinking"])))
+        return super().__call__(cfg, prompt, **kw)
+
+    def levels(self) -> dict[str, list[str]]:
+        """``stage key -> the `--thinking` level(s) that stage's calls asked for``."""
+        out: dict[str, list[str]] = {}
+        for stage, argv in self.argv:
+            out.setdefault(stage, []).append(thinking_of(argv))
+        return out
+
+
+@contextmanager
+def model_catalog(directory: Path, models: list[dict]):
+    """Point `$PI_CODING_AGENT_DIR` at a stubbed pi catalog for the block.
+
+    `agent.model_thinking_levels` reads nothing but `$PI_CODING_AGENT_DIR/models
+    .json`, so writing one is how a test says what a run's model supports without
+    a pi install or a network. Restoring the variable afterwards is what a machine
+    that has a real catalog needs — the same guard `tests/models_test.py` keeps.
+    """
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / "models.json").write_text(json.dumps(
+        {"providers": {"prov-a": {"models": models}}}))
+    old = os.environ.get("PI_CODING_AGENT_DIR")
+    os.environ["PI_CODING_AGENT_DIR"] = str(directory)
+    try:
+        yield directory
+    finally:
+        if old is None:
+            os.environ.pop("PI_CODING_AGENT_DIR", None)
+        else:
+            os.environ["PI_CODING_AGENT_DIR"] = old
+
+
 @contextmanager
 def served(tmp: Path):
     """Boot the web API in-process with the agent stubbed and tests scripted.
@@ -129,7 +236,7 @@ def served(tmp: Path):
     repo.mkdir()
     smoke.make_repo(repo)
 
-    stub = smoke.StubAgent()
+    stub = RecordingAgent()
     tests = {"fail": False}
 
     def fake_tests(*_args, **_kw):
@@ -137,8 +244,12 @@ def served(tmp: Path):
             return runner.StageResult(False, "AssertionError: subtract missing", 1)
         return runner.StageResult(True, "2 passed", 0)
 
-    real = (agent.list_models, planner.run_agent, runner.run_agent, runner.run_tests)
+    real = (agent.list_models, agent.provider_models,
+            planner.run_agent, runner.run_agent, runner.run_tests)
     agent.list_models = lambda *_args: ["stub-model"]
+    # A provider-backed run is asked the same offline question: its model list is
+    # handed over rather than fetched over the network.
+    agent.provider_models = lambda *_args: ["stub-provider-model"]
     planner.run_agent = stub
     runner.run_agent = stub
     runner.run_tests = fake_tests
@@ -157,8 +268,8 @@ def served(tmp: Path):
     finally:
         httpd.shutdown()
         ctx.store.close()
-        (agent.list_models, planner.run_agent,
-         runner.run_agent, runner.run_tests) = real
+        (agent.list_models, agent.provider_models,
+         planner.run_agent, runner.run_agent, runner.run_tests) = real
 
 
 def api_call(method: str, url: str, body: dict | None = None) -> dict:
@@ -206,14 +317,20 @@ def wait_for_claim(s: SimpleNamespace, run_id: int, timeout: float = 30) -> None
             raise TimeoutError(f"run {run_id} never released the repo claim")
 
 
-def planned_run(s: SimpleNamespace) -> int:
-    """Create a run over HTTP and wait until it parks in 'awaiting_approval'."""
+def planned_run(s: SimpleNamespace, **params: object) -> int:
+    """Create a run over HTTP and wait until it parks in 'awaiting_approval'.
+
+    Extra keyword arguments land in the POST body, which is how a test creates a
+    run on a particular model or provider — the params `thinking_levels` is built
+    from.
+    """
     rid = api_call("POST", f"{s.base}/api/runs", {
         "prompt": "add a subtract function",
         "repo": str(s.repo),
         "base": "main",
         "test_cmd": "true",
         "max_iterations": 2,
+        **params,
     })["run_id"]
     run = wait_for(f"{s.base}/api/runs/{rid}", "status", {"awaiting_approval", "error"})
     assert run["status"] == "awaiting_approval", run
@@ -339,6 +456,63 @@ def test_get_workflow_reports_the_seeded_graph(tmp: Path) -> None:
               expect_error("GET", f"{s.base}/api/runs/999999/workflow", 404))
 
 
+def test_get_workflow_reports_thinking_levels_from_the_runs_model(tmp: Path) -> None:
+    """Every stage names a level, and the run names the levels its model offers.
+
+    Two different questions, answered in one payload. ``thinking`` per stage is
+    ``workflow_stages.thinking`` — what this run's stages *ask for*, which a
+    freshly seeded run (seeded with no opinion about effort) answers
+    ``workflow.DEFAULT_THINKING`` for all six. ``thinking_levels`` beside the
+    graph is what ``pi`` can be told for *this run's* model, which
+    ``agent.model_thinking_levels`` answers from pi's model catalog: a level the
+    model maps to null is hidden, one it maps to a string is offered, and an
+    unmapped ``max`` is not offered. A stubbed catalog is therefore the whole
+    fixture — and the fallback the catalog cannot answer is checked alongside it.
+    """
+    with served(tmp) as s:
+        with model_catalog(tmp / "agentdir", [
+            # What the stubbed `pi` offers, hence what a run created here selects.
+            {"id": "stub-model", "reasoning": True,
+             "thinkingLevelMap": {"minimal": None, "xhigh": "xhigh"}},
+            # The id the stubbed provider lists. The catalog calls it a model that
+            # cannot reason at all, and none of that is what a provider-backed run
+            # reports: its model was picked from /v1/models, which names ids only.
+            {"id": "stub-provider-model", "reasoning": False},
+        ]):
+            rid = planned_run(s)
+            wf = api_call("GET", f"{s.base}/api/runs/{rid}/workflow")
+
+            check("every stage of a freshly seeded run reports the default level",
+                  [st["thinking"] for st in wf["stages"]] == [DEFAULT_THINKING] * 6,
+                  [st["thinking"] for st in wf["stages"]])
+            check("thinking_levels is this run's model's own list, read from the catalog",
+                  wf["thinking_levels"] == ["off", "low", "medium", "high", "xhigh"],
+                  wf["thinking_levels"])
+            check("which is the model's mapping rather than the vocabulary: 'minimal' is mapped to null and 'max' is unmapped",
+                  "minimal" not in wf["thinking_levels"]
+                  and "max" not in wf["thinking_levels"], wf["thinking_levels"])
+            check("every level it offers is one a stage can be set to",
+                  set(wf["thinking_levels"]) <= set(THINKING_LEVELS), wf["thinking_levels"])
+            check("and every stage already sits on a level the run offers",
+                  all(st["thinking"] in wf["thinking_levels"] for st in wf["stages"]),
+                  [st["thinking"] for st in wf["stages"]])
+
+            wait_for_claim(s, rid)  # the repo claim the next run on it needs back
+            provider = planned_run(s, provider_url="http://provider.test",
+                                   provider_api_key="sekret-key")
+            wf = api_call("GET", f"{s.base}/api/runs/{provider}/workflow")
+            check("a provider-backed run falls back to pi's default levels",
+                  wf["thinking_levels"] == list(agent.DEFAULT_THINKING_LEVELS),
+                  wf["thinking_levels"])
+            check("even though the catalog had an answer for that id: a /v1/models list names ids only",
+                  wf["thinking_levels"] != ["off"]
+                  and "high" in wf["thinking_levels"], wf["thinking_levels"])
+            check("the provider's key is nowhere in what the workflow endpoint answers",
+                  "sekret-key" not in json.dumps(wf), json.dumps(wf)[:200])
+            check("and nowhere in the run row a browser reads either",
+                  "sekret-key" not in json.dumps(api_call("GET", f"{s.base}/api/runs/{provider}")))
+
+
 def test_get_workflow_answers_a_run_that_left_approval(tmp: Path) -> None:
     """A running/parked run still shows its graph — not plan-review only."""
     with served(tmp) as s:
@@ -420,11 +594,123 @@ def test_put_edits_several_stages_at_once(tmp: Path) -> None:
               and stage(wf, REVIEW)["enabled"] is False, wf["stages"])
 
 
+def test_put_thinking_edits_one_stages_level(tmp: Path) -> None:
+    """A ``thinking``-only stage entry is an edit like a prompt or a switch.
+
+    ``PUT {"stages": [{"stage_key": "test", "thinking": "high"}]}`` names a stage
+    that runs no agent, which is accepted on purpose: every stage of the graph
+    carries a level so the graph stays uniform, and a stage that runs no agent
+    sends nothing (see `workflow`'s "How hard a stage thinks"). What moves is this
+    run's own ``workflow_stages.thinking`` row, and nothing else about the stage.
+    """
+    with served(tmp) as s:
+        rid = planned_run(s)
+        url = f"{s.base}/api/runs/{rid}/workflow"
+        answered: dict[str, dict] = {}
+
+        def put() -> None:
+            answered["resp"] = api_call("PUT", url, {"stages": [
+                {"stage_key": TEST, "thinking": "high"}]})
+
+        seen, put_done = collect_sse(s, rid, "workflow_updated", put)
+        put_done.join(timeout=10)
+        ev = next(e for e in seen if e["name"] == "workflow_updated")
+        check("a level is accepted for a stage that runs no agent",
+              stage(ev["data"], TEST)["thinking"] == "high", ev["data"])
+        check("the published event carries the whole graph, levels included",
+              (len(ev["data"]["stages"]), len(ev["data"]["edges"])) == (6, 8)
+              and all("thinking" in st for st in ev["data"]["stages"]), ev["data"])
+        check("PUT answers with the same updated workflow it published",
+              answered["resp"]["ok"] is True
+              and answered["resp"]["workflow"] == ev["data"], answered["resp"])
+
+        wf = api_call("GET", url)
+        check("a later GET reports high for the stage it was named for",
+              stage(wf, TEST)["thinking"] == "high", stage(wf, TEST))
+        check("...and the default level for every stage it did not name",
+              [stage(wf, key)["thinking"] for key in (IMPLEMENT, REVIEW, FIX, PR, DONE)]
+              == [DEFAULT_THINKING] * 5,
+              [stage(wf, key)["thinking"] for key in (IMPLEMENT, REVIEW, FIX, PR, DONE)])
+        check("the level landed on this run's stage row, and is what the rebuilt Workflow says",
+              s.ctx.store.load_workflow(rid).stage(TEST).thinking == "high"
+              and s.ctx.store.load_workflow(rid).stage(REVIEW).thinking == DEFAULT_THINKING,
+              {st["stage_key"]: st["thinking"] for st in wf["stages"]})
+        check("the same stage's prompt and switch are where they were",
+              stage(wf, TEST)["prompt"] == prompts.DEFAULT_TEMPLATES[TEST]
+              and stage(wf, TEST)["enabled"] is True, stage(wf, TEST))
+        check("editing a level executes nothing",
+              "subtract" not in (s.repo / "app.py").read_text())
+
+        resp = api_call("PUT", url, {"stages": [
+            {"stage_key": REVIEW, "prompt": CUSTOM_REVIEW,
+             "enabled": False, "thinking": "  Medium "}]})
+        check("one stage entry can carry all three edits at once",
+              stage(resp["workflow"], REVIEW)["prompt"] == CUSTOM_REVIEW
+              and stage(resp["workflow"], REVIEW)["enabled"] is False
+              and stage(resp["workflow"], REVIEW)["thinking"] == "medium",
+              resp["workflow"])
+        check("the level is read through workflow.normalize_thinking, so case and spaces do not matter",
+              s.ctx.store.load_workflow(rid).stage(REVIEW).thinking == "medium",
+              s.ctx.store.load_workflow(rid).stage(REVIEW).thinking)
+        check("null means 'no opinion', which is the default level rather than an error",
+              stage(api_call("PUT", url, {"stages": [
+                  {"stage_key": FIX, "thinking": None}]})["workflow"], FIX)["thinking"]
+              == DEFAULT_THINKING)
+        check("an edit that names a level the run's model does not offer is still the graph the user wrote",
+              stage(api_call("PUT", url, {"stages": [
+                  {"stage_key": FIX, "thinking": "max"}]})["workflow"], FIX)["thinking"]
+              == "max")
+
+
+def test_put_refuses_an_unknown_thinking_level(tmp: Path) -> None:
+    """A level the vocabulary does not name is a 400, named by the levels that are.
+
+    `workflow.normalize_thinking` is the one reader of a level and the one place
+    that message exists, so the API hands its answer back with the stage it was
+    about: the whole vocabulary is named, the request stores nothing, and a
+    request refused on its level is refused before the *valid* edit beside it in
+    the same body is written.
+    """
+    with served(tmp) as s:
+        rid = planned_run(s)
+        url = f"{s.base}/api/runs/{rid}/workflow"
+
+        detail = expect_error("PUT", url, 400, {"stages": [
+            {"stage_key": REVIEW, "thinking": "very-hard"}]})
+        check("the refusal names the stage and every level that is allowed",
+              "unknown thinking level" in detail["error"] and REVIEW in detail["error"]
+              and all(level in detail["error"] for level in THINKING_LEVELS), detail)
+        check("nothing was stored",
+              all(s.ctx.store.load_workflow(rid).stage(key).thinking == DEFAULT_THINKING
+                  for key in s.ctx.store.stage_keys(rid)),
+              {key: s.ctx.store.load_workflow(rid).stage(key).thinking
+               for key in s.ctx.store.stage_keys(rid)})
+
+        detail = expect_error("PUT", url, 400, {"stages": [
+            {"stage_key": REVIEW, "prompt": CUSTOM_REVIEW},
+            {"stage_key": FIX, "thinking": "ultra"}]})
+        check("a level refused halfway through a body undoes the valid edit beside it",
+              "unknown thinking level" in detail["error"]
+              and s.ctx.store.stage_prompt(rid, REVIEW)
+              == prompts.DEFAULT_TEMPLATES[REVIEW], detail)
+
+        check("a level that is not text is refused as a bad field rather than coerced",
+              "string" in expect_error("PUT", url, 400, {"stages": [
+                  {"stage_key": FIX, "thinking": 3}]})["error"])
+        check("an entry naming only a level still has to name a stage this run has",
+              "has no stage 'polish'" in expect_error("PUT", url, 404, {"stages": [
+                  {"stage_key": "polish", "thinking": "high"}]})["error"])
+        check("so a stage the run does not have stays a 404 whatever it carries",
+              all(s.ctx.store.load_workflow(rid).stage(key).thinking == DEFAULT_THINKING
+                  for key in s.ctx.store.stage_keys(rid)))
+
+
 def test_reset_puts_the_builtin_prompt_back(tmp: Path) -> None:
     with served(tmp) as s:
         rid = planned_run(s)
         url = f"{s.base}/api/runs/{rid}/workflow"
-        api_call("PUT", url, {"stages": [{"stage_key": REVIEW, "prompt": CUSTOM_REVIEW}]})
+        api_call("PUT", url, {"stages": [
+            {"stage_key": REVIEW, "prompt": CUSTOM_REVIEW, "thinking": "high"}]})
         check("edited before the reset",
               s.ctx.store.stage_prompt(rid, REVIEW) == CUSTOM_REVIEW)
 
@@ -440,6 +726,10 @@ def test_reset_puts_the_builtin_prompt_back(tmp: Path) -> None:
         check("and a later GET agrees",
               stage(api_call("GET", url), REVIEW)["prompt"]
               == prompts.DEFAULT_TEMPLATES[REVIEW])
+        check("a reset is prompt-only: the level this run edited stays where it put it",
+              stage(api_call("GET", url), REVIEW)["thinking"] == "high"
+              and s.ctx.store.load_workflow(rid).stage(REVIEW).thinking == "high",
+              stage(api_call("GET", url), REVIEW))
 
         detail = expect_error("POST", f"{url}/reset", 404, {"stage_key": "polish"})
         check("reset of a stage the run does not have is a 404 naming what it has",
@@ -567,6 +857,10 @@ def test_put_refuses_reshaping_the_graph(tmp: Path) -> None:
               "unsupported field" in expect_error("PUT", url, 400,
                                                   {"stages": [{"stage_key": REVIEW,
                                                                "label": "Reviewer"}]})["error"])
+        detail = expect_error("PUT", url, 400, {"entry": FIX})
+        check("while a graph-edit refusal spells out what is editable, thinking included",
+              "'prompt'" in detail["error"] and "'thinking' level" in detail["error"]
+              and "'enabled' switch" in detail["error"], detail)
 
 
 # ---------------------------------------------------------------------------
@@ -704,6 +998,15 @@ def test_two_runs_keep_their_own_prompts_and_their_own_graphs(tmp: Path) -> None
               and s.ctx.store.stage_prompt(a, REVIEW) == CUSTOM_REVIEW,
               s.ctx.store.stage_prompt(a, REVIEW)[:60])
 
+        api_call("PUT", url_a, {"stages": [{"stage_key": FIX, "thinking": "high"}]})
+        check("a level is as much one run's business as a prompt is: run B kept the default",
+              stage(api_call("GET", url_a), FIX)["thinking"] == "high"
+              and s.ctx.store.load_workflow(a).stage(FIX).thinking == "high"
+              and stage(api_call("GET", url_b), FIX)["thinking"] == DEFAULT_THINKING
+              and s.ctx.store.load_workflow(b).stage(FIX).thinking == DEFAULT_THINKING,
+              (stage(api_call("GET", url_a), FIX)["thinking"],
+               stage(api_call("GET", url_b), FIX)["thinking"]))
+
         c = planned_run(s)  # created after every edit above, on the same repo
         check("a run created afterwards gets the shipped body, so the edits never "
               "landed in the template row runs share",
@@ -711,6 +1014,10 @@ def test_two_runs_keep_their_own_prompts_and_their_own_graphs(tmp: Path) -> None
               == prompts.DEFAULT_TEMPLATES[REVIEW]
               and s.ctx.store.stage_prompt(c, REVIEW) == prompts.DEFAULT_TEMPLATES[REVIEW],
               s.ctx.store.stage_prompt(c, REVIEW)[:60])
+        check("...and it gets the default level too, so they never landed in a stage row either",
+              all(st["thinking"] == DEFAULT_THINKING
+                  for st in api_call("GET", f"{s.base}/api/runs/{c}/workflow")["stages"]),
+              [st["thinking"] for st in api_call("GET", f"{s.base}/api/runs/{c}/workflow")["stages"]])
         check("and run A is still the only one holding its edit",
               s.ctx.store.stage_prompt(a, REVIEW) == CUSTOM_REVIEW,
               s.ctx.store.stage_prompt(a, REVIEW)[:60])
@@ -742,6 +1049,56 @@ def test_approved_run_walks_the_edited_graph(tmp: Path) -> None:
         check("state.json carries the edited graph _worker handed to the engine",
               saved is not None
               and Workflow.from_dict(saved.workflow).stage(REVIEW).enabled is False,
+              saved.workflow if saved else None)
+        api_call("POST", f"{s.base}/api/runs/{rid}/discard")
+
+
+def test_edited_thinking_level_is_what_the_run_asks_its_agent_for(tmp: Path) -> None:
+    """The level a stage was edited to is the ``--thinking`` flag its agent call carried.
+
+    The whole point of editing a level over the API is the run that gets approved:
+    `web._workflow_graph` carries the stored `workflow_stages.thinking` column into
+    the graph `_worker` hands `engine.run`, `runner` hands that stage's
+    `Stage.thinking` to `run_agent(thinking=…)`, and `agent._build_cmd` turns it
+    into the flag on the argv. The stub agent records that argv (the
+    `tests/workflow_runner_test.py` pattern), so what is asserted is the flag each
+    call asked for — per stage, and not the level `cfg.thinking` seeded the graph
+    with. Two stages are edited and one of them (`fix`) is a stage this run never
+    reaches, because the stub repo's tests are green: its level is seen in the
+    approved graph instead, which is the other half of what a stored level is for.
+    """
+    with served(tmp) as s:
+        rid = planned_run(s)
+        api_call("PUT", f"{s.base}/api/runs/{rid}/workflow", {"stages": [
+            {"stage_key": REVIEW, "thinking": "high"},
+            {"stage_key": FIX, "thinking": "off"},
+        ]})
+        api_call("POST", f"{s.base}/api/runs/{rid}/approve")
+        run = wait_for(f"{s.base}/api/runs/{rid}", "status",
+                       {"awaiting_acceptance", "error", "failed"})
+        check("the run whose stages were edited finished",
+              run["status"] == "awaiting_acceptance"
+              and run["tasks"][0]["status"] == "done", run)
+        check("the run's agent stages ran, the edited one included",
+              [step["stage"] for step in
+               api_call("GET", f"{s.base}/api/runs/{rid}/tasks/1")["steps"]]
+              == [IMPLEMENT, TEST, REVIEW, PR], run)
+
+        levels = s.stub.levels()
+        check("the edited stage asked pi for the level it was edited to",
+              levels.get(REVIEW) == ["high"], (levels, s.stub.argv))
+        check("while the agent stage nobody edited still ran at the level it was seeded with",
+              levels.get(IMPLEMENT) == [DEFAULT_THINKING], (levels, s.stub.argv))
+        check("which is a --thinking flag on the argv each call was built from",
+              all("--thinking" in argv for _, argv in s.stub.argv), s.stub.argv)
+
+        saved = State.load(Config(repo=s.repo, base_branch="main").state_path)
+        graph = Workflow.from_dict(saved.workflow) if saved else None
+        check("state.json holds the graph the run was approved with, levels included",
+              saved is not None
+              and graph.stage(REVIEW).thinking == "high"
+              and graph.stage(FIX).thinking == "off"
+              and graph.stage(IMPLEMENT).thinking == DEFAULT_THINKING,
               saved.workflow if saved else None)
         api_call("POST", f"{s.base}/api/runs/{rid}/discard")
 
@@ -989,9 +1346,12 @@ def test_workflow_endpoints_answer_over_http2_too(tmp: Path) -> None:
 def main() -> int:
     for fn in (
         test_get_workflow_reports_the_seeded_graph,
+        test_get_workflow_reports_thinking_levels_from_the_runs_model,
         test_get_workflow_answers_a_run_that_left_approval,
         test_put_prompt_saves_and_streams_the_update,
         test_put_edits_several_stages_at_once,
+        test_put_thinking_edits_one_stages_level,
+        test_put_refuses_an_unknown_thinking_level,
         test_reset_puts_the_builtin_prompt_back,
         test_put_refuses_a_prompt_that_drops_a_placeholder,
         test_put_turns_only_the_optional_stage_off,
@@ -999,6 +1359,7 @@ def main() -> int:
         test_reset_refuses_reshaping_the_graph,
         test_two_runs_keep_their_own_prompts_and_their_own_graphs,
         test_approved_run_walks_the_edited_graph,
+        test_edited_thinking_level_is_what_the_run_asks_its_agent_for,
         test_toggle_off_survives_plan_edits_and_approval,
         test_toggling_the_stage_back_on_puts_it_back_in_the_run,
         test_retry_reuses_the_stored_workflow,

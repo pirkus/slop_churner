@@ -255,19 +255,29 @@ Note: only one active run per repo is allowed (the state file and git repo
 are shared), enforced by the server.
 
 `GET /api/runs/<id>/workflow` answers for any run — it reports `entry`,
-`terminal`, the `edges`, and every stage with its `position`, `optional` and
-`enabled` flags, its current `prompt` and the `default_prompt` a reset would
-restore. `PUT` takes `{"stages": [{"stage_key": …, "prompt": …, "enabled": …}]}`
-and `POST …/workflow/reset` `{"stage_key": …}`, both only while the run is
-`awaiting_approval` (409 afterwards, like a plan edit), both publishing a
+`terminal`, the `edges`, every stage with its `position`, `optional` and
+`enabled` flags, its current `prompt`, the `default_prompt` a reset would
+restore and the `thinking` level it asks its agent at, and beside them
+`thinking_levels`: the levels *this run's* model supports
+(`agent.model_thinking_levels` read off the run's `agent`/`model` params —
+`agent.DEFAULT_THINKING_LEVELS` for a provider-backed run, whose model came from
+a `/v1/models` list that names ids only, or for a model pi's catalog does not
+list). `PUT` takes `{"stages": [{"stage_key": …, "prompt": …, "thinking": …,
+"enabled": …}]}` — one entry per stage to change, each naming any one of the
+three — and `POST …/workflow/reset` `{"stage_key": …}`, both only while the run
+is `awaiting_approval` (409 afterwards, like a plan edit), both publishing a
 `workflow_updated` event on `/api/runs/<id>/events`. A prompt must keep its
 stage's `prompts.REQUIRED_PLACEHOLDERS` (400 naming the ones that are missing),
-`enabled` is refused for a stage that is not `optional` — today only the
-self-review stage is — and a request that tries to reshape the graph (`edges`,
-`entry`, `terminal`, `add_stage`, `remove_stage`) is refused with 400 by
-*both* endpoints, a reset being an edit like any other rather than an edit that
-accepts the keys it cannot apply and drops them: stage order and edges are not
-editable through the API yet.
+a `thinking` must be a level `workflow.THINKING_LEVELS` names — 400 naming the
+levels that are, read through `workflow.normalize_thinking` so `" HIGH "` is
+`high` and blank or `null` is `workflow.DEFAULT_THINKING` — and is accepted for
+any stage of the run, including the two that run no agent, `enabled` is refused
+for a stage that is not `optional` — today only the self-review stage is — and a
+request that tries to reshape the graph (`edges`, `entry`, `terminal`,
+`add_stage`, `remove_stage`) is refused with 400 by *both* endpoints, a reset
+being an edit like any other rather than an edit that accepts the keys it cannot
+apply and drops them: stage order and edges are not editable through the API
+yet.
 
 What is stored here is the run's own, in both halves. The stage graph lives in
 `workflow_stages` / `workflow_edges`, seeded when the run is created: turning one
@@ -280,7 +290,10 @@ the edit gets the shipped text, and resetting one run's stage undoes that run's
 edit instead of overwriting a body other runs are sending. (A database written by
 a build that kept prompt edits in the shared template row is migrated into the
 same shape: each of its runs is given its own copy of the body it was already
-sending, and the shared row goes back to the shipped text.)
+sending, and the shared row goes back to the shipped text.) A stage's level sits
+on that same row (`workflow_stages.thinking`), so a run that asks its fixer to
+think at `high` asks at `high` alone — and a reset is prompt-only, restoring text
+and leaving a level where the edit put it.
 
 What the graph decides is already honoured: on approval `web._worker` hands the
 stored workflow to `engine.run`, `engine._apply_workflow` writes it to
@@ -455,8 +468,10 @@ acceptance; they do not affect local task execution.
 - No cost/token budgeting yet (only wall-clock timeouts and iteration caps).
 - The planner is a single agent call; a critic/refine pass could improve task
   quality.
-- The workflow API and the canvas both edit what a stage says and whether the
-  optional stage runs, not the graph's *shape*: `edges`, `entry`, `terminal`,
+- The workflow API edits what a stage says, how hard it thinks and whether the
+  optional stage runs; the canvas edits what a stage says and whether it runs, and
+  offers no level picker yet for the `thinking` the API accepts. Neither edits the
+  graph's *shape*: `edges`, `entry`, `terminal`,
   `add_stage` and `remove_stage` are refused with 400 by
   `PUT /api/runs/<id>/workflow` and `POST /api/runs/<id>/workflow/reset` alike,
   and the canvas offers no control that the API refuses — it draws the nodes and
