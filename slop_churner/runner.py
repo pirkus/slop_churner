@@ -29,9 +29,9 @@ What a walk is made of:
   stage (see ``workflow.py``, "How hard a stage thinks"). ``cfg.thinking`` is the
   run-wide default those stage levels were seeded with (``planner.build_state`` /
   ``engine._apply_workflow``), not a level a stage is run at; a graph whose stages
-  name no level at all — an old ``state.json``, stored stage rows — runs all of
-  them at ``DEFAULT_THINKING``, and a stage that runs no agent carries a level it
-  never sends.
+  name no level at all — an old ``state.json``, a graph restated from stage rows
+  without their ``thinking`` column — runs all of them at ``DEFAULT_THINKING``,
+  and a stage that runs no agent carries a level it never sends.
 * Outcomes route the walk. A gate that fails hands its own log to the next
   stage's prompt; a stage whose failure the graph has no edge for — today only
   the two stages an iteration starts from, whose hard failure (missing agent
