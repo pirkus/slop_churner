@@ -10,6 +10,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import slop_churner.prompts as prompts  # noqa: E402
+from slop_churner.errors import SlopChurnerError  # noqa: E402
 
 
 class FakeTask:
@@ -23,9 +24,9 @@ class FakeConfig:
     max_tasks = 5
 
 
-def check(name: str, cond: bool) -> None:
+def check(name: str, cond: bool, detail: object = "") -> None:
     if not cond:
-        raise AssertionError(name)
+        raise AssertionError(f"{name}: {detail}")
     print(f"ok - {name}")
 
 
@@ -90,6 +91,68 @@ def main() -> None:
           "NEWESTDISTINCTIVE" in long and "OLDESTDISTINCTIVE" not in long)
     check("review_prompt truncates the test output",
           "...[truncated]..." in long and "x" * 4001 not in long)
+
+    # Every builder takes the body *this run* saved, and falls back to the shipped one.
+    check("stage_body with no saved body gives the shipped body",
+          prompts.stage_body("review") == prompts.DEFAULT_TEMPLATES["review"])
+    check("stage_body prefers the run's own saved body",
+          prompts.stage_body("review", "RUN BODY {task_id}") == "RUN BODY {task_id}")
+    check("a saved body that is only whitespace counts as none",
+          prompts.stage_body("review", "   \n ") == prompts.DEFAULT_TEMPLATES["review"])
+    check("stage_body is None for a stage that sends no prompt",
+          prompts.stage_body("test") is None and prompts.stage_body("pr") is None)
+    check("stage_body is None for a contract nothing ships",
+          prompts.stage_body("lint") is None)
+    check("not even when a run saved a body for that contract: render_template "
+          "could not fill a contract it does not know",
+          prompts.stage_body("lint", "a body against no contract") is None)
+
+    impl_edited = prompts.implement_prompt(
+        task, "RUN IMPL {task_id} {title} {description}")
+    check("implement_prompt sends the run's body when it has one",
+          impl_edited.startswith("RUN IMPL") and "TASK 7:" not in impl_edited,
+          impl_edited[:40])
+    check("implement_prompt still fills the task into it",
+          "Add feature X" in impl_edited and "Do Y and Z" in impl_edited, impl_edited)
+    check("an empty saved body means no saved body",
+          prompts.implement_prompt(task, "") == prompts.implement_prompt(task))
+
+    fix_edited = prompts.fix_prompt(
+        task, "lint", "the lint gate failed", "RUN FIX {task_id} {title} {stage} "
+                                                 "{iteration} {error}")
+    check("fix_prompt sends the run's body when it has one",
+          fix_edited.startswith("RUN FIX") and "the lint gate failed" in fix_edited,
+          fix_edited[:60])
+    check("fix_prompt still names the failed stage and the attempt",
+          "lint" in fix_edited and str(task.iterations) in fix_edited, fix_edited)
+
+    review_edited = prompts.review_prompt(
+        task, "abc1234", "42 passed",
+        "RUN REVIEW {task_id} {title} {description} {base} {test_output}")
+    check("review_prompt sends the run's body when it has one",
+          review_edited.startswith("RUN REVIEW"), review_edited[:40])
+    check("review_prompt still hands the reviewer its evidence",
+          "abc1234" in review_edited and "42 passed" in review_edited, review_edited)
+
+    def _refuses(builder, *args, needles: tuple[str, ...]) -> None:
+        try:
+            builder(*args)
+        except SlopChurnerError as exc:
+            for needle in needles:
+                check(f"{builder.__name__} refuses a body missing a placeholder",
+                      needle in str(exc), str(exc))
+            return
+        raise AssertionError(f"{builder.__name__} accepted a body that drops a "
+                             "required placeholder")
+
+    _refuses(prompts.implement_prompt, task, "RUN IMPL {title}",
+             needles=("implement", "{task_id}"))
+    _refuses(prompts.fix_prompt, task, "test", "boom",
+             "RUN FIX {task_id} {title} {stage} {error}",
+             needles=("fix", "{iteration}"))
+    _refuses(prompts.review_prompt, task, "abc1234", "42 passed",
+             "RUN REVIEW {task_id} {title} {description} {test_output}",
+             needles=("review", "{base}"))
 
     # discuss_prompt is the new builder.
     task2 = FakeTask()

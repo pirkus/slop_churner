@@ -3,10 +3,14 @@
 Every prompt an agent is sent lives here as a named template body, keyed by the
 same stage key ``workflow.Stage`` uses (``implement`` / ``test`` / ``fix`` /
 ``review`` / ``pr``, the values ``Stage.template_key`` carries and the steps DB
-records in its ``stage`` column). ``DEFAULT_TEMPLATES`` is the shipped set; a
-later step can hand ``render_template`` a user-edited body loaded from the DB
-instead and the builders keep working, because rendering is the only thing that
-knows how a body becomes a prompt.
+records in its ``stage`` column). ``DEFAULT_TEMPLATES`` is the shipped set, and every builder below takes the
+body *this run* saved for the stage (``workflow_stages.prompt_body``, carried
+on ``Stage.prompt``) as an optional argument: given one, that is what the agent
+is sent; given none, ``stage_body`` falls back to the shipped body of the
+contract the stage names. That is what makes a prompt edit belong to a run
+instead of to the install, and why a shipped stage and a stage a run added are
+the same call with a different body — rendering is the only thing that knows how
+a body becomes a prompt.
 
 Which placeholders a body must contain is spelled out in ``REQUIRED_PLACEHOLDERS``
 so a broken edit is caught at validation time rather than surfacing as a subtly
@@ -303,16 +307,58 @@ def plan_system(cfg) -> str:
     return PLANNER_SYSTEM.replace("{max_tasks}", str(cfg.max_tasks))
 
 
-def implement_prompt(task) -> str:
-    return render_template(
-        "implement",
-        DEFAULT_TEMPLATES["implement"],
-        {
-            "{task_id}": task.id,
-            "{title}": task.title,
-            "{description}": task.description,
-        },
-    )
+def stage_body(contract: str, saved: str | None = None) -> str | None:
+    """The body one stage sends: its run's own saved edit, else the shipped body.
+
+    ``contract`` is the prompt contract the stage names — ``Stage.template_key``,
+    falling back to the stage key — and ``saved`` is ``Stage.prompt``, what
+    ``workflow_stages.prompt_body`` holds for *this* run (``None`` while it saved
+    none). A saved body that is only whitespace counts as no saved body, so a
+    stage is never left sending an empty prompt for no reason. ``None`` is the
+    answer when neither half has a body at all — ``test`` and ``pr`` ship an empty
+    one because they run no agent, and a contract nothing ships has none either —
+    which the caller turns into a stage that failed rather than an exception.
+
+    One rule, one place: the shipped ``implement``/``fix``/``review`` stages and a
+    gate a run spliced into its pipeline pick their body through here, so a run
+    that edited a prompt gets it wherever it edited it.
+
+    A body saved against a contract this module has no template for is ``None``
+    rather than the saved text: ``render_template`` can only fill a body for a
+    contract it knows the placeholders of, so returning the text here would be a
+    ``SlopChurnerError`` at the point the walk reaches the stage instead of the
+    "this stage has nothing to send" answer the caller can turn into a failed stage.
+    """
+    if contract not in DEFAULT_TEMPLATES:
+        return None
+    body = saved if (saved or "").strip() else DEFAULT_TEMPLATES.get(contract)
+    return body if (body or "").strip() else None
+
+
+def _body_or_shipped(contract: str, saved: str | None) -> str:
+    """``stage_body`` for a contract this module ships a body for: never ``None``."""
+    body = stage_body(contract, saved)
+    if body is None:
+        raise SlopChurnerError(
+            f"prompt contract {contract!r} has no body to send — this run saved "
+            f"none and none is shipped (shipped prompts: "
+            f"{', '.join(sorted(k for k, v in DEFAULT_TEMPLATES.items() if v))})")
+    return body
+
+
+def implement_values(task) -> dict[str, str]:
+    """The values an implementing stage's body is rendered with: the task, in full."""
+    return {
+        "{task_id}": task.id,
+        "{title}": task.title,
+        "{description}": task.description,
+    }
+
+
+def implement_prompt(task, body: str | None = None) -> str:
+    """What an implement stage tells its agent — ``body`` when this run saved one."""
+    return render_template("implement", _body_or_shipped("implement", body),
+                           implement_values(task))
 
 
 def _review_base_block(base_commit: str | None) -> str:
@@ -342,33 +388,55 @@ def _review_test_block(test_output: str | None) -> str:
     return out
 
 
+def gate_values(task, base_commit: str | None,
+                test_output: str | None) -> dict[str, str]:
+    """The values a *checking* stage's body is rendered with.
+
+    The self-review stage's own placeholder set, shared with every other gate
+    stage a walk runs. A stage a run added borrows that contract (its
+    ``Stage.template_key`` defaults to ``review``), and what it borrows is the
+    evidence, not just the wording: the task it is checking, the commit range the
+    change actually lives in, and what the test stage reported. A gate that had to
+    invent that for itself would be reviewing the task's promises instead of the
+    worktree.
+    """
+    return {
+        "{task_id}": task.id,
+        "{title}": task.title,
+        "{description}": task.description,
+        "{base}": _review_base_block(base_commit),
+        "{test_output}": _review_test_block(test_output),
+    }
+
+
 def review_prompt(task, base_commit: str | None = None,
-                  test_output: str | None = None) -> str:
+                  test_output: str | None = None,
+                  body: str | None = None) -> str:
+    """What the self-review stage tells its reviewer — ``body`` when it has one."""
     return render_template(
         "review",
-        DEFAULT_TEMPLATES["review"],
-        {
-            "{task_id}": task.id,
-            "{title}": task.title,
-            "{description}": task.description,
-            "{base}": _review_base_block(base_commit),
-            "{test_output}": _review_test_block(test_output),
-        },
+        _body_or_shipped("review", body),
+        gate_values(task, base_commit, test_output),
     )
 
 
-def fix_prompt(task, stage: str, error: str) -> str:
+def fix_values(task, stage: str, error: str) -> dict[str, str]:
+    """The values the repair stage's body is rendered with: which gate failed, what
+    it printed, and which attempt this is. The newest part of a long log is kept.
+    """
     error = (error or "").strip()
     if len(error) > 12000:
         error = "...[truncated]...\n" + error[-12000:]
-    return render_template(
-        "fix",
-        DEFAULT_TEMPLATES["fix"],
-        {
-            "{task_id}": task.id,
-            "{title}": task.title,
-            "{stage}": stage,
-            "{iteration}": task.iterations,
-            "{error}": error or "(no log captured)",
-        },
-    )
+    return {
+        "{task_id}": task.id,
+        "{title}": task.title,
+        "{stage}": stage,
+        "{iteration}": task.iterations,
+        "{error}": error or "(no log captured)",
+    }
+
+
+def fix_prompt(task, stage: str, error: str, body: str | None = None) -> str:
+    """What a fix stage tells its agent — ``body`` when this run saved one."""
+    return render_template("fix", _body_or_shipped("fix", body),
+                           fix_values(task, stage, error))

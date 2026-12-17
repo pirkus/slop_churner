@@ -22,8 +22,20 @@ What is covered:
 * ``validate()`` accepting both default graphs and rejecting: an unknown edge
   target, a missing ``fail`` edge at *every* gate of both graphs, a missing
   ``pass`` edge, a stage with no way onward, an unreachable stage, a missing entry
-  or terminal, an unknown outcome, and a cycle that bypasses ``fix`` — while
-  accepting the cycles the fix loop is allowed to form;
+  or terminal, an unknown outcome, a terminal that runs a handler or still leads on,
+  and a cycle that bypasses ``fix`` — while accepting the cycles the fix loop is
+  allowed to form;
+* reshaping a graph: ``add_stage`` splicing a gate onto a transition and
+  ``insert_before`` landing a stage in front of one — taking over every transition that
+  led to it, becoming the entry when it lands in front of the entry, and giving the
+  stage it preceded the ``fail`` edge its retry used to be — ``remove_stage`` joining
+  what led to it to what it led on to — which is exactly the ``self_review=False``
+  pipeline, edge for edge — the terminal/``fix`` stages it refuses and the way removing
+  the stage at the front hands the start to the stage that stage led to, ``set_edge``
+  re-aiming the one transition a stage has per outcome, ``remove_edge``, ``set_entry``
+  moving which stages open an iteration (naming the stages such a move strands, rather
+  than leaving that to ``validate()`` five checks later), and ``batch`` validating a
+  two-step relink that no intermediate graph validates;
 * the prose that lists the graph agreeing with the graph itself — the edges
   ``default_workflow`` spells out and the order ``stages_in_order`` names;
 * the graph's plumbing stays pure and its handler/template names are the ones
@@ -47,11 +59,19 @@ from slop_churner.workflow import (  # noqa: E402
     DONE,
     FAIL,
     FIX,
+    GATE_NONE,
+    GATE_VERDICT,
+    HANDLER_KINDS,
     IMPLEMENT,
+    NOOP,
+    OPEN_PR,
     OUTCOMES,
     PASS,
     PR,
     REVIEW,
+    RUN_AGENT,
+    RUN_COMMAND,
+    RUN_TESTS,
     TEST,
     Edge,
     Stage,
@@ -98,16 +118,22 @@ def _error_message(wf: Workflow) -> str:
     return ""
 
 
-def expect_error(name: str, wf: Workflow, *needles: str) -> None:
-    """validate() must raise SlopChurnerError naming each of ``needles``."""
+def expect_error(name: str, wf_or_call, *needles: str) -> None:
+    """A graph check must raise `SlopChurnerError` naming each of ``needles``.
+
+    Pass the ``Workflow`` (its ``validate()`` is what is called) or the call itself
+    — the reshaping checks need the latter, because refusing an edit is the edit
+    method's own decision, made before it hands the graph to ``validate()``.
+    """
+    call = wf_or_call.validate if isinstance(wf_or_call, Workflow) else wf_or_call
     try:
-        wf.validate()
+        call()
     except SlopChurnerError as exc:
         message = str(exc)
         for needle in needles:
             check(name, needle in message, message)
         return
-    raise AssertionError(f"{name}: validate() accepted a broken graph")
+    raise AssertionError(f"{name}: the graph was accepted when it must be refused")
 
 
 # ---------------------------------------------------------------------------
@@ -542,9 +568,11 @@ def test_to_dict_is_json_safe_and_shape_is_stable() -> None:
           payload["edges"])
     check("stage entries carry every field",
           all(set(s) == {"key", "label", "handler", "template_key", "optional",
-                         "enabled"} for s in payload["stages"].values()),
+                         "enabled", "gate", "command", "prompt"}
+              for s in payload["stages"].values()),
           list(payload["stages"].values()))
-    stage = Stage("lint", "Lint", "run_cmd", None, optional=True, enabled=False)
+    stage = Stage("lint", "Lint", "run_command", None, optional=True, enabled=False,
+                  command="ruff check .")
     check("Stage round-trips on its own", Stage.from_dict(stage.to_dict()) == stage)
     edge = Edge(TEST, FAIL, FIX)
     check("Edge round-trips on its own", Edge.from_dict(edge.to_dict()) == edge)
@@ -612,7 +640,10 @@ def test_validate_rejects_a_stage_with_no_way_onward() -> None:
 
 def test_validate_rejects_an_unreachable_stage() -> None:
     wf = _graph()
-    wf.stages["lint"] = Stage("lint", "Lint", "run_cmd")
+    # A stage the graph has but no transition reaches: the handler it names is one
+    # the runner does implement, so the refusal is about the graph's shape rather
+    # than the stage's kind (see `test_validate_rejects_a_handler_no_runner_runs`).
+    wf.stages["lint"] = Stage("lint", "Lint", "run_command", command="ruff check .")
     # Reachable-looking edges, but nothing leads to 'lint' — the graph has a
     # stage no run will ever execute.
     wf.edges += [Edge("lint", PASS, TEST), Edge("lint", FAIL, FIX)]
@@ -627,9 +658,19 @@ def test_validate_rejects_a_cycle_that_bypasses_fix() -> None:
                 else e for e in wf.edges]
     expect_error("cycle bypassing fix rejected", wf, FIX, "cycle")
 
-    wf2 = _graph()
-    wf2.edges += [Edge(DONE, PASS, TEST)]
-    expect_error("terminal cycle rejected", wf2, FIX, "cycle")
+    wf2 = Workflow(
+        stages=_graph().stages,
+        # A passing review re-runs the tests, and the fix stage hands off to the PR
+        # stage instead: test -> review -> test repeats with no repair stage in it,
+        # while every stage stays reachable and the terminal still ends the walk.
+        edges=[Edge(IMPLEMENT, PASS, TEST), Edge(TEST, PASS, REVIEW),
+               Edge(TEST, FAIL, FIX), Edge(REVIEW, PASS, TEST),
+               Edge(REVIEW, FAIL, FIX), Edge(FIX, PASS, PR),
+               Edge(PR, FAIL, FIX), Edge(PR, PASS, DONE)],
+        entry=IMPLEMENT,
+        terminal=DONE,
+    )
+    expect_error("cycle between two gates rejected", wf2, FIX, "cycle")
 
     wf3 = _graph()
     wf3.edges += [Edge(TEST, FAIL, TEST)]
@@ -743,8 +784,8 @@ def test_module_is_pure() -> None:
         elif isinstance(node, ast.ImportFrom):
             imported.append(("." * node.level) + (node.module or ""))
     check("workflow imports only graph plumbing",
-          set(imported) <= {"__future__", "collections", "dataclasses", "typing",
-                            ".errors"}, imported)
+          set(imported) <= {"__future__", "collections", "contextlib", "dataclasses",
+                            "typing", ".errors"}, imported)
     check("workflow imports no runner/engine/git/IO module",
           not any(name.lstrip(".").split(".")[0] in
                   {"runner", "engine", "subprocess", "os", "sys", "json",
@@ -775,6 +816,486 @@ def test_default_templates_are_the_ones_prompts_exposes() -> None:
 
 
 # ---------------------------------------------------------------------------
+# Reshaping a graph: adding a stage, taking one out, re-aiming a transition
+# ---------------------------------------------------------------------------
+
+def _lint_stage(**over) -> Stage:
+    """A stage a run would add: its own shell gate, `test --pass--> lint --> …"""
+    return Stage("lint", "Lint gate", RUN_COMMAND, command="ruff check .", **over)
+
+
+def test_add_stage_splices_a_gate_onto_a_transition() -> None:
+    wf = _graph()
+    before = wf.to_dict()
+    wf.add_stage(_lint_stage(), source=TEST, outcome=PASS)
+
+    check("the new stage is in the graph", "lint" in wf.stages, sorted(wf.stages))
+    check("the test stage now leads to it", wf.next_stage(TEST, PASS).key == "lint")
+    check("it passes on to what the test stage used to reach",
+          wf.next_stage("lint", PASS).key == REVIEW)
+    check("and fails back to fix", wf.next_stage("lint", FAIL).key == FIX)
+    check("the transition it spliced is gone", (TEST, PASS, REVIEW) not in _edges(wf),
+          _edges(wf))
+    check("its edges are declared where the spliced one was",
+          _edges(wf) == [(IMPLEMENT, PASS, TEST), (TEST, PASS, "lint"),
+                         ("lint", PASS, REVIEW), ("lint", FAIL, FIX),
+                         (TEST, FAIL, FIX), (REVIEW, PASS, PR), (REVIEW, FAIL, FIX),
+                         (PR, FAIL, FIX), (PR, PASS, DONE), (FIX, PASS, TEST)],
+          _edges(wf))
+    check("the reshaped graph validates", wf.validate() is None, _edges(wf))
+    check("it is a gate, so it has to be able to fail", "lint" in _keys(wf.gates()),
+          _keys(wf.gates()))
+    check("it does not open an iteration", "lint" not in wf.iteration_starts(),
+          wf.iteration_starts())
+    check("entry and terminal are untouched", (wf.entry, wf.terminal) == (IMPLEMENT, DONE))
+    check("traversal reaches it where the splice put it",
+          _keys(wf.stages_in_order())
+          == [IMPLEMENT, TEST, "lint", FIX, REVIEW, PR, DONE],
+          _keys(wf.stages_in_order()))
+    check("a reshaped graph round-trips through JSON",
+          Workflow.from_dict(wf.to_dict()) == wf, wf.to_dict())
+    check("splicing out what was spliced in gives the original graph",
+          (wf.remove_stage("lint"), wf.to_dict())[1] == before, _edges(wf))
+
+
+def test_insert_before_takes_over_every_way_into_a_stage() -> None:
+    """``insert_before`` names the stage to land in front of, not a transition."""
+    wf = _graph()
+    before = wf.to_dict()
+    wf.insert_before(Stage("sec", "Security check", RUN_COMMAND, command="bandit -q -r ."),
+                     before=PR)
+
+    check("every transition into the stage now leads to the new one",
+          wf.next_stage(REVIEW, PASS).key == "sec", _edges(wf))
+    check("and the new stage leads on to the stage it preceded",
+          wf.next_stage("sec", PASS).key == PR, _edges(wf))
+    check("with its own failure back to the repair stage",
+          wf.next_stage("sec", FAIL).key == FIX, _edges(wf))
+    check("a transition into the same stage that this call was not told about stays",
+          wf.next_stage(REVIEW, FAIL).key == FIX, _edges(wf))
+    check("and the stage it precedes keeps its own transitions",
+          wf.next_stage(PR, PASS).key == DONE and wf.next_stage(PR, FAIL).key == FIX,
+          _edges(wf))
+    check("the graph validates", wf.validate() is None, _edges(wf))
+    check("the new stage is a gate", "sec" in _keys(wf.gates()), _keys(wf.gates()))
+    check("traversal reaches it where the stage it preceded was",
+          _keys(wf.stages_in_order())
+          == [IMPLEMENT, TEST, REVIEW, FIX, "sec", PR, DONE],
+          _keys(wf.stages_in_order()))
+    check("taking it back out gives the original graph",
+          (wf.remove_stage("sec"), wf.to_dict())[1] == before, _edges(wf))
+
+
+def test_insert_before_the_entry_moves_the_front_of_the_pipeline() -> None:
+    """The only way to add a stage before everything else, stated as one call."""
+    wf = _graph()
+    wf.insert_before(Stage("triage", "Triage", RUN_AGENT, template_key=REVIEW),
+                     before=IMPLEMENT)
+
+    check("the new stage is the stage an iteration starts from",
+          (wf.entry, wf.iteration_starts()) == ("triage", ["triage", FIX]),
+          _edges(wf))
+    check("it leads on to the stage it preceded",
+          wf.next_stage("triage", PASS).key == IMPLEMENT, _edges(wf))
+    check("implement is now a stage inside an iteration, so its failure is a "
+          "transition rather than the loop's retry",
+          wf.next_stage(IMPLEMENT, FAIL).key == FIX, _edges(wf))
+    check("and it is a gate now", IMPLEMENT in _keys(wf.gates()), _keys(wf.gates()))
+    check("the graph validates", wf.validate() is None, _edges(wf))
+    check("traversal starts at the new stage",
+          _keys(wf.stages_in_order())[0] == "triage", _keys(wf.stages_in_order()))
+
+    wf.remove_stage("triage")
+    check("removing the front stage hands the start back to the stage it led to",
+          (wf.entry, wf.iteration_starts()) == (IMPLEMENT, [IMPLEMENT, FIX]),
+          _edges(wf))
+    check("with nothing left pointing at the stage that went",
+          not [e for e in wf.edges if "triage" in (e.source, e.target)], _edges(wf))
+    check("and the failure edge the insertion stated, which is the routing the "
+          "runner already performed",
+          wf.next_stage(IMPLEMENT, FAIL).key == FIX and wf.validate() is None,
+          _edges(wf))
+
+
+def test_insert_before_refuses_the_places_it_cannot_stand() -> None:
+    wf = _graph()
+    before = wf.to_dict()
+    cases = (
+        ("in front of the terminal stage",
+         lambda: wf.insert_before(_lint_stage(), before=DONE),
+         (DONE, "terminal", "add_stage")),
+        ("at a key the graph already has",
+         lambda: wf.insert_before(Stage(TEST, "Dupe", RUN_TESTS, gate=GATE_NONE),
+                                  before=PR),
+         (TEST, "already has")),
+        ("in front of a stage this graph does not have",
+         lambda: wf.insert_before(_lint_stage(), before="nope"), ("nope",)),
+    )
+    for name, call, needles in cases:
+        expect_error(f"insert_before refuses to stand {name}", call, *needles)
+        check(f"and the graph is untouched after {name}", wf.to_dict() == before,
+              _edges(wf))
+
+
+def test_add_stage_onto_the_failure_path_leaves_both_outcomes_at_fix() -> None:
+    """A gate on the failure path still has to be able to fail, so both go to fix."""
+    wf = _graph()
+    wf.add_stage(Stage("triage", "Triage", RUN_AGENT, template_key=REVIEW),
+                 source=TEST, outcome=FAIL)
+    check("the failing test routes through the new stage",
+          wf.next_stage(TEST, FAIL).key == "triage", _edges(wf))
+    check("and triage sends either outcome to the repair stage",
+          [wf.next_stage("triage", outcome).key for outcome in OUTCOMES] == [FIX, FIX],
+          _edges(wf))
+    check("the cycle it forms passes through fix, so it validates",
+          wf.validate() is None, _edges(wf))
+
+
+def test_add_stage_refuses_what_could_not_run() -> None:
+    """Every refusal leaves the graph byte for byte what it was."""
+    wf = _graph()
+    before = wf.to_dict()
+    for name, call, needles in (
+        ("a key the graph already has",
+         lambda: wf.add_stage(Stage(TEST, "Tests", RUN_TESTS), source=IMPLEMENT),
+         (TEST, "already has")),
+        ("a stage with no edges at all",
+         lambda: wf.add_stage(_lint_stage(), source=DONE), (DONE, "no outgoing edges")),
+        ("an outcome the loop cannot produce",
+         lambda: wf.add_stage(_lint_stage(), source=TEST, outcome="maybe"),
+         ("maybe", "pass", "fail")),
+        ("a handler no runner implements",
+         lambda: wf.add_stage(Stage("x", "X", "teleport"), source=TEST),
+         ("teleport", "does not implement")),
+        ("a gate value the runner cannot parse",
+         lambda: wf.add_stage(Stage("x", "X", RUN_AGENT, gate="vibes"), source=TEST),
+         ("vibes", GATE_NONE, GATE_VERDICT)),
+        ("a command stage with no command",
+         lambda: wf.add_stage(Stage("x", "X", RUN_COMMAND), source=TEST),
+         ("command", "carries none")),
+    ):
+        expect_error(f"add_stage refuses {name}", call, *needles)
+        check(f"and the graph is untouched by the refusal: {name}",
+              wf.to_dict() == before, _edges(wf))
+
+    # A graph with no `fix` stage has nothing for a spliced gate to fail back to.
+    # (Which is why such a graph is already unusual: every gate it has must fail
+    # somewhere, and with no repair stage the only places left are further stages.)
+    no_fix = Workflow(
+        stages={IMPLEMENT: Stage(IMPLEMENT, "Implement", RUN_AGENT, IMPLEMENT,
+                                 gate=GATE_NONE),
+                TEST: Stage(TEST, "Tests", RUN_TESTS, gate=GATE_NONE),
+                PR: Stage(PR, "PR merge", OPEN_PR, gate=GATE_NONE),
+                DONE: Stage(DONE, "Done", NOOP, gate=GATE_NONE)},
+        edges=[Edge(IMPLEMENT, PASS, TEST), Edge(TEST, PASS, PR),
+               Edge(TEST, FAIL, PR), Edge(PR, PASS, DONE), Edge(PR, FAIL, DONE)],
+        entry=IMPLEMENT,
+        terminal=DONE,
+    )
+    no_fix.validate()
+    check("a fix-less graph validates when every gate still fails somewhere",
+          no_fix.validate() is None, _edges(no_fix))
+    expect_error("add_stage refuses a graph with no fix stage",
+                 lambda: no_fix.add_stage(_lint_stage(), source=TEST), FIX, "fail back to")
+
+
+def test_remove_stage_joins_what_led_to_it_to_what_it_led_on_to() -> None:
+    """Removing the optional review stage is today's `self_review=False` pipeline."""
+    wf = _graph()
+    wf.remove_stage(REVIEW)
+    check("removing review gives the review-disabled graph, edge for edge",
+          wf.to_dict() == default_workflow(self_review=False).to_dict(),
+          (_edges(wf), _edges(default_workflow(self_review=False))))
+    check("a green test passes straight to the PR stage",
+          wf.next_stage(TEST, PASS).key == PR)
+    check("a red test still routes to fix", wf.next_stage(TEST, FAIL).key == FIX)
+    check("the removed stage is gone from the stage set", REVIEW not in wf.stages,
+          sorted(wf.stages))
+    check("no edge still names it",
+          not any(REVIEW in (e.source, e.target) for e in wf.edges), _edges(wf))
+
+    # Same-outcome routing: the edge that led to a removed gate follows that gate's
+    # own failure edge, not its success one.
+    wf2 = _graph()
+    wf2.add_stage(Stage("triage", "Triage", RUN_AGENT, template_key=REVIEW),
+                  source=REVIEW, outcome=FAIL)
+    wf2.remove_stage("triage")
+    check("a removed stage's failure target is what its failure edge keeps",
+          (REVIEW, FAIL, FIX) in _edges(wf2), _edges(wf2))
+    check("and the graph is the one before it was added", wf2.to_dict() == _graph().to_dict(),
+          _edges(wf2))
+
+
+def test_remove_stage_refuses_the_stages_a_pipeline_needs() -> None:
+    for key, needles in ((DONE, (DONE, "terminal stage", "set_terminal")),
+                         (FIX, (FIX, "cycle", "routes back"))):
+        wf = _graph()
+        before = wf.to_dict()
+        expect_error(f"remove_stage refuses to remove {key}",
+                     lambda key=key: wf.remove_stage(key), *needles)
+        check(f"and the graph is untouched: {key}", wf.to_dict() == before, _edges(wf))
+
+    # The entry stage is the one removal can be defined for: nothing leads into it,
+    # so removing it hands the start of the iteration to the stage it led to. That is
+    # how a stage inserted in front of the pipeline is taken back out. The store is
+    # what refuses to do it to a stage a run did not add (workflow_db_test).
+    wf = _graph()
+    wf.remove_stage(IMPLEMENT)
+    check("removing the first stage hands the start to the next one",
+          wf.entry == TEST and IMPLEMENT not in wf.stages, _edges(wf))
+    check("and the pipeline still walks", wf.validate() is None, _edges(wf))
+    check("with nothing left pointing at the stage that went",
+          not [e for e in wf.edges if IMPLEMENT in (e.source, e.target)], _edges(wf))
+
+
+def test_set_edge_reaims_one_transition() -> None:
+    wf = _graph()
+    wf.set_edge(TEST, FAIL, PR)
+    check("the failing test now goes to the PR stage",
+          wf.next_stage(TEST, FAIL).key == PR, _edges(wf))
+    check("re-aiming replaced the edge rather than adding a second one",
+          len(wf.edges) == 8 and sum(1 for e in wf.edges
+                                     if (e.source, e.outcome) == (TEST, FAIL)) == 1,
+          _edges(wf))
+
+    # An outcome a stage did not have: `implement` is one of the two stages an
+    # iteration starts from, so its failure used to be the loop's retry; giving it
+    # an edge means the graph routes it instead, which the module documents as
+    # accepted.
+    wf2 = _graph()
+    wf2.set_edge(IMPLEMENT, FAIL, FIX)
+    check("a stage an iteration starts from may be given a failure edge",
+          wf2.next_stage(IMPLEMENT, FAIL).key == FIX, _edges(wf2))
+    check("and the graph still validates", wf2.validate() is None, _edges(wf2))
+
+    # Refused, graph untouched: a target the graph does not have, and a re-aim that
+    # orphans a stage.
+    before = _graph().to_dict()
+    wf3 = _graph()
+    expect_error("set_edge refuses a stage the graph does not have",
+                 lambda: wf3.set_edge(TEST, PASS, "nope"), "nope", "unknown stage")
+    check("graph untouched", wf3.to_dict() == before, _edges(wf3))
+    wf4 = _graph()
+    expect_error("set_edge refuses to orphan a stage",
+                 lambda: wf4.set_edge(TEST, PASS, PR), REVIEW, "unreachable")
+    check("graph untouched", wf4.to_dict() == before, _edges(wf4))
+
+
+def test_remove_edge_refuses_a_graph_left_unrunnable() -> None:
+    wf = _graph()
+    before = wf.to_dict()
+    expect_error("removing a stage's only way onward is refused",
+                 lambda: wf.remove_edge(TEST, PASS), TEST, "no way onward")
+    expect_error("removing a gate's failure path is refused",
+                 lambda: wf.remove_edge(REVIEW, FAIL), REVIEW, "no failure path")
+    check("neither refusal changed the graph", wf.to_dict() == before, _edges(wf))
+
+    # The one edge whose removal is a legal unlink: an outcome a stage an iteration
+    # starts from does not need.
+    wf.set_edge(IMPLEMENT, FAIL, FIX)
+    wf.remove_edge(IMPLEMENT, FAIL)
+    check("unlinking then relinking returns the original graph",
+          wf.to_dict() == before, _edges(wf))
+
+
+def test_validate_rejects_a_terminal_that_runs_or_leads_on() -> None:
+    """The stage a task is finished at ends the walk; it does not run or route."""
+    # 'halt' is a no-op junction: it runs nothing and passes on to the terminal.
+    # Making it the terminal instead means it must stop leading on.
+    wf = _graph()
+    wf.add_stage(Stage("halt", "Halted", NOOP, gate=GATE_NONE), source=PR, outcome=PASS)
+    wf.terminal = "halt"
+    expect_error("a terminal that still leads on is refused", wf.validate,
+                 "halt", "leads on", DONE)
+
+    wf2 = _graph()
+    wf2.terminal = TEST
+    expect_error("a terminal that runs a handler is refused", wf2.validate,
+                 TEST, "ends the walk", RUN_TESTS)
+
+
+def test_batch_validates_a_relink_once_and_reverts_the_whole_block() -> None:
+    """Moving the terminal is a two-step reshape: only the pair validates.
+
+    'End the walk at a new no-op stage' needs the new stage to stop leading on and
+    the old terminal to leave the graph, and no graph between those two steps is
+    runnable — so per-call validation refuses it and `batch` accepts it.
+    """
+    wf = _graph()
+    wf.add_stage(Stage("halt", "Halted", NOOP, gate=GATE_NONE), source=PR, outcome=PASS)
+    with wf.batch():
+        wf.remove_edge("halt", PASS)
+        wf.remove_edge("halt", FAIL)
+        wf.set_terminal("halt")
+        wf.remove_stage(DONE)
+    check("the block produced a graph that validates", wf.validate() is None, _edges(wf))
+    check("the walk now ends at the new stage", wf.terminal == "halt", wf.terminal)
+    check("the old terminal is gone", DONE not in wf.stages, sorted(wf.stages))
+    check("no stage leads out of the terminal",
+          not any(e.source == "halt" for e in wf.edges), _edges(wf))
+    check("the stage that led to it leads to the new terminal instead",
+          wf.next_stage(PR, PASS).key == "halt", _edges(wf))
+    check("every remaining stage is still reachable", wf.validate() is None, _edges(wf))
+
+    # A block whose result cannot run is reverted whole, not half-applied.
+    wf2 = _graph()
+    before = wf2.to_dict()
+    try:
+        with wf2.batch():
+            wf2.remove_edge(TEST, PASS)
+            wf2.set_edge(REVIEW, PASS, REVIEW)   # a gate leading only to itself
+    except SlopChurnerError:
+        pass
+    check("a refused batch changed nothing", wf2.to_dict() == before, _edges(wf2))
+
+
+def test_set_entry_moves_which_stages_open_an_iteration() -> None:
+    """The entry stage is a choice, and moving it moves the gate rules with it."""
+    wf = _graph()
+    before = wf.to_dict()
+    expect_error("moving the entry to the terminal is refused",
+                 lambda: wf.set_entry(DONE), "move the entry stage", DONE,
+                 "no stage leading to them")
+    check("the refusal left the graph alone", wf.to_dict() == before, _edges(wf))
+    check("because the entry has no way in, so the move strands the stages only it "
+          "reached — named here rather than five checks later as 'unreachable'",
+          (IMPLEMENT, FAIL) not in {(e.source, e.outcome) for e in _graph().edges})
+
+    # `implement` stops being the stage an iteration starts at, so it becomes an
+    # ordinary gate — which is why it needs a failure edge first, and why the fix
+    # stage has to lead back to it: an entry is only an entry if everything is
+    # still reachable from it.
+    wf.set_edge(FIX, PASS, IMPLEMENT)
+    wf.set_edge(IMPLEMENT, FAIL, FIX)
+    wf.set_entry(TEST)
+    check("the walk starts at the test stage", wf.entry == TEST, wf.entry)
+    check("the stages an iteration starts from moved with it",
+          wf.iteration_starts() == [TEST, FIX], wf.iteration_starts())
+    check("the stage it replaced is now held to both outcomes",
+          IMPLEMENT in _keys(wf.gates()), _keys(wf.gates()))
+    check("and the graph validates", wf.validate() is None, _edges(wf))
+
+
+def test_a_batch_that_strands_a_stage_names_the_move_that_did_it() -> None:
+    """Deferring the check does not defer the diagnosis.
+
+    `set_entry` names what its move strands when it is called on its own. Inside a
+    `batch` — which is what `Store.edit_workflow` wraps every stored graph edit in —
+    an intermediate relink is allowed to strand something on its way to a new shape,
+    so the report lands at the end of the block instead. It has to say the same thing
+    there, because that is where a caller editing a run's stored pipeline hears it, and
+    "stage(s) unreachable" on its own hides that a fixed point moved: the operation the
+    caller actually wanted was `insert_before`.
+    """
+    def with_front_stage() -> Workflow:
+        wf = _graph()
+        wf.insert_before(Stage("triage", "Triage", RUN_AGENT, template_key=REVIEW),
+                         before=IMPLEMENT)
+        return wf
+
+    wf = with_front_stage()
+    check("the stage put in front of the first one is where an iteration starts",
+          wf.entry == "triage", wf.entry)
+    before = wf.to_dict()
+
+    batch_message = None
+    try:
+        with wf.batch():
+            wf.set_entry(IMPLEMENT)          # leaves 'triage' with nothing leading to it
+    except SlopChurnerError as exc:
+        batch_message = str(exc)
+    check("the end of the block reports the move, not just the orphaned stages",
+          batch_message is not None
+          and "cannot move the entry stage" in batch_message
+          and "triage" in batch_message and "insert_before" in batch_message,
+          batch_message)
+    check("the refused block put back every call in it",
+          wf.to_dict() == before, _edges(wf))
+
+    # One call at a time is the same fault, so it gets the same answer.
+    wf2 = with_front_stage()
+    try:
+        wf2.set_entry(IMPLEMENT)
+    except SlopChurnerError as exc:
+        check("a single reshaping call is refused in the same words",
+              str(exc) == batch_message, str(exc)[:130])
+    else:
+        raise AssertionError("moving the entry off the front stage must be refused")
+
+    # Only the moves made inside the block being validated are on record: a move that
+    # reported itself at the call, or that a finished block accepted, is not left behind
+    # to blame the next unrelated failure.
+    wf3 = _graph()
+    wf3.set_edge(FIX, PASS, IMPLEMENT)
+    wf3.set_edge(IMPLEMENT, FAIL, FIX)
+    wf3.set_entry(TEST)
+    check("a legal entry move, one call at a time, records nothing to blame later",
+          wf3.fixed_moves == [], wf3.fixed_moves)
+
+    wf4 = _graph()
+    wf4.add_stage(Stage("halt", "Halted", NOOP, gate=GATE_NONE), source=PR, outcome=PASS)
+    with wf4.batch():
+        wf4.remove_edge("halt", PASS)
+        wf4.remove_edge("halt", FAIL)
+        wf4.set_terminal("halt")
+        wf4.remove_stage(DONE)
+    check("a block that moved a fixed point and ended valid records nothing either",
+          wf4.fixed_moves == [], wf4.fixed_moves)
+    check("and the move it made is in the graph it left",
+          wf4.terminal == "halt" and DONE not in wf4.stages,
+          (wf4.terminal, list(wf4.stages)))
+
+
+def test_a_refused_reshape_puts_a_changed_stage_back() -> None:
+    """The rollback copies the stages, which is what lets it restore a changed one.
+
+    ``_reshaping`` holds a copy of the graph to put back when ``validate()`` refuses what a
+    reshaping call produced. Copying the stage *mapping* would be enough for the reshaping calls
+    themselves — none of them edit a stage that already exists — but ``Stage`` is an ordinary
+    mutable dataclass and a `batch` is a place a caller can edit one on the way to an edit that
+    gets refused. A rollback that shared the objects would restore the graph's shape with the
+    edited nodes still in it, and the caller would be holding a graph that is neither the one it
+    started with nor the one it asked for.
+    """
+    wf = _graph()
+    before = wf.to_dict()
+    implement = wf.stage(IMPLEMENT)
+    check("the graph hands out its own stage objects, which is the hazard",
+          wf.stage(IMPLEMENT) is implement, implement)
+
+    try:
+        with wf.batch():
+            wf.stage(IMPLEMENT).label = "Renamed on the way to a broken graph"
+            wf.stage(IMPLEMENT).gate = GATE_NONE
+            wf.stage(TEST).command = "rm -rf ."
+            wf.remove_stage(DONE)          # the terminal: this block is refused
+    except SlopChurnerError:
+        pass
+    else:
+        raise AssertionError("taking out the terminal stage must be refused")
+
+    check("every edit the refused block made was put back, the ones to stages included",
+          wf.to_dict() == before, wf.to_dict())
+    check("by copying, not by holding on to the objects the block edited",
+          wf.stage(IMPLEMENT) is not implement, wf.stage(IMPLEMENT))
+
+
+def test_handler_kinds_are_the_ones_the_runner_dispatches_on() -> None:
+    from slop_churner import runner
+
+    check("runner dispatches on the same kind names validate() accepts",
+          runner.HANDLER_KINDS is HANDLER_KINDS, HANDLER_KINDS)
+    check("the shipped graph's stages all name a kind",
+          all(stage.handler in HANDLER_KINDS
+              for stage in default_workflow().stages.values()),
+          {stage.key: stage.handler for stage in default_workflow().stages.values()})
+    check("only the shipped terminal names no handler",
+          [stage.key for stage in default_workflow().stages.values()
+           if stage.handler == NOOP] == [DONE],
+          [stage.key for stage in default_workflow().stages.values()])
+
+
+# ---------------------------------------------------------------------------
 
 
 def main() -> int:
@@ -802,6 +1323,22 @@ def main() -> int:
         test_validate_rejects_a_missing_entry_or_terminal,
         test_validate_rejects_an_unusable_edge_or_stage_key,
         test_a_valid_custom_graph_is_accepted,
+        test_add_stage_splices_a_gate_onto_a_transition,
+        test_insert_before_takes_over_every_way_into_a_stage,
+        test_insert_before_the_entry_moves_the_front_of_the_pipeline,
+        test_insert_before_refuses_the_places_it_cannot_stand,
+        test_add_stage_onto_the_failure_path_leaves_both_outcomes_at_fix,
+        test_add_stage_refuses_what_could_not_run,
+        test_remove_stage_joins_what_led_to_it_to_what_it_led_on_to,
+        test_remove_stage_refuses_the_stages_a_pipeline_needs,
+        test_set_edge_reaims_one_transition,
+        test_remove_edge_refuses_a_graph_left_unrunnable,
+        test_validate_rejects_a_terminal_that_runs_or_leads_on,
+        test_batch_validates_a_relink_once_and_reverts_the_whole_block,
+        test_set_entry_moves_which_stages_open_an_iteration,
+        test_a_batch_that_strands_a_stage_names_the_move_that_did_it,
+        test_a_refused_reshape_puts_a_changed_stage_back,
+        test_handler_kinds_are_the_ones_the_runner_dispatches_on,
         test_module_is_pure,
         test_default_handlers_are_the_ones_runner_exposes,
         test_default_templates_are_the_ones_prompts_exposes,

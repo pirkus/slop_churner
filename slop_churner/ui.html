@@ -88,11 +88,13 @@
   .pill.awaiting_acceptance { color: #b085f5; border-color: #b085f5; }
   .pill.accepted { color: var(--green); border-color: var(--green); }
   .pill.rejected { color: var(--red); border-color: var(--red); }
-  .pill.implementing, .pill.testing, .pill.fixing, .pill.running { color: var(--amber); border-color: var(--amber); }
+  .pill.implementing, .pill.testing, .pill.fixing, .pill.running,
+  .pill.working { color: var(--amber); border-color: var(--amber); }
   .pill.done { color: var(--green); border-color: var(--green); }
   .pill.failed, .pill.error { color: var(--red); border-color: var(--red); }
   body.live .pill.implementing, body.live .pill.testing, body.live .pill.fixing,
-  body.live .pill.planning, body.live .pill.running { animation: pulse 1.4s ease-in-out infinite; }
+  body.live .pill.planning, body.live .pill.running,
+  body.live .pill.working { animation: pulse 1.4s ease-in-out infinite; }
   @keyframes pulse { 50% { opacity: .45; } }
 
   .empty { color: var(--dim); text-align: center; margin-top: 60px; }
@@ -206,9 +208,43 @@
   .wfsvg .wfarc.fail .wfhead { fill: var(--red); }
   .wfsvg .wfarc.pass .wfelabel { fill: var(--green); }
   .wfsvg .wfarc.fail .wfelabel { fill: var(--red); }
+  /* The affordance on a transition: the + on an edge's curve, which is how a stage
+     gets inserted into it (see wfArc / wfOpenAddStage). It colours like the edge it
+     sits on, and the SVG layer is `pointer-events: none` except for this group. */
+  .wfsvg .wfadd { pointer-events: auto; cursor: pointer; }
+  .wfsvg .wfadd .wfaddbg { fill: var(--panel); stroke: var(--border); stroke-width: 1.2; }
+  .wfsvg .wfadd .wfaddmark { font: 13px var(--mono); paint-order: stroke; stroke: var(--panel); stroke-width: 3px; }
+  .wfsvg .wfadd.pass .wfaddmark { fill: var(--green); }
+  .wfsvg .wfadd.fail .wfaddmark { fill: var(--red); }
+  .wfsvg .wfadd:hover .wfaddbg, .wfsvg .wfadd:focus .wfaddbg { stroke: var(--text); }
+  .wfsvg .wfadd:focus { outline: none; }
+  /* The outcome word on an editable arrow is the handle for moving that arrow (see
+     wfOpenAim), so it takes pointer events, shows itself as such, and is focusable. */
+  .wfsvg .wfarc .wfelabel.aimable { pointer-events: auto; cursor: pointer; text-decoration: underline dotted; }
+  .wfsvg .wfarc .wfelabel.aimable:hover { stroke-width: 5px; }
+  /* The form a + opens: what the new stage is called, what kind of thing it is,
+     and the instructions or command it carries. */
+  .wfaddform { border: 1px solid var(--border); border-radius: 8px; background: var(--panel2); padding: 10px 12px; margin-top: 12px; max-width: 560px; }
+  .wfaddform .wfaddhead { font-size: 12px; }
+  .wfaddform .wfaddkey { color: var(--dim); font: 11px var(--mono); margin-top: 3px; }
+  .wfaddform textarea { min-height: 84px; font: 12px/1.45 var(--mono); }
+  .wfaddform .wfaddbuttons { display: flex; gap: 6px; margin-top: 8px; }
+  .wfaddform .wfaddbuttons button { padding: 4px 10px; font-size: 12px; }
+  .wfaddform .wfaddbuttons button.wfinsert { background: var(--accent); color: #06121f; }
+  /* The other graph form: `move this transition`, the canvas shape of set_edge. */
+  .wfaimform { max-width: 420px; }
+  .wfaimform select.wfaimtarget { font: 12px var(--mono); }
+  .wfaimform .wfaddhead { font-weight: 600; }
   .wfnode { position: absolute; box-sizing: border-box; border: 1px solid var(--border); border-radius: 8px; background: var(--panel2); padding: 7px 8px; display: flex; flex-direction: column; }
   .wfnode .wfnodehead { display: flex; align-items: baseline; gap: 6px; }
   .wfnode .wflabel { font-weight: 600; }
+  /* An editable node's name is an input: the label is presentation, the key beside it
+     is history (see wfRenameStage / Store.set_stage_label). */
+  .wfnode .wfnodehead input.wflabel { font: inherit; font-weight: 600; color: inherit;
+    background: transparent; border: 1px solid transparent; border-radius: 4px;
+    padding: 1px 3px; min-width: 0; flex: 1; }
+  .wfnode .wfnodehead input.wflabel:hover, .wfnode .wfnodehead input.wflabel:focus {
+    border-color: var(--border); background: var(--panel); outline: none; }
   .wfnode .wfkey { color: var(--dim); font: 11px var(--mono); }
   .wfnode .wfstate { margin-left: auto; color: var(--dim); font: 11px var(--mono); }
   /* The terminal stage is where a task is finished, not another gate. */
@@ -224,6 +260,11 @@
   .wfnode .wfbuttons { display: flex; gap: 6px; margin-top: 6px; }
   .wfnode .wfbuttons button { padding: 4px 10px; font-size: 12px; }
   .wfnode .wfbuttons button.wfsave { background: var(--accent); color: #06121f; }
+  /* A stage the run added carries the way to take it back out; the stages every
+     pipeline ships do not (see `Store.remove_stage`: only an `optional` stage —
+     which in practice means one a run added, plus self-review — can go). */
+  .wfnode .wfbuttons button.wfremove { margin-left: auto; }
+  .wfnode .wfbuttons button.wfbefore { color: var(--dim); }
   /* An optional stage's switch: the same PUT /workflow the prompt editors use,
      so "does this run self-review?" is a box, not an API call the user has to
      know the shape of. */
@@ -241,12 +282,62 @@
   .wferr { color: var(--red); font-size: 11px; margin-top: 4px; white-space: pre-wrap; }
   .wfnote { color: var(--dim); font-size: 11px; margin-top: 4px; white-space: pre-wrap; }
   .wfnote.saved { color: var(--green); }
+  /* The saved-confirmation a panel has no node for (a removed stage): under the transition list. */
+  .wfnote.wfpanelnote { margin-top: 8px; }
   .wfedges { margin-top: 14px; }
   .wfedge { display: flex; align-items: center; gap: 8px; font: 12px var(--mono); color: var(--dim); }
   .wfedge .wfout { font-size: 11px; padding: 1px 9px; border-radius: 999px; border: 1px solid var(--dim); }
   .wfedge.pass .wfout { color: var(--green); border-color: var(--green); }
   .wfedge.fail .wfout { color: var(--red); border-color: var(--red); }
   .wfhint { color: var(--dim); font-size: 11px; margin-top: 10px; }
+
+  /* --- what the layout is drawn with ------------------------------------- */
+  /* The canvas is sized by the graph, then scaled into the panel: the box holds
+     the scaled size (a transform does not change layout size), the tools set it. */
+  .wftools { display: flex; align-items: center; gap: 6px; margin-top: 12px;
+    font: 11px var(--mono); color: var(--dim); flex-wrap: wrap; }
+  .wftools button { padding: 3px 9px; font-size: 11px; }
+  .wftools button[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); }
+  .wftools .wfzoomlevel { margin-left: auto; }
+  .wfzoom { overflow: auto; max-width: 100%; }
+  .wfcanvas { transform-origin: 0 0; }
+  /* The lanes the layout picked: the top band is the chain a task walks, the
+     bands under it are where a stage the graph only reaches by failing is kept. */
+  .wfsvg .wfband rect { fill: none; stroke: var(--border); stroke-width: 1;
+    stroke-dasharray: 2 6; opacity: .8; }
+  .wfsvg .wfband.spine rect { fill: rgba(120, 190, 255, .04); }
+  /* An outcome word on a plate of the panel's own colour, so a word stays legible
+     where two arrows cross under it. */
+  .wfsvg .wfplate { fill: var(--panel); stroke: var(--border); stroke-width: 1; }
+  .wfsvg .wfarc.pass .wfplate { stroke: var(--green); }
+  .wfsvg .wfarc.fail .wfplate { stroke: var(--red); }
+  /* The pass chain is the way a task is meant to travel: drawn heaviest. An
+     arrow this task already walked heavier still, and an arrow that runs against
+     the flow dashed, because it is the return leg of a loop, not the next step. */
+  .wfsvg .wfarc.spine .wfpath { stroke-width: 2.4; }
+  .wfsvg .wfarc.wfloop .wfpath { stroke-dasharray: 7 5; }
+  .wfsvg .wfarc[data-walked] .wfpath { stroke-width: 3; }
+  .wfsvg .wfarc[data-walked="1"] .wfpath { stroke-width: 2.2; }
+  .wfsvg .wfcount { fill: var(--accent); font: 10px var(--mono);
+    paint-order: stroke; stroke: var(--panel); stroke-width: 4px; }
+  /* Hovering a node holds its edges lit and the rest of the graph back. */
+  .wfcanvas[data-focus] .wfnode:not([data-lit]) { opacity: .4; }
+  .wfcanvas[data-focus] .wfarc:not([data-lit]) { opacity: .18; }
+  .wfcanvas[data-focus] .wfband rect { opacity: .35; }
+  .wfnode[data-lit] { border-color: var(--text); }
+  /* A stage the flagged task actually ran, apart from the stage it is stuck on:
+     a dot on the node the task passed through (see wfWalked). */
+  .wfnode[data-visited]::after { content: ""; position: absolute; top: -5px; right: -5px;
+    width: 9px; height: 9px; border-radius: 50%; background: var(--accent); }
+  .wfnode[data-visited].failed::after { background: var(--red); }
+  .wfnode .wfkey { cursor: pointer; }
+  .wfedge .wftimes { margin-left: auto; color: var(--accent); font-size: 11px; }
+  /* How to read the drawing: colour, weight, dash, dot. */
+  .wfkeyrow { display: flex; gap: 12px; flex-wrap: wrap; margin-top: 12px;
+    color: var(--dim); font: 11px var(--mono); }
+  .wfkeyitem.pass { color: var(--green); }
+  .wfkeyitem.fail { color: var(--red); }
+  .wfkeyitem.walked, .wfkeyitem.ran { color: var(--accent); }
 </style>
 </head>
 <body>
@@ -318,7 +409,7 @@
             <label for="f-isolation">isolation</label>
             <select id="f-isolation">
               <option value="none" selected>none (run on this host)</option>
-              <option value="firecracker">firecracker (microVM)</option>
+              <option value="bubblewrap">bubblewrap (sandbox)</option>
             </select>
             <div class="formhint" id="f-isolation-hint"></div>
           </div>
@@ -382,7 +473,8 @@ function fmtDur(x) {
 }
 
 const RUNNING_RUN = new Set(["queued", "planning", "running"]);
-const RUNNING_TASK = new Set(["implementing", "testing", "pr", "fixing"]);
+// Which task statuses are live is not a set here: it is `wfRunning`, next to the stage map, and
+// it has to answer for a status this list was written before (`working`) — see the canvas section.
 
 function pill(status) {
   const s = document.createElement("span");
@@ -471,6 +563,8 @@ async function selectRun(id) {
   // where a running task sits now. Task ids repeat across runs, so the memo is
   // emptied first.
   wfStageMemo.clear();
+  wfTrailMemo.clear();
+  wfPinned = null;                 // a neighbourhood held open belongs to the run it was held on
   wfNoteTranscript(steps);
   wfNoteStages(selectedTasks);
   await wfNoteFailedStage(canvasTask(selectedTasks));
@@ -586,14 +680,16 @@ function renderRun(data) {
 
   // tasks + the workflow canvas
   const wfTask = canvasTask(data.tasks);
-  selectedWorkflowTask = wfTask;
+  wfSetFlagged(wfTask);
   if (data.status === "awaiting_approval") {
     // The plan is what the user is editing here; the canvas follows it.
     d.appendChild(planReview(data));
     d.appendChild(workflowPanel(selectedWorkflow, wfTask));
+    wfFitWorkflow();
   } else {
     // Everywhere else the canvas answers 'which stage is the run on?'.
     d.appendChild(workflowPanel(selectedWorkflow, wfTask));
+    wfFitWorkflow();
     if (data.status === "awaiting_acceptance") d.appendChild(diffReview(data.id, data));
     if (data.status === "accepted" || data.status === "rejected") {
       const e = document.createElement("div");
@@ -1157,37 +1253,83 @@ const WF_STATUS_STAGE = {            // task status -> the stage doing it
   done: "done",
 };
 
+// `state.Status.WORKING`: the status the runner marks a task with for a stage the shipped
+// pipeline has no status of its own for — a stage a run added to its graph has a key of its
+// own, so no status-to-stage map can name it. It is a *live* status (a task sitting in one is
+// still resumable, and the runner is on a stage), but it names no stage: the canvas asks the
+// run's own records for that, which is what wfActiveKey resolves.
+const WF_WORKING = "working";
+
+// Is this the task the runner is standing on a stage of? Every status WF_STATUS_STAGE names
+// a stage for says so (`done` excepted: the walk is over there), and `working` says so without
+// saying where.
+function wfRunning(task) {
+  if (!task) return false;
+  return task.status === WF_WORKING
+    || (!!WF_STATUS_STAGE[task.status] && task.status !== "done");
+}
+
 // The stages of a run that carry a switch: `Store.set_stage_enabled` refuses any
 // other stage, so these (and only these) are drawn as checkboxes.
 function wfOptionalStages(workflow) {
   return ((((workflow || {}).stages) || []).filter((s) => s && s.optional));
 }
 
-// The canvas is a grid the SVG arrows are aimed at: node boxes have a fixed
-// size, so an edge can leave the side of a node that faces its target.
-const WF_COLS = 3;       // stages per canvas row before the rows wrap
-const WF_NODE_W = 212;   // px
-const WF_NODE_H = 186;   // px (room for an optional stage's enabled switch)
-const WF_GAP_X = 66;     // px between two nodes in a row: room for an arrow
-const WF_GAP_Y = 58;     // px between two rows
+// The canvas is a graph the SVG arrows are aimed at: node boxes have a fixed size
+// so an edge can leave the side that faces its target, several edges sharing a
+// side fan out along it, and the lanes the layout picks leave a channel under the
+// whole picture for the arrows that run against the flow.
+const WF_ORDER_COLS = 3;    // the `position` order layout: stages per row
+// What the server will accept for a stage's presentation, mirrored here so a form cannot type
+// past it: `store._STAGE_LABEL_LIMIT` / `store._STAGE_COMMAND_LIMIT` refuse the same lengths, and
+// refusing here is the difference between a field that stops and a 400 that says why.
+const WF_LABEL_LIMIT = 120;
+const WF_COMMAND_LIMIT = 2000;
+const WF_NODE_W = 190;      // px
+const WF_NODE_H = 182;      // px (room for an optional stage's enabled switch)
+const WF_GAP_X = 78;        // px between two columns: room for an arrow and its word
+const WF_GAP_Y = 84;        // px between two lanes
 const WF_PITCH_X = WF_NODE_W + WF_GAP_X;
 const WF_PITCH_Y = WF_NODE_H + WF_GAP_Y;
+const WF_CHANNEL_PAD = 26;  // px: between the last lane and the first return arrow
+const WF_CHANNEL_STEP = 28; // px: every further return arrow gets its own strip
+const WF_PORT_SPREAD = 30;  // px: how far apart two arrows on one node side land
+const WF_CORNER_R = 18;     // px: how sharply a routed arrow bends
 const WF_SVG_NS = "http://www.w3.org/2000/svg";
-const WF_HEAD_LEN = 11;  // px: arrowhead, drawn at the target port
-const WF_LABEL_T = 0.4;  // along the curve, nearer its source than its target
-const WF_LABEL_OFF = 9;  // px sideways from the curve, to the left of travel
+const WF_HEAD_LEN = 11;     // px: arrowhead, drawn at the target port
+const WF_LABEL_T = 0.38;    // along a curve: where the outcome word sits
+const WF_LABEL_OFF = 11;    // px sideways from the curve, to the left of travel
+const WF_LABEL_W = 6.2;     // px per character of the outcome word (11px mono)
+const WF_PLATE_H = 17;      // px: the plate the outcome word is written on
+const WF_ADD_T = 0.66;      // along a curve: where a transition's + sits
+const WF_ZOOM_MIN = 0.4;
+const WF_ZOOM_MAX = 1.5;
 
-// A failed task is not a stage: the node that stays flagged is the stage it was
-// on when it failed. Which stage that is comes from the server, not from what
-// this page happened to watch, so a run that failed before this page opened
-// flags the same node the live viewer saw fail:
-//   * a running task's status (`testing` → the `test` stage);
-//   * its transcript step keys, `<task_id>:<stage>` — what each agent stage left
-//     in the DB, and all an already-failed run has to say where it stopped.
+let wfMode = "flow";        // how the canvas lays the graph out (see wfLayout)
+let wfZoom = 1;             // what the canvas is scaled to, 1 being its own size
+let wfPinned = null;        // the node whose neighbourhood the canvas is holding lit
+
+// A failed task is not a stage, and neither is a stage a run added: what the canvas flags is the
+// stage the task was *on*. That comes from the run's own records rather than from what this page
+// happened to watch, so a run that stopped before this page opened flags the same node a live
+// viewer watched it stop on:
+//   * a running task's status (`testing` → the `test` stage) — and the one live status that names
+//     no stage, `working`, is answered by the two records below;
+//   * the live events that name a stage: the `stage` on every streamed agent line and on every
+//     step the runner reports (wfNoteLiveStage);
+//   * the transcript step keys, `<task_id>:<stage>` — what each agent stage left in the DB.
 const wfStageMemo = new Map();
+// The same rows also say *how a task got where it stopped*: the canvas draws the
+// transitions a task actually walked, so a run that fix-looped four times is
+// visible as four passes over the same arrow instead of a stage that is merely
+// flagged. Only the ordered rows answer that — wfStageMemo keeps the last one.
+const wfTrailMemo = new Map();     // task id -> the stages that task ran, in order
 let selectedWorkflowTask = null;   // the task whose status the canvas flags
+let selectedActiveKey = null;      // the stage on it the panel last drew (see wfSetFlagged)
 let selectedTasks = [];            // this run's task rows, patched by SSE/poll
 let wfSaved = null;                // {key, text}: the save the next panel confirms
+let wfAdding = null;               // where an insert form is open: a transition, or a stage to land in front of
+let wfAiming = null;               // the transition a "move this" form is open on
 
 function wfTaskId(t) {
   if (t == null) return null;
@@ -1196,13 +1338,29 @@ function wfTaskId(t) {
 }
 
 function wfNoteStage(t) {
-  const stage = WF_STATUS_STAGE[t.status];
+  // The task's own record of where it is wins over what its status implies, and is filed in the
+  // memo too: a later payload that carries only a status (an older task row, a poll that lost the
+  // field) still resolves to the stage the runner last said. Only from a status a walk is holding,
+  // for the same reason `wfActiveKey` gates it — the stage a previous attempt left on a re-queued
+  // task is not where that task is, and the memo is what a later payload is answered from.
+  const held = (wfRunning(t) || t.status === "failed") ? t.current_stage : null;
+  const stage = held || WF_STATUS_STAGE[t.status];
   const id = wfTaskId(t);
   if (stage && id != null) wfStageMemo.set(id, stage);
 }
 
 function wfNoteStages(tasks) {
   for (const t of (tasks || [])) wfNoteStage(t);
+}
+
+// One more stage on a task's trail. Consecutive duplicates are dropped: the same
+// stage re-started in a row is one visit, while `test -> fix -> test` is the loop
+// the count is meant to show.
+function wfTrailNote(id, stage) {
+  if (id == null || !stage) return;
+  const trail = wfTrailMemo.get(id) || [];
+  if (trail[trail.length - 1] !== stage) trail.push(stage);
+  wfTrailMemo.set(id, trail);
 }
 
 // Seed the memo from a run's persisted transcript: every per-task step key is
@@ -1214,8 +1372,32 @@ function wfNoteStages(tasks) {
 function wfNoteTranscript(steps) {
   for (const s of (steps || [])) {
     const m = /^(\d+):(.+)$/.exec(s.key || "");
-    if (m) wfStageMemo.set(m[1], m[2]);
+    if (m) { wfStageMemo.set(m[1], m[2]); wfTrailNote(m[1], m[2]); }
   }
+}
+
+// The live half of the same record: the runner names the stage on every `agent_output` line it
+// streams and on every `step` it reports, so the canvas learns which stage a task is on while
+// it is on it. This is the only answer a `working` status has — and it is the same record the
+// persisted transcript is built from, so a page that loads later reads the same stages.
+function wfNoteLiveStage(taskId, stage) {
+  if (taskId == null || !stage) return;
+  wfStageMemo.set(String(taskId), String(stage));
+  wfTrailNote(String(taskId), String(stage));
+}
+
+// One live event that names a stage, applied to the canvas: file the stage, then re-flag the task
+// the canvas follows so a `working` task's node moves when its stage does rather than only when its
+// status does (`wfFlagTask` redraws only on a change, so this is free for every other event).
+// `agent_output` and `step` both do this before their own drawing — a streamed line names the stage
+// streaming, a step names a stage that streams nothing — and it is the same record `wfActiveKey`
+// falls back to when a payload carries no `current_stage`.
+function wfLiveStageEvent(data, tasks) {
+  if (!data) return null;
+  wfNoteLiveStage(data.task_id, data.stage);
+  const followed = canvasTask(tasks);
+  if (followed) wfFlagTask(followed);
+  return followed;
 }
 
 // The stage a failed task stopped on, from that task's own step rows (`stage`
@@ -1229,14 +1411,39 @@ async function wfNoteFailedStage(task) {
   if (id == null || task.status !== "failed") return;
   try {
     const r = await api(`/api/runs/${selectedRun}/tasks/${id}`);
-    for (const s of ((r && r.steps) || [])) if (s.stage) wfStageMemo.set(id, s.stage);
+    const rows = ((r && r.steps) || []);
+    for (const s of rows) if (s.stage) wfStageMemo.set(id, s.stage);
+    // The step rows are the ordered record, so they replace the transcript's
+    // partial one (they name the stages that ran without streaming anything).
+    if (rows.some((s) => s.stage)) {
+      const trail = [];
+      for (const s of rows) if (s.stage && trail[trail.length - 1] !== s.stage) trail.push(s.stage);
+      wfTrailMemo.set(id, trail);
+    }
   } catch { /* nothing left to ask the server about */ }
 }
 
+// The transitions the flagged task walked, counted: `test --fail--> fix` drawn
+// three times heavier than the others is the answer to "how many times did this
+// one come back?". Only pairs the graph really joins are counted, so a transcript
+// that names a stage the runner never reached marks nothing rather than inventing
+// an edge.
+function wfWalked(task) {
+  const id = wfTaskId(task);
+  const trail = id == null ? null : wfTrailMemo.get(id);
+  if (!trail || trail.length < 2) return null;
+  const counts = new Map();
+  for (let i = 0; i + 1 < trail.length; i++) {
+    const key = `${trail[i]}\u0000${trail[i + 1]}`;
+    counts.set(key, (counts.get(key) || 0) + 1);
+  }
+  return { counts, visited: new Set(trail) };
+}
+
 // The event that flips a task to 'failed' is exactly the one the canvas must not
-// miss: 'failed' is not a stage, so re-pick the followed task from the run's
-// tasks (a failure is what canvasTask falls back to) and redraw — otherwise the
-// panel holds the previous stage as .active until the next poll or run_finished.
+// miss: 'failed' is not a stage (and neither is 'working'), so re-pick the followed task from
+// the run's tasks (a failure is what canvasTask falls back to) and redraw — otherwise the panel
+// holds the previous stage as .active until the next poll or run_finished.
 function wfFollowTask(task) {
   const id = wfTaskId(task);
   const at = selectedTasks.findIndex((t) => wfTaskId(t) === id);
@@ -1246,14 +1453,56 @@ function wfFollowTask(task) {
   wfFlagTask(canvasTask(selectedTasks));
 }
 
-// Redraw the canvas only when the task it flags changed: another task, or the
-// same one in another status (which is what turns .active into .failed).
+// The stage the canvas flags on the task it follows, in the order the answers can be trusted.
+//
+// First the task's own record: `Task.current_stage`, which the runner writes at the start of
+// every stage and clears at the terminal one. It names a stage of *this run's* pipeline, which no
+// status can do — `working` names no stage at all, and the statuses that name one name the shipped
+// stages, not a gate this run added. It is honoured only when it names a stage the canvas is
+// drawing: a task row outlives the pipeline it was written into (a resumed run keeps its task
+// rows), and flagging a node that is not on the canvas flags nothing.
+//
+// After that the run's records: wfStageMemo, fed by the live agent/step events
+// (wfNoteLiveStage), by the task rows themselves (wfNoteStage) and by the persisted transcript
+// keys, and refined for a failed task from its step rows (wfNoteFailedStage). That is what a task
+// row written before the runner recorded its stage, or a live task whose `task_updated` has not
+// arrived yet, is flagged from.
+function wfActiveKey(task) {
+  if (!task) return null;
+  // The stage a task names is only the answer while a walk is holding it: a task in one of the
+  // live statuses is on that stage, a failed one stopped on it. A queued task carries whatever
+  // the last walk left there — `retry`, `retry-failed` and a cancelled run all leave the record
+  // with a status that means "not running yet" — and a node lit for a task nothing is running is
+  // a lie on the canvas, so those fall through to the status table and the run's own records.
+  const held = (wfRunning(task) || task.status === "failed") ? task.current_stage : null;
+  if (held && (((selectedWorkflow || {}).stages) || [])
+        .some((s) => s && s.stage_key === held)) return held;
+  const named = WF_STATUS_STAGE[task.status];
+  if (named) return named;
+  const id = wfTaskId(task);
+  if (id == null || (task.status !== "failed" && task.status !== WF_WORKING)) return null;
+  return wfStageMemo.get(id) || null;
+}
+
+// Remember what the canvas flagged: the task, and the stage on it the panel drew. A redraw is
+// needed when either moves, which is why the stage is kept apart from the status — a task can
+// walk from one `working` stage straight into another with its status unchanged.
+function wfSetFlagged(task) {
+  selectedWorkflowTask = task || null;
+  selectedActiveKey = wfActiveKey(selectedWorkflowTask);
+}
+
+// Redraw the canvas only when the task it flags changed: another task, the same one in another
+// status (which is what turns .active into .failed), or the same status on another stage (what
+// moves a `working` task's node from one added gate to the next).
 function wfFlagTask(task) {
+  const key = wfActiveKey(task);
   const kept = task && selectedWorkflowTask
     && wfTaskId(task) === wfTaskId(selectedWorkflowTask)
-    && task.status === selectedWorkflowTask.status;
+    && task.status === selectedWorkflowTask.status
+    && key === selectedActiveKey;
   if (kept) return;
-  selectedWorkflowTask = task || null;
+  wfSetFlagged(task);
   refreshWorkflow();
 }
 
@@ -1262,7 +1511,7 @@ function wfFlagTask(task) {
 // running (every task is 'pending'), so no node is flagged.
 function canvasTask(tasks) {
   if (!tasks || !tasks.length) return null;
-  return tasks.find((t) => WF_STATUS_STAGE[t.status] && t.status !== "done")
+  return tasks.find((t) => wfRunning(t))
     || tasks.find((t) => t.status === "failed")
     || tasks[tasks.length - 1];
 }
@@ -1279,49 +1528,236 @@ function wfSvg(name, attrs) {
   return el;
 }
 
-// Left→right in `position` order, wrapped into rows of at most WF_COLS nodes.
-function wfLayout(stages) {
-  const cols = Math.max(1, Math.min(WF_COLS, stages.length));
+// Two layouts, one button apart. `flow` lays the graph out the way the runner
+// walks it (below); `order` lays it out the way the store lists it — left→right in
+// `position` order, wrapped into rows — which is the honest way to read the
+// numbering a plan was published with, and what this canvas used to be.
+function wfLayout(stages, workflow) {
+  const edges = ((workflow || {}).edges) || [];
+  if (wfMode === "order") return wfOrderLayout(stages, edges);
+  return wfFlowLayout(stages, edges, (workflow || {}).entry);
+}
+
+function wfOrderLayout(stages, edges) {
+  const cols = Math.max(1, Math.min(WF_ORDER_COLS, stages.length));
   const rows = Math.ceil(stages.length / cols);
   const cells = stages.map((stage, i) => ({
     stage,
     key: stage.stage_key,
     col: i % cols,
-    row: Math.floor(i / cols),
+    lane: Math.floor(i / cols),      // the row of the wrapped `position` order; `wfAgainstFlow`
+                                     // and the channel maths speak in lanes in both layouts
     x: (i % cols) * WF_PITCH_X,
     y: Math.floor(i / cols) * WF_PITCH_Y,
   }));
   return {
+    mode: "order",
     cols,
     cells,
     byKey: new Map(cells.map((c) => [c.key, c])),
+    lanes: rows,
+    ...wfChannelRoom(cells, edges, rows * WF_PITCH_Y - WF_GAP_Y),
     width: cols * WF_PITCH_X - WF_GAP_X,
-    height: rows * WF_PITCH_Y - WF_GAP_Y,
   };
 }
 
-// Which side of `a` an edge leaves and which side of `b` it enters.
-function wfPorts(a, b) {
-  const cx = a.x + WF_NODE_W / 2, cy = a.y + WF_NODE_H / 2;
-  const tx = b.x + WF_NODE_W / 2, ty = b.y + WF_NODE_H / 2;
-  if (b.row > a.row) {   // downwards
-    return { p: { x: cx, y: a.y + WF_NODE_H }, d: { x: 0, y: 1 },
-             q: { x: tx, y: b.y }, e: { x: 0, y: -1 } };
+// How much room under the lanes the arrows that run against the flow need, in
+// either layout: one strip for the first, one more each after it.
+function wfChannelRoom(cells, edges, lanesH) {
+  const byKey = new Map(cells.map((c) => [c.key, c]));
+  const loopCount = edges.filter((e) => {
+    const a = byKey.get(e.source), b = byKey.get(e.target);
+    return a && b && (a.key === b.key || wfAgainstFlow(a, b));
+  }).length;
+  if (!loopCount) {
+    return { height: lanesH, channelBase: null, channelY: null, loopCount: 0 };
   }
-  if (b.row < a.row) {   // upwards: the fix loop's back edge (fix -> test)
-    return { p: { x: cx, y: a.y }, d: { x: 0, y: -1 },
-             q: { x: tx, y: b.y + WF_NODE_H }, e: { x: 0, y: 1 } };
-  }
-  if (b.col > a.col) {   // forwards along the row (implement -> test)
-    return { p: { x: a.x + WF_NODE_W, y: cy }, d: { x: 1, y: 0 },
-             q: { x: b.x, y: ty }, e: { x: -1, y: 0 } };
-  }
-  return { p: { x: a.x, y: cy }, d: { x: -1, y: 0 },   // back along the row (pr -> fix)
-           q: { x: b.x + WF_NODE_W, y: ty }, e: { x: 1, y: 0 } };
+  const channelBase = lanesH + WF_CHANNEL_PAD;
+  return {
+    height: channelBase + (loopCount - 1) * WF_CHANNEL_STEP + 16,
+    channelBase,
+    channelY: channelBase + (loopCount - 1) * WF_CHANNEL_STEP,
+    loopCount,
+  };
 }
 
-// A cubic bezier and its unit tangent at `u`, for placing the outcome word on
-// the curve rather than at the midpoint of the two nodes it connects.
+// `flow`: the pass chain is the spine of the picture. Following `pass` out of the
+// entry gives the order a task is meant to travel, so those stages get one
+// column each along the top lane. Everything else the graph can reach only by
+// *failing* — `fix`, or a stage a run spliced into a fail transition — lands in a
+// lane below, in the column just right of the nearest gate that hands work to it,
+// which is where its failing arrows arrive from. Arrows that then run against the
+// flow (the loop's return leg, `fix --pass--> test`) travel in the channel below
+// every lane rather than cutting back through the nodes they loop to.
+function wfFlowLayout(stages, edges, entry) {
+  const known = new Set(stages.map((s) => s.stage_key));
+  const passOut = new Map();
+  for (const e of edges) {
+    if (e.outcome === "pass" && !passOut.has(e.source)) passOut.set(e.source, e.target);
+  }
+
+  const spine = [];
+  const onSpine = new Set();
+  for (let at = entry; at != null && known.has(at) && !onSpine.has(at) && spine.length < stages.length;
+       at = passOut.get(at)) {
+    spine.push(at);
+    onSpine.add(at);
+  }
+
+  const col = new Map();
+  spine.forEach((k, i) => col.set(k, i));
+
+  // Breadth-first over the graph's own transitions from that chain: the first
+  // gate to reach a stage names its column, so a stage never sits further right
+  // than the work that arrives at it.
+  const onward = new Map();
+  for (const e of edges) {
+    const list = onward.get(e.source) || [];
+    list.push(e.target);
+    onward.set(e.source, list);
+  }
+  let frontier = spine.slice();
+  while (frontier.length) {
+    const next = [];
+    for (const from of frontier) {
+      for (const to of (onward.get(from) || [])) {
+        if (col.has(to) || !known.has(to)) continue;
+        col.set(to, Math.max(1, col.get(from) + 1));
+        next.push(to);
+      }
+    }
+    frontier = next;
+  }
+  // A stage no edge leads to at all (a plan that declares one and aims nothing at
+  // it) still gets drawn, after everything the graph does reach.
+  let tail = col.size ? Math.max(...col.values()) + 1 : 0;
+  for (const s of stages) if (!col.has(s.stage_key)) col.set(s.stage_key, tail++);
+
+  // Lanes: the spine keeps the top one; every other stage takes the first lane
+  // that is free in its column, so two rework stages do not stack on one another.
+  const lane = new Map();
+  const taken = [];
+  spine.forEach((k, i) => { lane.set(k, 0); taken.push({ lane: 0, col: i }); });
+  for (const s of stages) {
+    const k = s.stage_key;
+    if (lane.has(k)) continue;
+    const at = col.get(k);
+    let depth = 1;
+    while (taken.some((u) => u.lane === depth && u.col === at)) depth++;
+    lane.set(k, depth);
+    taken.push({ lane: depth, col: at });
+  }
+
+  // Columns with nothing in them are gaps in the story, not a place to draw one.
+  const usedCols = [...new Set([...col.values()])].sort((a, b) => a - b);
+  const dense = new Map(usedCols.map((c, i) => [c, i]));
+
+  const cells = stages.map((stage) => {
+    const c = dense.get(col.get(stage.stage_key));
+    const depth = lane.get(stage.stage_key);
+    return { stage, key: stage.stage_key, col: c, lane: depth, row: depth,
+             x: c * WF_PITCH_X, y: depth * WF_PITCH_Y };
+  });
+  const byKey = new Map(cells.map((c) => [c.key, c]));
+  const cols = Math.max(...cells.map((c) => c.col)) + 1;
+  const lanes = Math.max(...cells.map((c) => c.lane)) + 1;
+  const lanesH = lanes * WF_PITCH_Y - WF_GAP_Y;
+  return {
+    mode: "flow",
+    cells, byKey, cols, lanes,
+    spine,
+    width: cols * WF_PITCH_X - WF_GAP_X,
+    ...wfChannelRoom(cells, edges, lanesH),
+  };
+}
+
+// Which side of `a` an edge leaves and which side of `b` it enters, decided by
+// where `b` sits relative to `a`: along the flow, down into a rework lane, back
+// against the flow (into the channel), or its own tail.
+const WF_SIDES = {
+  through: ["right", "left"],
+  drop: ["bottom", "top"],
+  down: ["bottom", "top"],
+  rise: ["top", "bottom"],
+  up: ["top", "bottom"],
+  back: ["bottom", "bottom"],
+  self: ["bottom", "bottom"],
+};
+
+// An arrow travels *against the flow* when it climbs into a lane above its own
+// source, or runs leftwards along the lane it is already in: those are the ones
+// that have to go around the picture (the loop's return leg), while an arrow down
+// into a lower lane simply bends, whichever column it lands in.
+function wfAgainstFlow(a, b) {
+  return a.key !== b.key && (b.lane < a.lane || (b.lane === a.lane && b.col < a.col));
+}
+
+function wfKind(a, b) {
+  if (a.key === b.key) return "self";
+  if (wfAgainstFlow(a, b)) return "back";
+  if (b.col === a.col) return "down";
+  return b.lane === a.lane ? "through" : (b.lane > a.lane ? "drop" : "rise");
+}
+
+// One edge plus the geometry of how it is drawn. Ports are filled in by `wfFan`,
+// which is what keeps two arrows leaving the same node from landing on each other.
+function wfLinks(layout, edges) {
+  const links = [];
+  for (const edge of edges) {
+    const a = layout.byKey.get(edge.source);
+    const b = layout.byKey.get(edge.target);
+    if (!a || !b) continue;
+    const kind = wfKind(a, b);
+    const [side, into] = WF_SIDES[kind];
+    links.push({ edge, a, b, kind, side, into,
+                 spine: kind === "through" && a.lane === 0 && b.lane === 0 && b.col === a.col + 1 });
+  }
+  // Which strip a loop travels in: the shortest one hugs the graph, a wider one
+  // travels further out, so a chain of loops nests instead of crossing itself.
+  const loops = links.filter((l) => l.kind === "back" || l.kind === "self")
+    .sort((x, y) => Math.abs(x.b.x - x.a.x) - Math.abs(y.b.x - y.a.x));
+  loops.forEach((l, i) => { l.channelY = (layout.channelBase || 0) + i * WF_CHANNEL_STEP; });
+  wfFan(links);
+  return links;
+}
+
+// A node's side is shared by every arrow that leaves or enters there — a gate with
+// a pass arrow on and two fail arrows off it, a rework stage three gates fail into
+// — so each side's arrows are spread along it, in the order of what they are aimed
+// at. Without this the `test --pass--> review` and `test --fail--> fix` arrows
+// leave from the same point and read as one line that splits for no reason.
+function wfFan(links) {
+  const groups = new Map();
+  const add = (cell, side, link, which, at) => {
+    const id = `${cell.key}\u0000${side}`;
+    const g = groups.get(id) || { cell, side, members: [] };
+    g.members.push({ link, which, at });
+    groups.set(id, g);
+  };
+  for (const l of links) {
+    add(l.a, l.side, l, "p", l.b.x + WF_NODE_W / 2);
+    add(l.b, l.into, l, "q", l.a.x + WF_NODE_W / 2);
+  }
+  const dirOf = (side) => (side === "right" ? { x: 1, y: 0 } : side === "left" ? { x: -1, y: 0 }
+    : side === "bottom" ? { x: 0, y: 1 } : { x: 0, y: -1 });
+  for (const g of groups.values()) {
+    const { cell, side, members } = g;
+    members.sort((m, n) => m.at - n.at);
+    const long = side === "left" || side === "right" ? WF_NODE_H : WF_NODE_W;
+    const span = Math.min(long * 0.64, (members.length - 1) * WF_PORT_SPREAD);
+    members.forEach((m, i) => {
+      const off = members.length < 2 ? 0 : -span / 2 + (span * i) / (members.length - 1);
+      m.link[m.which] = {
+        x: cell.x + (side === "right" ? WF_NODE_W : side === "left" ? 0 : WF_NODE_W / 2 + off),
+        y: cell.y + (side === "bottom" ? WF_NODE_H : side === "top" ? 0 : WF_NODE_H / 2 + off),
+      };
+      m.link[m.which === "p" ? "d" : "e"] = dirOf(side);
+    });
+  }
+}
+
+// A cubic bezier and its unit tangent at `u`, for placing the outcome word on the
+// curve rather than at the midpoint of the two nodes it connects.
 function wfCurve(p, c1, c2, q, u) {
   const m = 1 - u;
   return {
@@ -1338,26 +1774,76 @@ function wfTangent(p, c1, c2, q, u) {
   return { x: dx / len, y: dy / len };
 }
 
-// One edge as a labelled arrow: a cubic curve from the source port to the
-// target port, an arrowhead aimed along the curve's arrival, and the outcome
-// written along the curve. `pass` greens, `fail` reds (see the .wfarc CSS).
-function wfArc(svg, a, b, edge) {
+// An arrow along the flow: one cubic from the port it leaves to the port it
+// enters, the controls pulled out of each node along the side it left by, so the
+// line leaves square off the node and arrives square into the next.
+function wfBend(l) {
+  const { p, d, q, e } = l;
+  const k = Math.max(26, Math.min(110, Math.hypot(q.x - p.x, q.y - p.y) * 0.42));
+  const c1 = { x: p.x + d.x * k, y: p.y + d.y * k };
+  const c2 = { x: q.x + e.x * k, y: q.y + e.y * k };
+  return {
+    d: `M ${p.x} ${p.y} C ${c1.x} ${c1.y}, ${c2.x} ${c2.y}, ${q.x} ${q.y}`,
+    c1, c2, enter: c2,
+  };
+}
+
+// An arrow against the flow: down out of the source, along the channel under
+// every lane, up into the target. Drawn as a polyline bent at its corners rather
+// than one bezier, because a bezier over that distance bows out through the
+// middle of the graph; the corners are cubic so the line is still smooth.
+function wfChannel(l, layout) {
+  const cy = l.channelY || layout.channelY;
+  const pts = [l.p, { x: l.p.x, y: cy }, { x: l.q.x, y: cy }, l.q];
+  return { d: wfBentPoly(pts), enter: pts[2], labelAt: { x: l.p.x + (l.q.x - l.p.x) * 0.34, y: cy - WF_LABEL_OFF - 3 } };
+}
+
+function wfBentPoly(pts) {
+  let d = `M ${pts[0].x} ${pts[0].y}`;
+  for (let i = 1; i < pts.length - 1; i++) {
+    const prev = pts[i - 1], corner = pts[i], next = pts[i + 1];
+    const inLen = Math.hypot(corner.x - prev.x, corner.y - prev.y) || 1;
+    const outLen = Math.hypot(next.x - corner.x, next.y - corner.y) || 1;
+    const rin = Math.min(WF_CORNER_R, inLen / 2), rout = Math.min(WF_CORNER_R, outLen / 2);
+    const a = { x: corner.x - ((corner.x - prev.x) / inLen) * rin, y: corner.y - ((corner.y - prev.y) / inLen) * rin };
+    const b = { x: corner.x + ((next.x - corner.x) / outLen) * rout, y: corner.y + ((next.y - corner.y) / outLen) * rout };
+    d += ` L ${a.x} ${a.y} C ${corner.x} ${corner.y}, ${corner.x} ${corner.y}, ${b.x} ${b.y}`;
+  }
+  const last = pts[pts.length - 1];
+  return `${d} L ${last.x} ${last.y}`;
+}
+
+// One edge as a labelled arrow: the route `wfKind` picked for it, an arrowhead
+// aimed along the last stretch of that route, and the outcome word on a plate so
+// it stays readable where arrows cross. `pass` greens, `fail` reds (see the
+// .wfarc CSS); the spine is drawn heavier because it is the path a task is
+// supposed to take, and an edge this task already walked is marked as walked.
+//
+// On an editable panel the route also carries a + (see `wfOpenAddStage`): the
+// affordance for putting a new stage on *this* transition, which is the shape a
+// graph edit wants — the caller names the link being split, not a set of edges
+// to rebuild, so there is nothing to get wrong about where the stage goes.
+function wfArc(link, layout, svg, editable, walked) {
+  const { edge, a, b, kind } = link;
   const cls = edge.outcome === "fail" ? "fail" : "pass";
+  const loop = kind === "back" || kind === "self";
+  const classes = ["wfarc", cls];
+  if (link.spine) classes.push("spine");
+  if (loop) classes.push("wfloop");
   const g = wfSvg("g", {
-    class: "wfarc " + cls,
+    class: classes.join(" "),
     "data-source": edge.source,
     "data-target": edge.target,
     "data-outcome": edge.outcome,
   });
-  const { p, d, q, e } = wfPorts(a, b);
-  const k = Math.max(30, Math.hypot(q.x - p.x, q.y - p.y) * 0.4);
-  const c1 = { x: p.x + d.x * k, y: p.y + d.y * k };
-  const c2 = { x: q.x + e.x * k, y: q.y + e.y * k };
-  const path = wfSvg("path", {
-    class: "wfpath",
-    d: `M ${p.x} ${p.y} C ${c1.x} ${c1.y}, ${c2.x} ${c2.y}, ${q.x} ${q.y}`,
-  });
-  let ux = q.x - c2.x, uy = q.y - c2.y;
+  if (walked) g.dataset.walked = String(walked);   // an attribute value, in every DOM
+
+  const route = loop ? wfChannel(link, layout) : wfBend(link);
+  const q = link.q;
+  const path = wfSvg("path", { class: "wfpath", d: route.d });
+
+  const from = route.enter;
+  let ux = q.x - from.x, uy = q.y - from.y;
   const len = Math.hypot(ux, uy) || 1;
   ux /= len; uy /= len;
   const bx = q.x - ux * WF_HEAD_LEN, by = q.y - uy * WF_HEAD_LEN;
@@ -1365,24 +1851,156 @@ function wfArc(svg, a, b, edge) {
     class: "wfhead",
     d: `M ${q.x} ${q.y} L ${bx - uy * 5} ${by + ux * 5} L ${bx + uy * 5} ${by - ux * 5} Z`,
   });
-  // The word sits on the curve, on the left of the direction it travels: two
+
+  // The word sits on the route, on the left of the direction it travels: two
   // stages joined in both directions (test -> fix and fix -> test) put their
-  // labels on opposite sides instead of on top of each other.
-  const at = wfCurve(p, c1, c2, q, WF_LABEL_T);
-  const tan = wfTangent(p, c1, c2, q, WF_LABEL_T);
+  // labels on opposite sides of the graph instead of on top of each other.
+  let at, tan;
+  if (loop) {
+    at = route.labelAt;
+    tan = { x: 0, y: -1 };
+  } else {
+    at = wfCurve(link.p, route.c1, route.c2, q, WF_LABEL_T);
+    tan = wfTangent(link.p, route.c1, route.c2, q, WF_LABEL_T);
+    at = { x: at.x - tan.y * WF_LABEL_OFF, y: at.y + tan.x * WF_LABEL_OFF };
+  }
+  const wordW = String(edge.outcome).length * WF_LABEL_W + 12;
+  const plate = wfSvg("rect", {
+    class: "wfplate",
+    x: at.x - wordW / 2, y: at.y - WF_PLATE_H / 2, width: wordW, height: WF_PLATE_H,
+    rx: WF_PLATE_H / 2,
+  });
   const label = wfSvg("text", {
-    class: "wfelabel",
-    x: at.x - tan.y * WF_LABEL_OFF,
-    y: at.y + tan.x * WF_LABEL_OFF,
+    class: editable ? "wfelabel aimable" : "wfelabel",
+    x: at.x, y: at.y + 1,
     "text-anchor": "middle",
     "dominant-baseline": "middle",
   });
-  esc(label, cls);
-  g.append(path, head, label);
+  esc(label, edge.outcome);
+  // plate after the two paths: the point of the plate is to cover the line
+  // under the word, and the word covers the plate.
+  g.append(path, head, plate, label);
+  if (walked > 1) {
+    // How many times this task came back through here — the count a fix loop is
+    // really a picture of.
+    const badge = wfSvg("text", {
+      class: "wfcount",
+      x: at.x + wordW / 2 + 10, y: at.y + 1,
+      "text-anchor": "middle", "dominant-baseline": "middle",
+    });
+    esc(badge, `x${walked}`);
+    g.appendChild(badge);
+  }
+  if (editable) {
+    // The outcome word is the handle for moving the transition itself, because
+    // “reorder” in a graph like this means moving where one outcome hands over. It
+    // is `Store.set_stage_edge` on the link that was clicked: the one way a stage has
+    // out for that outcome, re-aimed (see `wfOpenAim`).
+    label.setAttribute("role", "button");
+    label.setAttribute("tabindex", "0");
+    label.setAttribute("aria-label", `move where ${edge.source} —${edge.outcome}→ leads`);
+    label.addEventListener("click", () => wfOpenAim(edge));
+    label.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); wfOpenAim(edge); }
+    });
+    // The + sits further along the same route, on the other side of it from the
+    // outcome word, so a stage can be added to a transition without either mark
+    // hiding the other. It carries the transition it belongs to rather than
+    // closing over it, which is what `wfOpenAddStage` splices onto.
+    let at2;
+    if (loop) {
+      at2 = { x: link.p.x + (link.q.x - link.p.x) * WF_ADD_T, y: (link.channelY || layout.channelY) + WF_LABEL_OFF + 3 };
+    } else {
+      const p2 = wfCurve(link.p, route.c1, route.c2, q, WF_ADD_T);
+      const t2 = wfTangent(link.p, route.c1, route.c2, q, WF_ADD_T);
+      at2 = { x: p2.x + t2.y * WF_LABEL_OFF, y: p2.y - t2.x * WF_LABEL_OFF };
+    }
+    const add = wfSvg("g", {
+      class: "wfadd " + cls,
+      role: "button",
+      tabindex: "0",
+      "data-source": edge.source,
+      "data-target": edge.target,
+      "data-outcome": edge.outcome,
+      "aria-label": `insert a stage between ${edge.source} and ${edge.target}`,
+    });
+    const bg = wfSvg("circle", { class: "wfaddbg", cx: at2.x, cy: at2.y, r: 9 });
+    const mark = wfSvg("text", {
+      class: "wfaddmark", x: at2.x, y: at2.y + 1,
+      "text-anchor": "middle", "dominant-baseline": "middle",
+    });
+    esc(mark, "+");
+    add.append(bg, mark);
+    add.addEventListener("click", () => wfOpenAddStage(edge));
+    add.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); wfOpenAddStage(edge); }
+    });
+    g.appendChild(add);
+  }
   svg.appendChild(g);
+  return g;
 }
 
-function wfNode(cell, workflow, activeKey, isFailed, editable) {
+// The lanes the layout picked, drawn as bands behind everything: the top band is
+// the chain a task walks, the ones under it are where the graph puts the work it
+// had to send back. A reader who does not know the stage names still sees which
+// part of the picture is the loop.
+function wfBands(svg, layout) {
+  for (let depth = 0; depth < layout.lanes; depth++) {
+    const g = wfSvg("g", { class: "wfband" + (depth === 0 ? " spine" : "") });
+    const r = wfSvg("rect", {
+      x: -10, y: depth * WF_PITCH_Y - 10,
+      width: layout.width + 20, height: WF_NODE_H + 20, rx: 12,
+    });
+    g.appendChild(r);
+    svg.appendChild(g);
+  }
+}
+
+// Hovering a stage lights the arrows it is on and dims the rest; clicking its key
+// chip pins that neighbourhood so a loop can be followed with the mouse elsewhere.
+// `data-lit` / the canvas's `data-focus`, not classes: what a node *is* (active,
+// failed, off) and what the reader is looking at are two different things.
+function wfFocus(canvas, marks) {
+  const paint = (key) => {
+    if (!key) {
+      delete canvas.dataset.focus;
+      for (const m of marks) delete m.el.dataset.lit;
+      return;
+    }
+    canvas.dataset.focus = key;
+    for (const m of marks) {
+      const on = m.stage === key || m.source === key || m.target === key
+        || (m.neighbours && m.neighbours.has(key));
+      if (on) m.el.dataset.lit = "1";
+      else delete m.el.dataset.lit;
+    }
+  };
+  return {
+    enter: (key) => { if (!wfPinned) paint(key); },
+    leave: () => { if (!wfPinned) paint(null); },
+    // Pinning is an operation of its own, not the flip side of a click: a redraw has to be able
+    // to put the pin back on the canvas it just built, and `toggle` is the click that puts it
+    // down or lets it go — letting go leaves nothing dimmed, which is what "unpinned" has to look
+    // like.
+    pin: (key) => { wfPinned = key; paint(key); },
+    toggle: (key) => {
+      if (wfPinned === key) { wfPinned = null; paint(null); }
+      else { wfPinned = key; paint(key); }
+    },
+  };
+}
+
+// A canvas drawn wider than the panel is only worth having if it arrives fitted
+// to it, so the fit button is pressed once for the user after the panel is in the
+// document (the panel is built before it is attached, which is where a width can
+// actually be measured).
+function wfFitWorkflow() {
+  const canvas = document.querySelector("#workflow .wfcanvas");
+  if (canvas && canvas._wfFit) canvas._wfFit();
+}
+
+function wfNode(cell, workflow, activeKey, isFailed, editable, walked, focus) {
   const s = cell.stage;
   const isTerminal = s.stage_key === workflow.terminal;
   // A stage the store marks optional carries a switch; a run that flipped it off
@@ -1397,6 +2015,10 @@ function wfNode(cell, workflow, activeKey, isFailed, editable) {
   const node = document.createElement("div");
   node.className = classes.join(" ");
   node.dataset.stage = s.stage_key;
+  // Which stages this task actually ran is drawn apart from which stages exist:
+  // a dot on the node the trail reached. An attribute rather than a class, so it
+  // says "ran" without overriding what .active/.failed/.off already say.
+  if (walked && walked.visited.has(s.stage_key)) node.dataset.visited = "1";
   node.style.left = cell.x + "px";
   node.style.top = cell.y + "px";
   node.style.width = WF_NODE_W + "px";
@@ -1404,10 +2026,35 @@ function wfNode(cell, workflow, activeKey, isFailed, editable) {
 
   const top = document.createElement("div");
   top.className = "wfnodehead";
-  const label = document.createElement("span");
-  label.className = "wflabel"; esc(label, s.label || s.stage_key);
+  // An editable node's name is an input, because the name is presentation and the key
+  // beside it is history: `stage_key` is the `stage` column of every `steps` row, the
+  // `stage` field of every `step` event, and the name in each stage's log file
+  // (`<iteration>-<stage_key>.log`), so the canvas offers the one of the two names the
+  // server lets a run change (`Store.set_stage_label`).
+  let label;
+  if (editable) {
+    label = document.createElement("input");
+    label.type = "text";
+    label.className = "wflabel wfrename";
+    label.value = s.label || s.stage_key;
+    label.placeholder = s.stage_key;
+    label.maxLength = WF_LABEL_LIMIT;
+    label.setAttribute("aria-label", `name of the ${s.stage_key} stage`);
+  } else {
+    label = document.createElement("span");
+    label.className = "wflabel"; esc(label, s.label || s.stage_key);
+  }
   const key = document.createElement("code");
   key.className = "wfkey"; esc(key, s.stage_key);
+  // The key chip is the node's focus handle: hovering a node lights the arrows it
+  // is on and dims the rest of the graph, clicking the chip pins that neighbourhood
+  // open for reading a loop (see wfFocus, and the re-pin at the end of the node loop).
+  if (focus) {
+    node.addEventListener("mouseenter", () => focus.enter(s.stage_key));
+    node.addEventListener("mouseleave", () => focus.leave(s.stage_key));
+    key.title = "click to hold this stage's edges lit";
+    key.addEventListener("click", () => focus.toggle(s.stage_key));
+  }
   const state = document.createElement("span");
   state.className = "wfstate";
   esc(state, !s.enabled ? "off" : isFailed ? "failed here"
@@ -1417,6 +2064,12 @@ function wfNode(cell, workflow, activeKey, isFailed, editable) {
 
   const err = document.createElement("div");
   err.className = "wferr";
+  if (editable) label.onchange = () => wfRenameStage(s, label, err);
+  // Putting a stage in front of this one is a graph edit rather than a switch on it,
+  // so a stage switched off still gets the button — but the terminal does not: the
+  // walk ends there, and a stage in front of it belongs on the transition that
+  // reaches it (which is what the + on that arrow is for).
+  const before = editable && !isTerminal ? wfBeforeButton(s) : null;
   const note = document.createElement("div");
   note.className = "wfnote";
   // The confirmation of the edit that rebuilt this panel (see wfSaved), or why
@@ -1432,6 +2085,7 @@ function wfNode(cell, workflow, activeKey, isFailed, editable) {
     // so there is no text to edit (and the node's .off class already says why).
     if (saved) { note.className = "wfnote saved"; esc(note, saved); }
     else esc(note, "switched off: this stage runs nothing");
+    if (before) node.append(before);
     node.append(err, note);
     return node;
   }
@@ -1458,13 +2112,25 @@ function wfNode(cell, workflow, activeKey, isFailed, editable) {
   reset.type = "button"; reset.className = "ghost wfreset";
   reset.textContent = "Reset to default";
   buttons.append(save, reset);
+  if (before) buttons.append(before);
+  // Only a stage this run added gets the way to take it out. The server's rule is narrower
+  // than that — `Store.remove_stage` refuses a stage whose row is not `optional` and does take out
+  // `review`, the shipped stage that is — so the canvas is the stricter of the two on purpose:
+  // `review` has a switch on its node for the same wish (turn it off, keeping its saved prompt and
+  // its history), and deleting a stage every pipeline ships is left to someone writing the request
+  // by hand. `implement`/`test`/`fix`/`pr`/`done` get no button because the server would refuse
+  // them (a pipeline with its implement or PR stage gone is not a smaller pipeline).
+  if (editable && s.optional && !s.is_default) buttons.append(wfRemoveButton(s, err));
 
   if (saved) {
     note.className = "wfnote saved";
     esc(note, saved);
   } else if (!hasPrompt) {
+    // A stage that runs a command of its own says which one, because that is the
+    // whole of what it does; the shipped ones run the run's own test or PR step.
     esc(note, isTerminal ? "no prompt: nothing runs here"
-      : "no prompt: this stage runs the test/PR command");
+      : (s.command ? `no prompt: this stage runs ${s.command}, and its exit code decides`
+                   : "no prompt: this stage runs the run's test or PR command"));
   }
   node.append(buttons, err, note);
 
@@ -1579,6 +2245,356 @@ async function wfResetStage(stage, editors, errEl) {
 // Both endpoints answer with the run's workflow and publish `workflow_updated`,
 // so a panel is rebuilt from the server's copy — the same refresh the SSE event
 // triggers — rather than trusting what the textarea held.
+// ---- reshaping this run's graph from the canvas ----------------------------
+//
+// Two controls, both of which are one `PUT /api/runs/<id>/workflow` carrying one
+// graph operation (see `web._graph_edit`): the + on a transition, which splices a
+// stage into it, and the Remove button on a stage the run added, which takes it
+// back out. The server decides whether the result is a pipeline it can run —
+// `Store.edit_workflow` validates the graph the operation produced and writes it
+// in one transaction — so a refusal here is a 400 saying which rule the new graph
+// broke, and the canvas keeps showing the pipeline the run still has.
+
+// A stage a run adds has to be told what to check, and the shipped instruction
+// for checking a change is the self-review stage's. Seeding from *this run's*
+// review body (the one the user may already have edited) means the placeholders
+// `prompts.REQUIRED_PLACEHOLDERS['review']` demands are there from the start —
+// the contract a new agent stage's `template_key` names is that stage's.
+const WF_GATE_PROMPT =
+  "GATE {task_id}: {title}\n\n{description}\n\nBASE COMMIT: {base}\n\n" +
+  "TEST RESULTS:\n{test_output}\n\nReply APPROVE or REJECT: <reason>.\n";
+
+const WF_STAGE_KINDS = [
+  ["gate", "ask an agent to check it (its APPROVE / REJECT decides)"],
+  ["note", "ask an agent to do something (it passes once it ran)"],
+  ["command", "run a shell command (its exit code decides)"],
+];
+
+function wfGateSeed(workflow) {
+  const review = (workflow.stages || []).find((s) => s.stage_key === "review");
+  return (review && (review.prompt || review.default_prompt)) || WF_GATE_PROMPT;
+}
+
+// The stage key the new stage is stored under. A key is a log filename component,
+// a `steps.stage` value and a dict key in state.json, so it is slugified here
+// (the shape `Store._checked_stage_key` validates) and shown in the form rather
+// than invented silently behind the user's back.
+function wfSlug(text) {
+  const slug = String(text || "").toLowerCase()
+    .replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "").replace(/^[0-9]+/, "").slice(0, 32);
+  return slug || "new_stage";
+}
+
+function wfOpenAddStage(spot) {
+  // `spot` is either a transition ({source, outcome, target}) or a stage to land in
+  // front of ({before}). Clicking the same affordance twice closes the form.
+  const same = wfAdding && (spot.before
+    ? wfAdding.before === spot.before
+    : wfAdding.source === spot.source && wfAdding.outcome === spot.outcome);
+  wfAdding = same ? null : Object.assign({}, spot);
+  wfAiming = null;
+  refreshWorkflow();
+  const form = document.querySelector("#workflow .wfaddform");
+  const name = form && form.querySelector("input.wfaddname");
+  if (name && name.focus) name.focus();
+}
+
+// The other graph affordance: the outcome word on an arrow opens this, because
+// “reorder” in a graph like this means moving where one outcome hands over — the
+// canvas shape of `Store.set_stage_edge`. One transition, one new target.
+function wfOpenAim(edge) {
+  wfAiming = wfAiming && wfAiming.source === edge.source && wfAiming.outcome === edge.outcome
+    ? null : { source: edge.source, outcome: edge.outcome, target: edge.target };
+  wfAdding = null;
+  refreshWorkflow();
+  const pick = document.querySelector("#workflow select.wfaimtarget");
+  if (pick && pick.focus) pick.focus();
+}
+
+// The form one of those + buttons opens. It names where the stage is going in its
+// header because that is the whole decision: split the transition it was opened
+// from, or take over every way into the stage it was opened on. Either way the new
+// stage keeps the link and gets its own failure edge back to `fix`.
+function wfAddForm(workflow, spot) {
+  const box = document.createElement("div");
+  box.className = "wfaddform";
+  if (spot.before) box.dataset.before = spot.before;
+  else { box.dataset.source = spot.source; box.dataset.outcome = spot.outcome; }
+
+  const head = document.createElement("div");
+  head.className = "wfaddhead";
+  esc(head, spot.before
+    ? `insert a stage in front of ${spot.before}`
+    : `insert a stage on ${spot.source} —${spot.outcome}→ ${spot.target}`);
+
+  const nameLabel = document.createElement("label");
+  esc(nameLabel, "name");
+  const name = document.createElement("input");
+  name.type = "text"; name.className = "wfaddname"; name.placeholder = "Security check";
+  name.maxLength = WF_LABEL_LIMIT;
+
+  const keyLabel = document.createElement("label");
+  esc(keyLabel, "stage key");
+  const keyInput = document.createElement("input");
+  keyInput.type = "text"; keyInput.className = "wfaddkeyinput";
+  const keyLine = document.createElement("div");
+  keyLine.className = "wfaddkey";
+
+  const kindLabel = document.createElement("label");
+  esc(kindLabel, "what it does");
+  const kind = document.createElement("select");
+  kind.className = "wfaddkind";
+  for (const [value, text] of WF_STAGE_KINDS) {
+    const opt = document.createElement("option");
+    opt.value = value; esc(opt, text); kind.appendChild(opt);
+  }
+
+  const promptLabel = document.createElement("label");
+  esc(promptLabel, "what it is told to check");
+  const prompt = document.createElement("textarea");
+  prompt.className = "wfaddprompt"; prompt.spellcheck = false;
+  prompt.placeholder = "the instructions this stage sends its agent";
+
+  const commandLabel = document.createElement("label");
+  esc(commandLabel, "the command it runs");
+  const command = document.createElement("input");
+  command.type = "text"; command.className = "wfaddcommand"; command.placeholder = "ruff check .";
+  command.maxLength = WF_COMMAND_LIMIT;
+
+  const err = document.createElement("div");
+  err.className = "wferr";
+  const note = document.createElement("div");
+  note.className = "formhint";
+  esc(note, spot.before
+    ? `every transition that leads to ${spot.before} now leads to the new stage, which leads on `
+      + `to ${spot.before} and fails back to the repair stage. In front of the first stage of the `
+      + "pipeline this is how a stage goes at the front: the new one becomes where an iteration "
+      + "starts, and the stage it preceded gets the failure edge its retry used to be."
+    : "a stage inside the fix loop needs a way to fail, so a stage added here gets "
+      + "its own “fail” edge back to the repair stage.");
+
+  const buttons = document.createElement("div");
+  buttons.className = "wfaddbuttons";
+  const insert = document.createElement("button");
+  insert.type = "button"; insert.className = "wfinsert"; insert.textContent = "Insert stage";
+  const cancel = document.createElement("button");
+  cancel.type = "button"; cancel.className = "ghost"; cancel.textContent = "Cancel";
+  buttons.append(insert, cancel);
+
+  box.append(head, nameLabel, name, keyLabel, keyInput, keyLine, kindLabel, kind,
+             promptLabel, prompt, commandLabel, command, buttons, err, note);
+
+  // An agent stage is told what to check; a command stage is only given a command.
+  function sync() {
+    const isCommand = kind.value === "command";
+    promptLabel.style.display = isCommand ? "none" : "";
+    prompt.style.display = isCommand ? "none" : "";
+    commandLabel.style.display = isCommand ? "" : "none";
+    command.style.display = isCommand ? "" : "none";
+    keyLine.textContent = "stored as: " + (keyInput.value || wfSlug(name.value));
+  }
+  name.oninput = () => { if (!keyInput.dataset.touched) keyInput.value = wfSlug(name.value); sync(); };
+  keyInput.oninput = () => { keyInput.dataset.touched = "1"; sync(); };
+  kind.onchange = sync;
+  cancel.onclick = () => { wfAdding = null; refreshWorkflow(); };
+  insert.onclick = () => wfInsertStage(workflow, spot, {
+    key: keyInput.value || wfSlug(name.value), label: name.value, kind: kind.value,
+    prompt: prompt.value, command: command.value, err,
+  });
+
+  prompt.value = wfGateSeed(workflow);
+  sync();
+  return box;
+}
+
+async function wfInsertStage(workflow, spot, f) {
+  f.err.textContent = "";
+  const stage = { stage_key: f.key };
+  if (spot.before) stage.before = spot.before;
+  else { stage.source = spot.source; stage.outcome = spot.outcome; }
+  if (f.label) stage.label = f.label;
+  if (f.kind === "command") {
+    stage.handler = "run_command";
+    stage.command = f.command;
+  } else {
+    stage.handler = "run_agent";
+    stage.prompt = f.prompt;
+    if (f.kind === "note") stage.gate = "none";   // runs, but decides nothing
+  }
+  try {
+    const r = await api(`/api/runs/${selectedRun}/workflow`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ add_stage: stage }),
+    });
+    const onward = (r.workflow.edges.find((e) => e.source === f.key && e.outcome === "pass") || {}).target;
+    wfAfterGraphEdit(r, f.key, spot.before
+      ? `added ${f.key} in front of ${spot.before}${r.workflow.entry === f.key
+        ? ", which is now where the run starts": ""}: every way into ${spot.before} leads through it`
+      : `added ${f.key} between ${spot.source} and ${onward}: `
+        + (f.kind === "command" ? "it runs " + f.command : "it carries its own instructions"));
+  } catch (e) {
+    // A 400 from `validate()` or from the store's own rule — "that leaves 'test'
+    // with no way onward", "a stage named 'lint' already exists". The run still has
+    // the pipeline it had, so the form stays open with the reason in it.
+    esc(f.err, e.message);
+  }
+}
+
+// Two clicks, because a stage that goes away takes its instructions with it: the
+// first arms the button, the second sends the removal.
+function wfRemoveButton(stage, errEl) {
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.className = "ghost wfremove";
+  btn.textContent = "Remove";
+  btn.onclick = async () => {
+    if (!btn.dataset.armed) {
+      btn.dataset.armed = "1";
+      btn.textContent = "Remove it?";
+      errEl.textContent = "";
+      return;
+    }
+    btn.disabled = true;
+    try {
+      const r = await api(`/api/runs/${selectedRun}/workflow`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ remove_stage: stage.stage_key }),
+      });
+      // One template literal, and a key this panel no longer has a node for: the confirmation
+      // for a stage that just went away is drawn under the transition list (see workflowPanel).
+      wfAfterGraphEdit(r, stage.stage_key,
+        `removed ${stage.stage_key}: the transitions that led to it now lead on through`);
+    } catch (e) {
+      btn.disabled = false;
+      delete btn.dataset.armed;
+      btn.textContent = "Remove";
+      esc(errEl, e.message);
+    }
+  };
+  return btn;
+}
+
+// "insert a stage in front of this one": the node's way onto `insert_before`. The
+// server takes over every transition that led to this stage, and in front of the
+// first stage that is also how the pipeline gets a new first stage.
+function wfBeforeButton(stage) {
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.className = "ghost wfbefore";
+  btn.textContent = "+ before";
+  btn.title = `put a new stage in front of ${stage.stage_key}`;
+  btn.onclick = () => wfOpenAddStage({ before: stage.stage_key });
+  return btn;
+}
+
+// A node's name, saved on blur or Enter. An unchanged name sends nothing; a blank
+// one is refused here in the words the server uses (`Store.set_stage_label` refuses
+// it too) so a stage is never left with a node that says nothing. The key beside it
+// is not editable at all: `stage_key` is what this run's step rows, stage logs and
+// state.json are already filed under.
+async function wfRenameStage(stage, input, errEl) {
+  const name = String(input.value || "").trim();
+  errEl.textContent = "";
+  if (!name) {
+    errEl.textContent = "a stage cannot be named nothing: the name is what the canvas "
+      + "shows (its key is what history is filed under, and that does not change)";
+    input.value = stage.label || stage.stage_key;
+    return;
+  }
+  if (name === (stage.label || stage.stage_key)) return;
+  try {
+    const r = await api(`/api/runs/${selectedRun}/workflow`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ stages: [{ stage_key: stage.stage_key, label: name }] }),
+    });
+    wfAfterEdit(stage, r, `named “${name}”: its key stays ${stage.stage_key}`);
+  } catch (e) {
+    esc(errEl, e.message);
+  }
+}
+
+// The form an arrow's outcome word opens: this transition, aimed at another stage of
+// the same run. A stage has one way out per outcome (`workflow_edges`' key enforces
+// it), so the form picks a target rather than describing an edge set, and a move
+// that leaves a stage with no way in is refused by the server with the graph to show
+// for it.
+function wfAimForm(workflow, edge) {
+  const box = document.createElement("div");
+  box.className = "wfaddform wfaimform";
+  box.dataset.source = edge.source;
+  box.dataset.outcome = edge.outcome;
+
+  const head = document.createElement("div");
+  head.className = "wfaddhead";
+  esc(head, `move ${edge.source} —${edge.outcome}→ ${edge.target} somewhere else`);
+
+  const pickLabel = document.createElement("label");
+  esc(pickLabel, `where ${edge.outcome} leads next`);
+  const pick = document.createElement("select");
+  pick.className = "wfaimtarget";
+  for (const s of workflow.stages || []) {
+    if (s.stage_key === edge.source) continue;   // a stage is not its own next stage
+    const opt = document.createElement("option");
+    opt.value = s.stage_key;
+    esc(opt, `${s.stage_key} — ${s.label || s.stage_key}`);
+    if (s.stage_key === edge.target) opt.selected = true;
+    pick.appendChild(opt);
+  }
+  pick.value = edge.target;
+
+  const err = document.createElement("div");
+  err.className = "wferr";
+  const note = document.createElement("div");
+  note.className = "formhint";
+  esc(note, "this re-aims the one transition this stage has for that outcome, it does not "
+    + "add a second way onward; a stage left with no way in, or a gate left with no way to "
+    + "fail, is refused and nothing changes");
+
+  const buttons = document.createElement("div");
+  buttons.className = "wfaddbuttons";
+  const move = document.createElement("button");
+  move.type = "button"; move.className = "wfinsert wfmove"; move.textContent = "Move transition";
+  const cancel = document.createElement("button");
+  cancel.type = "button"; cancel.className = "ghost"; cancel.textContent = "Cancel";
+  buttons.append(move, cancel);
+  box.append(head, pickLabel, pick, buttons, err, note);
+
+  cancel.onclick = () => { wfAiming = null; refreshWorkflow(); };
+  move.onclick = () => wfMoveTransition(edge, pick.value, err);
+  return box;
+}
+
+async function wfMoveTransition(edge, target, errEl) {
+  errEl.textContent = "";
+  try {
+    const r = await api(`/api/runs/${selectedRun}/workflow`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ set_edge: { source: edge.source, outcome: edge.outcome, target } }),
+    });
+    wfAfterGraphEdit(r, edge.source,
+      `moved ${edge.source} —${edge.outcome}→ ${target}: the transition now hands over there`);
+  } catch (e) {
+    // The graph the run had is still what the canvas shows, and the form stays open
+    // with the reason in it: "that leaves 'review' with no stage leading to it".
+    esc(errEl, e.message);
+  }
+}
+
+// A graph edit redraws the whole canvas, not one node: the stage added or removed
+// moved every position after it, and the arrows aimed at them.
+function wfAfterGraphEdit(r, key, savedText) {
+  if (r && r.workflow) selectedWorkflow = r.workflow;
+  wfAdding = null;
+  wfAiming = null;
+  wfSaved = { key, text: savedText };
+  refreshWorkflow();
+  wfSyncPlanToggles(selectedWorkflow);
+}
+
 function wfAfterEdit(stage, r, savedText) {
   if (r && r.workflow) selectedWorkflow = r.workflow;
   // The rebuilt panel says which stage it saved: the node the request was about
@@ -1601,6 +2617,7 @@ function refreshWorkflow() {
     const detail = $("detail");
     if (detail) detail.appendChild(panel);
   }
+  wfFitWorkflow();
 }
 
 // The plan-review area draws the same switches the canvas nodes carry (see
@@ -1657,13 +2674,10 @@ function workflowPanel(workflow, task) {
     return wrap;
   }
 
-  const layout = wfLayout([...stages].sort((a, b) => (a.position || 0) - (b.position || 0)));
-  const taskId = task ? (task.task_id != null ? task.task_id : task.id) : null;
+  const layout = wfLayout([...stages].sort((a, b) => (a.position || 0) - (b.position || 0)), workflow);
   const isFailed = !!task && task.status === "failed";
-  const activeKey = !task ? null
-    : WF_STATUS_STAGE[task.status]
-      || (isFailed && taskId != null ? wfStageMemo.get(String(taskId)) : null)
-      || null;
+  const activeKey = wfActiveKey(task);
+  const walked = wfWalked(task);
 
   const canvas = document.createElement("div");
   canvas.className = "wfcanvas";
@@ -1678,19 +2692,109 @@ function workflowPanel(workflow, task) {
     viewBox: `0 0 ${layout.width} ${layout.height}`,
     "aria-hidden": "true",
   });
-  for (const edge of edges) {
-    const a = layout.byKey.get(edge.source);
-    const b = layout.byKey.get(edge.target);
-    if (a && b) wfArc(svg, a, b, edge);
+  wfBands(svg, layout);          // the lanes, drawn under the arrows
+  const links = wfLinks(layout, edges);
+  const marks = [];              // what `wfFocus` lights up, one entry per node and arrow
+  for (const link of links) {
+    const g = wfArc(link, layout, svg, editable, walked
+      ? (walked.counts.get(`${link.edge.source}\u0000${link.edge.target}`) || 0) : 0);
+    marks.push({ el: g, source: link.edge.source, target: link.edge.target });
   }
   canvas.appendChild(svg);
+  const focus = wfFocus(canvas, marks);
+  // A stage's neighbourhood is the stages its arrows join it to, so hovering one
+  // gate lights the gates it hands work to and the ones that send work back.
+  const neighbours = new Map();
+  const link = (a, b) => {
+    const set = neighbours.get(a) || new Set();
+    set.add(b);
+    neighbours.set(a, set);
+  };
+  for (const e of edges) { link(e.source, e.target); link(e.target, e.source); }
   for (const cell of layout.cells) {
-    canvas.appendChild(wfNode(cell, workflow, activeKey, isFailed, editable));
+    const node = wfNode(cell, workflow, activeKey, isFailed, editable, walked, focus);
+    canvas.appendChild(node);
+    marks.push({ el: node, stage: cell.key, neighbours: neighbours.get(cell.key) || new Set() });
   }
+  // The pin belongs to the reader, not to the canvas that happened to be drawn: put it back on
+  // the one just built, so a save, a graph edit or a stage change does not silently drop it.
+  // Unless the stage it was pinned on is no longer in this graph — a removal, or a relink that
+  // left nothing touching it — where holding the pin would dim the whole picture with nothing lit.
+  if (wfPinned && stages.some((s) => s.stage_key === wfPinned)) focus.pin(wfPinned);
+  else wfPinned = null;
+
+  // The graph is sized by what it has to say, not by the width of the panel, so
+  // the canvas is scaled to fit rather than cut off: `fit` shrinks it to the
+  // panel, 1:1 gives the editors their full size back, and the box scrolls.
+  const zoombox = document.createElement("div");
+  zoombox.className = "wfzoom";
+  zoombox.appendChild(canvas);
+  const readout = document.createElement("span");
+  readout.className = "wfzoomlevel";
+  const zoomTo = (z) => {
+    wfZoom = Math.max(WF_ZOOM_MIN, Math.min(WF_ZOOM_MAX, z));
+    canvas.style.transform = `scale(${wfZoom})`;
+    canvas.style.transformOrigin = "0 0";
+    zoombox.style.width = Math.round(layout.width * wfZoom) + "px";
+    zoombox.style.height = Math.round(layout.height * wfZoom) + "px";
+    readout.textContent = `${Math.round(wfZoom * 100)}%`;
+  };
+  const fit = () => {
+    // Measured on the scroll box, not on the scaled one: the box that holds the
+    // canvas carries the scaled size, so asking it how wide it is would shrink
+    // the picture a little more on every click.
+    const avail = scroll.clientWidth || zoombox.clientWidth || 0;
+    if (!avail) return;
+    zoomTo(Math.min(1, (avail - 8) / layout.width));
+  };
+  canvas._wfFit = fit;
+  zoomTo(1);
+
+  const tools = document.createElement("div");
+  tools.className = "wftools";
+  const toolButton = (label, title, onclick, pressed) => {
+    const b = document.createElement("button");
+    b.type = "button"; b.className = "ghost"; b.textContent = label;
+    b.title = title; b.onclick = onclick;
+    if (pressed !== undefined) b.setAttribute("aria-pressed", pressed ? "true" : "false");
+    return b;
+  };
+  const modeButton = (mode, label, title) => toolButton(label, title,
+    () => { wfMode = mode; refreshWorkflow(); }, wfMode === mode);
+  tools.append(
+    modeButton("flow", "flow", "lay the graph out the way the runner walks it"),
+    modeButton("order", "order", "lay the stages out in their stored position order"),
+    document.createElement("span"),
+    toolButton("fit", "shrink the canvas to this panel", fit),
+    toolButton("1:1", "draw the canvas at its own size", () => zoomTo(1)),
+    toolButton("+", "zoom in", () => zoomTo(wfZoom * 1.15)),
+    toolButton("−", "zoom out", () => zoomTo(wfZoom / 1.15)),
+    readout,
+  );
+  wrap.appendChild(tools);
+
   const scroll = document.createElement("div");
   scroll.className = "wfscroll";
-  scroll.appendChild(canvas);
+  scroll.appendChild(zoombox);
   wrap.appendChild(scroll);
+
+  // What the drawing means, spelled out once: colour is the outcome, weight is
+  // what this task already walked, the dash is the way back.
+  const key = document.createElement("div");
+  key.className = "wfkeyrow";
+  for (const [cls, words] of [
+    ["pass", "green: the way onward"],
+    ["fail", "red: the way it sends work back"],
+    ["loop", "dashed: an arrow running against the flow"],
+    ["walked", "heavier: this task came through here"],
+    ["ran", "a dot: a stage this task ran"],
+  ]) {
+    const item = document.createElement("span");
+    item.className = "wfkeyitem " + cls;
+    esc(item, words);
+    key.appendChild(item);
+  }
+  wrap.appendChild(key);
 
   // The same edges, spelled out: what each gate does when it fails, and what
   // it does when it passes, in the order the graph declares them.
@@ -1704,14 +2808,57 @@ function workflowPanel(workflow, task) {
     const arrow = document.createElement("span");
     arrow.className = "wfind"; esc(arrow, `${edge.source} → ${edge.target}`);
     row.append(outcome, arrow);
+    const times = walked && walked.counts.get(`${edge.source}\u0000${edge.target}`);
+    if (times) {
+      row.dataset.walked = String(times);
+      const ran = document.createElement("span");
+      ran.className = "wftimes"; esc(ran, `x${times}`);
+      row.appendChild(ran);
+    }
     legend.appendChild(row);
   }
   wrap.appendChild(legend);
 
+  // A saved-confirmation for a stage this panel has no node for — which is exactly what removing
+  // one leaves behind, since the message is about the stage that went away. A stage's own node
+  // carries it whenever that node still exists (see wfNode); here it is drawn rather than
+  // dropped, so `Remove` says what it did instead of redrawing in silence.
+  const gone = wfSaved && !stages.some((s) => s.stage_key === wfSaved.key) ? wfSaved : null;
+  if (gone) {
+    const note = document.createElement("div");
+    note.className = "wfnote saved wfpanelnote";
+    esc(note, gone.text);
+    wrap.appendChild(note);
+  }
+
+  // The form a transition's + opened, if one is open. It lives below the canvas
+  // rather than on top of it because inserting a stage changes what the canvas
+  // looks like, and the user should see the arrows while choosing where.
+  if (editable && wfAdding) {
+    wrap.appendChild(wfAddForm(workflow, wfAdding));
+  }
+  // The same for a transition being re-aimed: the arrows it would disconnect are on
+  // the canvas the form is sitting under.
+  if (editable && wfAiming) {
+    wrap.appendChild(wfAimForm(workflow, wfAiming));
+  }
+
   const hint = document.createElement("div");
   hint.className = "wfhint";
-  hint.textContent = "Stage order and edges are fixed for now — Save changes a "
-    + "stage's own instructions, the enabled box whether an optional stage runs.";
+  hint.textContent = editable
+    ? "Save changes what a stage tells its agent; the enabled box decides whether an "
+      + "optional stage runs; the name on a node renames that node; the + on an arrow "
+      + "inserts a stage into that transition, “+ before” inserts one in front of a "
+      + "stage (in front of the first one, that is how a pipeline gets a new first "
+      + "stage), the outcome word on an arrow moves where that transition hands over, "
+      + "and Remove takes a stage this run added back out. Every one of them is "
+      + "checked against the graph before it is stored: a pipeline the runner could "
+      + "not walk is refused and changes nothing."
+    : "read-only: Save, the names, the enabled box and the graph controls are available "
+      + "while the run awaits approval.";
+  hint.textContent += " Hover a stage to hold its edges lit (click its key to keep them "
+    + "lit through a save or an edit), and use flow / order, fit, 1:1 and + / − for the "
+    + "drawing itself.";
   wrap.appendChild(hint);
   wfSaved = null;   // the confirmation was drawn on the node that was edited
   return wrap;
@@ -1925,6 +3072,9 @@ function openSSE(id) {
       if (data.task_id != null) {
         const key = data.label || (data.task_id + ":" + data.stage);
         const label = data.label || data.stage;
+        // The stage streaming is the stage the run is on: file it and re-flag, so a `working`
+        // task's node moves when its stage does (see wfLiveStageEvent).
+        wfLiveStageEvent(data, selectedTasks);
         appendTaskLine(data.task_id, key, label, data.line).catch(() => {});
         return;
       }
@@ -1961,7 +3111,11 @@ function openSSE(id) {
       // awaiting approval — re-render the detail as a plan review.
       if (selectedRun === id) selectRun(id).catch(() => {});
     } else if (name === "step") {
-      if (selectedRun === id) addStepCard(data).catch(() => {});
+      if (selectedRun !== id) return;
+      // A stage that streams nothing (a command gate the run added, a skipped review) is
+      // recorded here instead, and it is the record the canvas flags a `working` task from.
+      wfLiveStageEvent(data, selectedTasks);
+      addStepCard(data).catch(() => {});
     } else if (name === "closed" || name === "error" || name === "run_finished") {
       setLive(false);
       liveKey = null;
@@ -2154,25 +3308,25 @@ async function loadForgeStatus() {
 }
 
 // ---- isolation select -----------------------------------------------------
-// Same idea as /api/forge above: ask the server whether a firecracker microVM
-// is actually usable here. Both options always stay selectable (the form
+// Same idea as /api/forge above: ask the server whether a bubblewrap sandbox is
+// actually usable here. Both options always stay selectable (the form
 // mirrors `--isolation`, and the server refuses what it cannot run), but a
-// host without firecracker is warned about and snapped back to `none`.
+// host without bubblewrap is warned about and snapped back to `none`.
 async function loadIsolationStatus() {
   const field = $("f-isolation");
   const hint = $("f-isolation-hint");
   let status = null;
   try { status = await api("/api/isolation"); }
   catch { status = null; }        // /api/isolation missing or server hiccup
-  const fc = status && status.firecracker;
-  if (!fc || !fc.available) {
-    field.value = "none";         // the microVM mode cannot run on this server
+  const bw = status && status.bubblewrap;
+  if (!bw || !bw.available) {
+    field.value = "none";         // the sandboxed mode cannot run on this server
     hint.className = "formhint formwarn";
-    hint.textContent = "firecracker is not available on this server (kernel/rootfs not configured) — runs will use `none`";
+    hint.textContent = "bubblewrap is not available on this server (no bwrap, or user namespaces refused) — runs will use `none`";
     return;
   }
   hint.className = "formhint";
-  hint.textContent = "firecracker available on this server — agent and test commands run in a microVM";
+  hint.textContent = `bubblewrap available on this server (${bw.version || "sandbox"}; host read-only, worktree read-write, network ${bw.net || "shared"})`;
 }
 
 // ---- boot ------------------------------------------------------------------

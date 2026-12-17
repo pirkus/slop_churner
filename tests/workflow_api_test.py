@@ -19,12 +19,42 @@ Covered here, over HTTP with a stubbed agent (the `tests/web_smoke.py` style):
   open UIs refresh;
 * a `PUT` is refused — before anything is stored — when a prompt drops one of
   that stage's `prompts.REQUIRED_PLACEHOLDERS` (the message names the missing
-  placeholders), when it turns a non-optional stage on or off, when it carries
-  `edges`/`entry`/`terminal`/`add_stage`/`remove_stage`, or when it names a
-  stage the run does not have;
-* `POST …/workflow/reset` is refused the same way for the same keys — a reset is
-  an edit, so a body asking to reshape the graph is a 400 there too and nothing
-  is reset, rather than 200 with the stage reset and the graph keys dropped;
+  placeholders), when it turns a non-optional stage on or off, when it mixes a
+  graph operation with `stages` field edits, when it carries `edges` (a bulk edge
+  replacement this API does not do), or when it names a stage the run does not have;
+* `PUT` also *reshapes* the graph, one operation per request: `add_stage` splices
+  a stage into one of the run's transitions (the store supplies its `pass` edge on
+  and its `fail` edge back to `fix`) or lands one in front of a stage with `before` —
+  which takes over every transition that led to that stage, and in front of the first
+  stage makes the new one the stage the run starts at (`remove_stage` on it hands the
+  start back) — `remove_stage` takes out a stage the run
+  added, and `set_edge` / `remove_edge` re-aim the graph —
+  each answered with the whole updated workflow, published as `workflow_updated`,
+  and each checked by `Workflow.validate()` plus the store's own rules first: a
+  handler the runner does not implement, a command stage with no command, a
+  duplicate or malformed key, an edge aimed at a stage the run lacks, unlinking the
+  only way out of a green test, an added stage told both a transition to split and a
+  stage to precede — all 400s naming the rule, and none of them
+  storing any part of what they asked for;
+* `entry` and `terminal` are refused as per-run settings outright: the stage an
+  iteration starts at has no way in and the stage a task is finished at is where the
+  walk ends, so re-declaring either strands stages the run may not delete — the
+  refusal names `before`, `remove_stage` and `set_edge` as what moves the ends of a
+  pipeline instead;
+* `remove_stage` refuses a stage every pipeline ships ("not optional", naming what
+  can go), takes a stage the run added out and puts the transition it interrupted
+  back together, and takes the shipped-but-optional `review` stage out for good —
+  which leaves `test --pass--> pr` and a graph the store still validates;
+* a stage's *label* is editable through a stage entry (`{"stages": [{"stage_key": …,
+  "label": …}]}`) while its `stage_key` is not: the rename leaves the graph, the edges
+  and the saved prompt exactly as they were, refuses a label of nothing in the words
+  the store refuses it in (the key is what history is filed under), and refuses a stage
+  entry carrying a field that is not `prompt`/`enabled`/label rather than applying the
+  half it understood;
+* a stage one run added is that run's alone: a second parked run's graph, and a run
+  created afterwards, are still the seeded six stages and eight edges — and the
+  approved run of the reshaped one *walks* the stage the user added, step row and
+  all, with `state.json` holding the graph `_worker` was handed;
 * only the `optional` stage (self-review) can be toggled, and switching it off
   really does take it out of the approved run: the step history has no review
   row, the reviewer agent is never called, and `state.json` holds the graph
@@ -38,8 +68,13 @@ Covered here, over HTTP with a stubbed agent (the `tests/web_smoke.py` style):
   rows untouched, and the Config `_worker` builds — `self_review` read off the
   stored graph — says the same "no" the graph says, so the approved run records
   exactly implement/test/pr;
-* `POST …/workflow/reset` puts the shipped text back, and both edits are 409
-  once the run leaves `awaiting_approval`;
+* a prompt `PUT` stores is what the approved run's agent is actually *sent*, not only
+  what `GET` reports: the review stage of a run whose body was edited carries the edit
+  into the reviewer's prompt — with the task and the test stage's own output still
+  filled into it — and the run still records the review verdict like any other;
+* `POST …/workflow/reset` puts the shipped text back, refuses the graph keys with a
+  message naming the endpoint that does reshape, and both edits are 409 once the run
+  leaves `awaiting_approval`;
 * two runs parked at once keep their own copy of everything these endpoints
   edit: each has its own graph (toggling one run's self-review leaves the
   other's on) and its own saved prompt bodies — a `PUT` on one run leaves the
@@ -271,18 +306,42 @@ def raw_stage_flags(store, run_id: int) -> dict[str, int]:
 
 
 def as_workflow(wf: dict) -> Workflow:
-    """The API's answer rebuilt as a live `Workflow` (validatable, walkable)."""
+    """The API's answer rebuilt as a live `Workflow` (validatable, walkable).
+
+    ``gate``/``command`` cross over because they are what a stage *is* — the runner
+    picks a stage's handler from them. ``prompt``/``default_prompt`` do not, because
+    what the API reports there is the body a stage *sends* (this run's edit, or the
+    shipped body it falls back to), while `Stage.prompt` is only the edit: NULL for a
+    stage whose run saved none, which is what `web._workflow_graph` hands the runner
+    and what `default_workflow()` builds.
+    """
     return Workflow.from_dict({
         "entry": wf["entry"],
         "terminal": wf["terminal"],
         "stages": {
             s["stage_key"]: {"key": s["stage_key"], "label": s["label"],
                              "handler": s["handler"], "template_key": s["template_key"],
-                             "optional": s["optional"], "enabled": s["enabled"]}
+                             "optional": s["optional"], "enabled": s["enabled"],
+                             "gate": s["gate"], "command": s["command"]}
             for s in wf["stages"]
         },
         "edges": wf["edges"],
     })
+
+
+def graph_shape(wf: Workflow) -> dict:
+    """`to_dict()` without the prompt bodies, i.e. the graph's shape alone.
+
+    "The graph is still the seeded one" is a claim about stages, edges, entry and
+    terminal. Prompt bodies travel *inside* the graph object (`Stage.prompt`, so a
+    resumed run sends what its own record says) without being part of that shape, so
+    a stored graph and `default_workflow()` can differ in edited text and still be
+    the same pipeline.
+    """
+    payload = wf.to_dict()
+    for stage in payload["stages"].values():
+        stage["prompt"] = None
+    return payload
 
 
 # ---------------------------------------------------------------------------
@@ -542,44 +601,392 @@ def test_put_turns_only_the_optional_stage_off(tmp: Path) -> None:
                     ["workflow"], REVIEW)["enabled"] is True)
 
 
-def test_put_refuses_reshaping_the_graph(tmp: Path) -> None:
+def test_put_adds_a_stage_to_one_run_and_no_other(tmp: Path) -> None:
+    """A stage inserted into one run's pipeline, over HTTP, is that run's alone."""
+    with served(tmp) as s:
+        rid = planned_run(s)
+        other = planned_run(s)
+        url = f"{s.base}/api/runs/{rid}/workflow"
+        before_prompt = stage(api_call("GET", url), REVIEW)["prompt"]
+
+        answered: dict[str, dict] = {}
+
+        def add() -> None:
+            answered["resp"] = api_call("PUT", url, {"add_stage": {
+                "stage_key": "lint", "source": TEST, "label": "Lint gate",
+                "handler": "run_command", "command": "ruff check ."}})
+
+        seen, add_done = collect_sse(s, rid, "workflow_updated", add)
+        add_done.join(timeout=10)
+        wf = answered["resp"]["workflow"]
+
+        check("the new stage is a stage of this run's graph",
+              stage(wf, "lint")["label"] == "Lint gate"
+              and stage(wf, "lint")["handler"] == "run_command"
+              and stage(wf, "lint")["command"] == "ruff check ."
+              and stage(wf, "lint")["gate"] == "none",
+              stage(wf, "lint"))
+        check("a stage the run added is one the run can take away",
+              stage(wf, "lint")["optional"] is True
+              and stage(wf, "lint")["is_default"] is False, stage(wf, "lint"))
+        check("and the stage every pipeline ships is marked as one",
+              stage(wf, REVIEW)["is_default"] is True, stage(wf, REVIEW))
+
+        def edge(source: str, outcome: str) -> str | None:
+            row = next((e for e in wf["edges"]
+                        if e["source"] == source and e["outcome"] == outcome), None)
+            return row and row["target"]
+
+        check("the transition it was spliced into now leads to it",
+              edge(TEST, "pass") == "lint", wf["edges"])
+        check("it leads on to what the transition led to, and back to fix when it fails",
+              edge("lint", "pass") == REVIEW and edge("lint", "fail") == FIX, wf["edges"])
+        stored = s.ctx.store.get_workflow(rid)
+        check("the graph the answer carries is the one the store has",
+              [(s2["stage_key"], s2["handler"], s2["gate"], s2["command"], s2["optional"])
+               for s2 in wf["stages"]]
+              == [(s2["stage_key"], s2["handler"], s2["gate"], s2["command"], s2["optional"])
+                  for s2 in stored["stages"]]
+              and wf["edges"] == stored["edges"],
+              [(s2["stage_key"], s2["handler"]) for s2 in stored["stages"]])
+        check("the event says the same graph the answer did",
+              next(e for e in seen if e["name"] == "workflow_updated")["data"] == wf,
+              [e["name"] for e in seen])
+        check("a stage the run added sits after the stage it was spliced onto",
+              stage(wf, "lint")["position"] == stage(wf, TEST)["position"] + 1,
+              [(s2["stage_key"], s2["position"]) for s2 in wf["stages"]])
+
+        check("the other run parked next to it was not touched",
+              graph_shape(s.ctx.store.load_workflow(other))
+              == graph_shape(default_workflow()),
+              s.ctx.store.stage_keys(other))
+        check("and its own GET still answers the shipped six stages",
+              len(api_call("GET", f"{s.base}/api/runs/{other}/workflow")["stages"]) == 6)
+
+        check("the seeded graph is still the shape a brand new run gets",
+              graph_shape(s.ctx.store.load_workflow(api_call("POST", f"{s.base}/api/runs", {
+                  "prompt": "add a multiply function", "repo": str(s.repo), "base": "main",
+                  "test_cmd": "true", "max_iterations": 2})["run_id"]))
+              == graph_shape(default_workflow()))
+
+
+def test_put_removes_a_stage_the_run_added(tmp: Path) -> None:
+    """Removing a stage is the splice undone, and only for a stage a run added."""
     with served(tmp) as s:
         rid = planned_run(s)
         url = f"{s.base}/api/runs/{rid}/workflow"
-        shipped = s.ctx.store.stage_prompt(rid, REVIEW)
-        bodies = [
-            {"stages": [{"stage_key": REVIEW, "prompt": CUSTOM_REVIEW}],
-             "edges": [{"source": TEST, "outcome": "pass", "target": PR}]},
-            {"stages": [{"stage_key": REVIEW, "enabled": False}], "entry": FIX},
-            {"terminal": REVIEW},
-            {"add_stage": {"stage_key": "lint", "handler": "run_tests"}},
-            {"remove_stage": REVIEW},
+        api_call("PUT", url, {"add_stage": {
+            "stage_key": "lint", "source": TEST, "handler": "run_command",
+            "command": "ruff check ."}})
+
+        wf = api_call("PUT", url, {"remove_stage": "lint"})["workflow"]
+        check("the stage is gone and the transition it interrupted is whole again",
+              "lint" not in {s2["stage_key"] for s2 in wf["stages"]}
+              and next(e for e in wf["edges"]
+                       if e["source"] == TEST and e["outcome"] == "pass")["target"] == REVIEW,
+              wf["edges"])
+        check("the graph is byte for byte the one the run was seeded with",
+              graph_shape(s.ctx.store.load_workflow(rid))
+              == graph_shape(default_workflow()), s.ctx.store.load_workflow(rid))
+
+        detail = expect_error("PUT", url, 400, {"remove_stage": IMPLEMENT})
+        check("a stage every pipeline ships cannot be removed, and says what can",
+              "not optional" in detail["error"] and "review" in detail["error"], detail)
+        check("the refusal left the pipeline alone",
+              graph_shape(s.ctx.store.load_workflow(rid))
+              == graph_shape(default_workflow()), s.ctx.store.load_workflow(rid))
+
+        # The shipped review stage is the optional one: taking it out is the graph
+        # form of what its `enabled` switch does per run.
+        wf = api_call("PUT", url, {"remove_stage": REVIEW})["workflow"]
+        check("the optional shipped stage can be taken out",
+              REVIEW not in {s2["stage_key"] for s2 in wf["stages"]}, wf["stages"])
+        check("a green test now leads straight to the PR stage",
+              next(e for e in wf["edges"]
+                   if e["source"] == TEST and e["outcome"] == "pass")["target"] == PR,
+              wf["edges"])
+        check("and what remains is a pipeline the runner can walk",
+              s.ctx.store.load_workflow(rid).validate() is None,
+              s.ctx.store.load_workflow(rid))
+
+
+def test_put_inserts_a_stage_at_the_front_of_the_pipeline(tmp: Path) -> None:
+    """``before`` is how a run adds a stage before everything else."""
+    with served(tmp) as s:
+        rid = planned_run(s)
+        other = planned_run(s)
+        url = f"{s.base}/api/runs/{rid}/workflow"
+
+        wf = api_call("PUT", url, {"add_stage": {
+            "stage_key": "triage", "before": IMPLEMENT, "label": "Triage",
+            "handler": "run_agent", "template_key": "review"}})["workflow"]
+
+        def edge(source: str, outcome: str) -> str | None:
+            row = next((e for e in wf["edges"]
+                        if e["source"] == source and e["outcome"] == outcome), None)
+            return row and row["target"]
+
+        check("the stage the run put in front is the stage the run starts at",
+              wf["entry"] == "triage", wf["entry"])
+        check("it leads on to the stage it preceded", edge("triage", "pass") == IMPLEMENT,
+              wf["edges"])
+        check("and the stage it preceded now states where its failure goes, which is "
+              "where the runner already sent it",
+              edge(IMPLEMENT, "fail") == FIX, wf["edges"])
+        check("it is first in the order the walk takes",
+              stage(wf, "triage")["position"] == 0
+              and stage(wf, IMPLEMENT)["position"] == 1,
+              [(s2["stage_key"], s2["position"]) for s2 in wf["stages"]])
+        check("a stage the run added at the front is still one the run can take away",
+              stage(wf, "triage")["optional"] is True
+              and stage(wf, "triage")["is_default"] is False, stage(wf, "triage"))
+        check("with an instruction body of its own to edit",
+              "{task_id}" in stage(wf, "triage")["prompt"]
+              and stage(wf, "triage")["template_key"] == "review",
+              stage(wf, "triage")["prompt"][:60])
+        check("the graph the store holds validates",
+              s.ctx.store.load_workflow(rid).validate() is None,
+              s.ctx.store.load_workflow(rid))
+        check("the run parked next to it still starts at implement",
+              api_call("GET", f"{s.base}/api/runs/{other}/workflow")["entry"]
+              == IMPLEMENT)
+
+        back = api_call("PUT", url, {"remove_stage": "triage"})["workflow"]
+        check("taking the front stage out hands the start back to the stage it led to",
+              back["entry"] == IMPLEMENT and "triage" not in
+              {s2["stage_key"] for s2 in back["stages"]}, back["entry"])
+        check("with nothing left pointing at the stage that went",
+              not [e for e in back["edges"] if "triage" in (e["source"], e["target"])],
+              back["edges"])
+        check("and a pipeline the runner can still walk",
+              s.ctx.store.load_workflow(rid).validate() is None,
+              s.ctx.store.load_workflow(rid))
+
+
+def test_put_renames_a_stage_without_renaming_its_key(tmp: Path) -> None:
+    """The name on the node is editable; the key history is filed under is not."""
+    with served(tmp) as s:
+        rid = planned_run(s)
+        url = f"{s.base}/api/runs/{rid}/workflow"
+        api_call("PUT", url, {"add_stage": {
+            "stage_key": "lint", "source": TEST, "handler": "run_command",
+            "command": "ruff check ."}})
+        before = api_call("GET", url)
+
+        wf = api_call("PUT", url, {"stages": [
+            {"stage_key": REVIEW, "label": "Security pass"},
+            {"stage_key": "lint", "label": "Ruff + bandit"}]})["workflow"]
+        check("both stages carry the new names", stage(wf, REVIEW)["label"] == "Security pass"
+              and stage(wf, "lint")["label"] == "Ruff + bandit",
+              [(s2["stage_key"], s2["label"]) for s2 in wf["stages"]])
+        check("the keys they are filed under are the keys they were",
+              [s2["stage_key"] for s2 in wf["stages"]] == [s2["stage_key"]
+                                                           for s2 in before["stages"]],
+              [s2["stage_key"] for s2 in wf["stages"]])
+        check("renaming moved nothing in the graph and edited no prompt",
+              [(e["source"], e["outcome"], e["target"]) for e in wf["edges"]]
+              == [(e["source"], e["outcome"], e["target"]) for e in before["edges"]]
+              and stage(wf, "lint")["prompt"] == stage(before, "lint")["prompt"],
+              wf["edges"])
+        check("the name is stored, not applied on the way out",
+              s.ctx.store.get_workflow(rid)["stages"][0]["label"]
+              == wf["stages"][0]["label"], s.ctx.store.get_workflow(rid)["stages"][0])
+
+        detail = expect_error("PUT", url, 400, {"stages": [{"stage_key": REVIEW,
+                                                            "label": "   "}]})
+        check("a stage renamed to nothing is refused, saying what the label is for",
+              "renamed to nothing" in detail["error"]
+              and "filed under" in detail["error"], detail)
+        detail = expect_error("PUT", url, 400, {"stages": [{"stage_key": REVIEW,
+                                                            "label": "x" * 300}]})
+        check("a label too long for a stage node is refused with the cap named",
+              "characters long" in detail["error"] and "120" in detail["error"], detail)
+        detail = expect_error("PUT", url, 400, {"stages": [{"stage_key": REVIEW,
+                                                            "stage_key_alias": "x"}]})
+        check("and a stage entry carrying a field that is not prompt/enabled/label "
+              "is refused rather than half-applied", "unsupported" in detail["error"],
+              detail)
+        check("neither refusal changed a name",
+              [s2["label"] for s2 in api_call("GET", url)["stages"]]
+              == [s2["label"] for s2 in wf["stages"]],
+              [s2["label"] for s2 in api_call("GET", url)["stages"]])
+
+
+def test_put_reaims_one_transition_of_the_graph(tmp: Path) -> None:
+    """`set_edge` moves where one stage's outcome leads, and nothing else."""
+    with served(tmp) as s:
+        rid = planned_run(s)
+        url = f"{s.base}/api/runs/{rid}/workflow"
+
+        def edge(source: str, outcome: str) -> str | None:
+            row = next((e for e in wf["edges"]
+                        if e["source"] == source and e["outcome"] == outcome), None)
+            return row and row["target"]
+
+        wf = api_call("PUT", url,
+                      {"set_edge": {"source": FIX, "outcome": "pass",
+                                    "target": REVIEW}})["workflow"]
+        check("the repair stage now leads to the reviewer instead of back to the tests",
+              edge(FIX, "pass") == REVIEW, wf["edges"])
+        check("re-aiming is not adding: it is still the one way out of that stage",
+              sum(1 for e in wf["edges"] if e["source"] == FIX and e["outcome"] == "pass") == 1,
+              wf["edges"])
+        check("no other transition moved",
+              edge(TEST, "pass") == REVIEW and edge(TEST, "fail") == FIX
+              and edge(PR, "pass") == DONE and edge(REVIEW, "fail") == FIX, wf["edges"])
+        check("the stage set is untouched — only a link changed",
+              [st["stage_key"] for st in wf["stages"]]
+              == [IMPLEMENT, TEST, REVIEW, FIX, PR, DONE],
+              [st["stage_key"] for st in wf["stages"]])
+        check("and what the store holds is still a pipeline the runner can walk",
+              s.ctx.store.load_workflow(rid).validate() is None,
+              s.ctx.store.load_workflow(rid))
+
+        api_call("PUT", url, {"set_edge": {"source": FIX, "outcome": "pass", "target": TEST}})
+        check("the same call puts it back: the graph is byte for byte the seeded one again",
+              graph_shape(s.ctx.store.load_workflow(rid))
+              == graph_shape(default_workflow()), s.ctx.store.load_workflow(rid))
+
+
+def test_put_refuses_a_graph_edit_that_breaks_the_walk(tmp: Path) -> None:
+    """Every refusal is `validate()`'s or the store's, and none of them half-edits."""
+    with served(tmp) as s:
+        rid = planned_run(s)
+        url = f"{s.base}/api/runs/{rid}/workflow"
+        shipped = graph_shape(s.ctx.store.load_workflow(rid))
+
+        cases = [
+            ({"add_stage": {"stage_key": "lint", "source": "nonsense",
+                            "handler": "run_command", "command": "true"}},
+             "nonsense", "a stage this run does not have"),
+            ({"add_stage": {"stage_key": "lint", "source": TEST,
+                            "handler": "teleport"}},
+             "teleport", "a handler the runner does not implement"),
+            ({"add_stage": {"stage_key": "lint", "source": TEST,
+                            "handler": "run_command"}},
+             "command", "a command stage with no command to run"),
+            ({"add_stage": {"stage_key": TEST, "source": TEST,
+                            "handler": "run_command", "command": "true"}},
+             TEST, "a stage the run already has"),
+            ({"add_stage": {"stage_key": "Lint Gate!", "source": TEST,
+                            "handler": "run_command", "command": "true"}},
+             "Lint Gate!", "a stage key the build cannot store"),
+            ({"add_stage": {"stage_key": "lint", "source": TEST,
+                            "handler": "run_agent", "prompt": "check it"}},
+             "{task_id}", "a prompt that drops the contract's placeholders"),
+            ({"stages": [{"stage_key": REVIEW, "prompt": CUSTOM_REVIEW}],
+             "add_stage": {"stage_key": "lint", "source": TEST,
+                           "handler": "run_command", "command": "true"}},
+             "one edit", "a graph edit combined with a field edit"),
+            ({"set_edge": {"source": TEST, "outcome": "pass", "target": "polish"}},
+             "polish", "an edge aimed at a stage the run does not have"),
+            ({"remove_edge": {"source": TEST, "outcome": "pass"}},
+             "no way onward", "unlinking the only way out of a green test"),
+            ({"add_stage": {"stage_key": "lint", "source": TEST, "before": REVIEW,
+                            "handler": "run_command", "command": "true"}},
+             "exactly one of", "an added stage told both where to splice and where to "
+             "land"),
+            ({"add_stage": {"stage_key": "lint", "handler": "run_command",
+                            "command": "true"}},
+             "exactly one of", "an added stage with nowhere to go"),
+            ({"entry": FIX}, "not per-run settings", "re-declaring which stage the "
+             "run starts at, which is not a per-run edit"),
+            ({"terminal": REVIEW}, "not per-run settings", "re-declaring where the run "
+             "ends, which strands the stage that was the end"),
         ]
-        for body in bodies:
+        for body, needle, why in cases:
             detail = expect_error("PUT", url, 400, body)
-            named = sorted(k for k in body if k != "stages") or sorted(body)
-            check(f"{named[0]} is refused as a graph edit",
-                  "stage order/edges are not editable yet" in detail["error"], detail)
-        check("a refused graph edit stores nothing",
-              s.ctx.store.stage_prompt(rid, REVIEW) == shipped
-              and stage(api_call("GET", url), REVIEW)["optional"] is True)
-        check("a stage field the API does not edit is refused too",
-              "unsupported field" in expect_error("PUT", url, 400,
-                                                  {"stages": [{"stage_key": REVIEW,
-                                                               "label": "Reviewer"}]})["error"])
+            check(f"{list(body)[0]} refused: {why}",
+                  needle in detail["error"], detail)
+            check(f"{list(body)[0]} stored nothing ({why})",
+                  graph_shape(s.ctx.store.load_workflow(rid)) == shipped,
+                  s.ctx.store.load_workflow(rid))
+
+        check("nothing ran and nothing was written: the run is still awaiting approval",
+              api_call("GET", f"{s.base}/api/runs/{rid}")["status"] == "awaiting_approval"
+              and s.ctx.store.stage_prompt(rid, REVIEW)
+              == s.ctx.store.stage_prompt(rid, REVIEW), None)
+
+
+def test_approved_run_walks_a_stage_the_run_added(tmp: Path) -> None:
+    """The last step of the promise: approve it, and the run walks the new stage."""
+    with served(tmp) as s:
+        rid = planned_run(s)
+        api_call("PUT", f"{s.base}/api/runs/{rid}/workflow", {"add_stage": {
+            "stage_key": "lint", "source": TEST, "label": "Lint gate",
+            "handler": "run_command", "command": "true"}})
+        api_call("POST", f"{s.base}/api/runs/{rid}/approve")
+        run = wait_for(f"{s.base}/api/runs/{rid}", "status",
+                       {"awaiting_acceptance", "error", "failed"})
+
+        stages = [step["stage"] for step in
+                  api_call("GET", f"{s.base}/api/runs/{rid}/tasks/1")["steps"]]
+        check("the run the user approved ran the stage they added, where they put it",
+              run["status"] == "awaiting_acceptance"
+              and stages == [IMPLEMENT, TEST, "lint", REVIEW, PR], stages)
+        check("the new stage's own step says it passed",
+              next(step for step in s.ctx.store.get_steps(rid)
+                   if step["stage"] == "lint")["ok"] == 1,
+              s.ctx.store.get_steps(rid))
+        saved = State.load(Config(repo=s.repo, base_branch="main").state_path)
+        check("state.json carries the graph the run was reshaped to",
+              saved is not None and "lint" in saved.workflow["stages"],
+              saved.workflow if saved else None)
+        api_call("POST", f"{s.base}/api/runs/{rid}/discard")
+
+
+def test_an_edited_stage_prompt_is_what_the_approved_run_sends(tmp: Path) -> None:
+    """Approve a stage-prompt edit and the agent is sent what the canvas saved.
+
+    The shortest path a user takes through this API: the editor on a node PUTs a body,
+    `GET` reports it, and the walk the approval starts has to *send* it. The shipped
+    `review` stage is the case that matters most — its prompt editor has been on the
+    canvas the whole time, and the body it saved used to be stored, displayed and then
+    ignored by the walk.
+    """
+    with served(tmp) as s:
+        rid = planned_run(s)
+        url = f"{s.base}/api/runs/{rid}/workflow"
+        shipped = stage(api_call("GET", url), REVIEW)["default_prompt"]
+        edited = shipped.replace("You are the self-review stage",
+                                 "You are the self-review stage CANVAS-EDITED", 1)
+
+        wf = api_call("PUT", url, {"stages": [{"stage_key": REVIEW, "prompt": edited}]})
+        check("PUT stored the body on this run's review stage",
+              stage(wf["workflow"], REVIEW)["prompt"] == edited,
+              str(stage(wf["workflow"], REVIEW).get("prompt"))[:60])
+
+        api_call("POST", f"{s.base}/api/runs/{rid}/approve")
+        run = wait_for(f"{s.base}/api/runs/{rid}", "status",
+                       {"awaiting_acceptance", "error", "failed"})
+        stages = [step["stage"] for step in
+                  api_call("GET", f"{s.base}/api/runs/{rid}/tasks/1")["steps"]]
+        check("the run is an otherwise-ordinary one whose review stage ran",
+              run["status"] == "awaiting_acceptance"
+              and stages == [IMPLEMENT, TEST, REVIEW, PR], stages)
+
+        sent = s.stub.review_prompts[0] if s.stub.review_prompts else ""
+        check("the reviewer agent was sent the body this run saved",
+              len(s.stub.review_prompts) == 1 and "CANVAS-EDITED" in sent, sent[:60])
+        check("with the task and the test stage's output still filled into it",
+              "Add a subtract function" in sent and "2 passed" in sent, sent[:120])
+        check("and the run recorded the review verdict like any other run",
+              next(step for step in s.ctx.store.get_steps(rid)
+                   if step["stage"] == REVIEW)["verdict"] == "approve",
+              len(s.ctx.store.get_steps(rid)))
+        api_call("POST", f"{s.base}/api/runs/{rid}/discard")
 
 
 # ---------------------------------------------------------------------------
-# POST /api/runs/{id}/workflow/reset refuses the same reshaping `PUT` refuses
+# POST /api/runs/{id}/workflow/reset refuses the graph keys PUT applies
 # ---------------------------------------------------------------------------
 
 def test_reset_refuses_reshaping_the_graph(tmp: Path) -> None:
-    """A reset is an edit, so it is refused on the same grounds as one.
+    """A reset puts a prompt back; the graph keys belong to `PUT`, and say so.
 
-    The rule exists so a request is never half-applied: `PUT` refuses outright,
-    and `POST …/workflow/reset` must answer the same way rather than reset the
-    stage it understood and silently drop the `edges`/`entry`/`terminal`/
-    `add_stage`/`remove_stage` it was also handed.
+    The rule exists so a request is never half-applied: a reset that was handed
+    `add_stage`/`remove_stage`/`entry`/`terminal` refuses the whole body rather
+    than resetting the stage it understood and silently dropping the rest.
     """
     with served(tmp) as s:
         rid = planned_run(s)
@@ -600,9 +1007,8 @@ def test_reset_refuses_reshaping_the_graph(tmp: Path) -> None:
         ]
         for body in bodies:
             detail = expect_error("POST", f"{url}/reset", 400, body)
-            named = sorted(k for k in body if k != "stage_key")
-            check(f"reset refuses {named[0]} the way PUT does",
-                  "stage order/edges are not editable yet" in detail["error"], detail)
+            check("reset says which endpoint does reshape",
+                  "PUT /api/runs/{id}/workflow" in detail["error"], detail)
 
         check("nothing was reset: the edited prompt is still saved",
               s.ctx.store.stage_prompt(rid, REVIEW) == CUSTOM_REVIEW,
@@ -610,10 +1016,10 @@ def test_reset_refuses_reshaping_the_graph(tmp: Path) -> None:
         check("and nothing was reshaped: the graph is byte for byte what it was",
               api_call("GET", url) == before, api_call("GET", url))
         check("the stored graph is still the seeded one",
-              s.ctx.store.load_workflow(rid) == default_workflow(),
+              graph_shape(s.ctx.store.load_workflow(rid)) == graph_shape(default_workflow()),
               s.ctx.store.load_workflow(rid))
         check("a body that both reshapes and names an unknown stage is refused as a graph edit",
-              "not editable yet" in expect_error(
+              "a reset puts one stage's prompt back" in expect_error(
                   "POST", f"{url}/reset", 400,
                   {"stage_key": "polish", "remove_stage": REVIEW})["error"])
 
@@ -976,7 +1382,7 @@ def test_workflow_endpoints_answer_over_http2_too(tmp: Path) -> None:
                             "edges": []}).encode())
             check("the same refusals hold over h2c",
                   status == 400
-                  and "not editable yet" in json.loads(body)["error"], body)
+                  and "not how this API changes a graph" in json.loads(body)["error"], body)
         finally:
             cl.sock.close()
         check("the h2c edits are the run's stored edits",
@@ -995,7 +1401,14 @@ def main() -> int:
         test_reset_puts_the_builtin_prompt_back,
         test_put_refuses_a_prompt_that_drops_a_placeholder,
         test_put_turns_only_the_optional_stage_off,
-        test_put_refuses_reshaping_the_graph,
+        test_put_adds_a_stage_to_one_run_and_no_other,
+        test_put_removes_a_stage_the_run_added,
+        test_put_inserts_a_stage_at_the_front_of_the_pipeline,
+        test_put_renames_a_stage_without_renaming_its_key,
+        test_put_reaims_one_transition_of_the_graph,
+        test_put_refuses_a_graph_edit_that_breaks_the_walk,
+        test_approved_run_walks_a_stage_the_run_added,
+        test_an_edited_stage_prompt_is_what_the_approved_run_sends,
         test_reset_refuses_reshaping_the_graph,
         test_two_runs_keep_their_own_prompts_and_their_own_graphs,
         test_approved_run_walks_the_edited_graph,

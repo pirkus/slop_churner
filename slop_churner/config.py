@@ -4,7 +4,7 @@ import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
-ISOLATION_MODES: tuple[str, ...] = ("none", "firecracker")
+ISOLATION_MODES: tuple[str, ...] = ("none", "bubblewrap")
 
 
 @dataclass
@@ -26,7 +26,7 @@ class Config:
     agent_timeout: int = 1800        # seconds per agent call
     test_timeout: int = 900          # seconds per test run
     auto_stash: bool = True           # auto-stash dirty tree instead of hard-failing
-    isolation: str = "none"           # "none" | "firecracker" — how agent/test commands are sandboxed
+    isolation: str = "none"           # "none" | "bubblewrap" — how agent/test commands are sandboxed
 
     def __post_init__(self) -> None:
         self.repo = Path(self.repo).resolve()

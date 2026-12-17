@@ -128,7 +128,7 @@ def cmd_retry(args: argparse.Namespace) -> int:
     if task is None:
         print(f"no task with id {args.task}")
         return 1
-    task.status = Status.PENDING
+    task.queued_again()    # pending again, and standing on no stage (see `Task.queued_again`)
     task.iterations = 0
     task.last_error = None
     state.save(cfg.state_path)
@@ -149,7 +149,7 @@ def cmd_retry_failed(args: argparse.Namespace) -> int:
     print(f"retrying {len(failed)} failed task(s): "
           + ", ".join(str(t.id) for t in failed))
     for task in failed:
-        task.status = Status.PENDING
+        task.queued_again()    # pending again, and standing on no stage
         task.iterations = 0
         task.last_error = None
     state.save(cfg.state_path)
@@ -259,7 +259,7 @@ def build_parser() -> argparse.ArgumentParser:
         sp.add_argument("--no-auto-stash", action="store_true", default=False,
                         help="fail affected tasks on a dirty base repo instead of auto-stashing")
         sp.add_argument("--isolation", choices=list(ISOLATION_MODES), default="none",
-                        help="run agent/test commands isolated in a firecracker microVM (default: none)")
+                        help="run agent/test commands in a bubblewrap sandbox (default: none)")
         sp.add_argument("--dry-run", action="store_true", help="plan and print, do not run agents/git")
 
     sp = sub.add_parser("run", help="plan tasks and execute them")

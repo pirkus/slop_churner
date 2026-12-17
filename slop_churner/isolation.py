@@ -8,85 +8,85 @@ Two modes exist (``Config.isolation``, ``--isolation``, ``ISOLATION_MODES``):
     ``agent``) get the same ``ok``/``output``/``returncode``/``duration`` shape
     they always got, so switching modes off changes nothing.
 
-``firecracker``
-    The command is run inside a firecracker microVM. Mechanism
-    (``run_isolated``), chosen because it needs no network, no loop device, no
-    root privileges on the host and no modification of the host's rootfs image:
+``bubblewrap``
+    The command is run inside a `bubblewrap <https://github.com/containers/bubblewrap>`_
+    sandbox (``bwrap``) on the host kernel. Mechanism (``run_isolated``), chosen
+    because it needs no kernel image, no rootfs image, no loop device, no root
+    privileges and no daemon on the host:
 
-    1. The task worktree (``cwd``) is tarred+gzipped on the host.
-    2. A per-run firecracker config JSON is written into a private temp dir
-       together with the API unix socket path: a read-write root drive, the
-       kernel (``boot-source``), vcpu/mem from ``$SLOP_CHURNER_FC_VCPU`` /
-       ``$SLOP_CHURNER_FC_MEM_MB``, ``serial`` console on stdin/stdout with
-       timestamps disabled, and **no** network interfaces (the guest only has a
-       loopback).
-    3. ``firecracker --api-sock <sock> --config-file <json>`` is spawned with
-       stdin/stdout piped. The guest's serial console (``/dev/ttyS0``) is a
-       shell, so the *transfer mechanism* for both the work dir and the command
-       is the serial console itself: a small shell script is typed into the
-       guest, carrying the work dir as a base64 tar inside a here-doc.
-    4. Inside the guest: the tar is extracted to ``/slop-churner/work``, the
-       shell ``cd``s there and runs ``argv`` (stdin from ``/dev/null`` so the
-       command can't eat the rest of the script).
-    5. Host and guest stay in sync with unique markers. The script's first line
-       is ``stty -echo`` so the tty does not echo what the host types; where
-       that is unavailable the markers are emitted as ``echo SLOP"CHURNER"-…``,
-       because the *typed* (echoed) form of that line can never equal the
-       *produced* output line. Either way the host can separate boot/prompt
-       noise from real command output, read the guest's exit status
-       (``SLOPCHURNER-RC-<code>``) and collect a base64 tar of the guest's copy
-       of the work dir, which is extracted back over ``cwd`` so files the agent
-       created inside the VM land in the real worktree.
+    1. The whole host filesystem is bound read-only (``--ro-bind / /``), so the
+       sandbox still sees the toolchains a run already depends on (the Nix store,
+       ``/run/current-system``, ``/etc/ssl``) without being able to change them.
+    2. The task worktree (``cwd``) is rebound read-write — it is the project path
+       the agent is allowed to edit — together with the repository's controlling
+       git dir, without which ``git`` inside a linked worktree cannot write
+       anything at all.
+    3. The sandbox gets a private ``/dev`` (no host block devices, no
+       ``/dev/kvm``), a private ``/proc``, and fresh tmpfs on ``/tmp`` and
+       ``/var/tmp`` (the host's are read-only by construction, and nearly every
+       build tool needs a scratch dir).
+    4. Namespaces: user, PID, IPC, UTS and cgroup are always unshared, so the
+       sandbox has its own PID tree and hostname. The network namespace is
+       *shared* by default, because the agent stage has to reach its provider
+       API; ``$SLOP_CHURNER_BWRAP_NET`` cuts it off entirely.
+    5. ``bwrap --die-with-parent … --chdir <cwd> -- <argv>`` is spawned in its own
+       process session with stdout/stderr piped and stdin tied to ``/dev/null``.
+       The command's stdout streams to ``on_output`` line by line exactly like
+       ``none`` mode, stderr stays separate in ``output``, and a timeout kills the
+       whole session (the sandbox and everything it spawned).
 
-    One caveat follows from using the console as the transport: it carries a
-    single merged byte stream, so in ``firecracker`` mode the guest's stderr
-    arrives interleaved with its stdout inside ``output`` (``none`` mode keeps
-    them apart, labelling stderr separately). ``IsolatedResult.error`` is only
-    ever set by this module itself — timeout, a VM that failed to boot, missing
-    prerequisites.
+    Because the sandbox mounts the real worktree instead of a copy of it, files
+    the agent creates land in the real worktree directly: no packing, no marker
+    protocol, no second copy to reconcile.
 
-    Everything (socket, config, tars, firecracker log) lives in a per-call
-    ``tempfile.TemporaryDirectory`` that is always removed, and the VM is killed
-    on timeout (``ok=False``, ``returncode=-1``, timeout in ``output``) or when
-    the marker stream ends.
+What ``bubblewrap`` is, and what it is not
+    A mount/namespace jail: it decides *what a command may see and change on this
+    machine*, so a runaway agent cannot edit anything outside the worktree — and,
+    with the network unshared, cannot talk at all. It is not a VM. The sandbox
+    shares the host kernel, so a kernel vulnerability is an escape; ``bwrap``'s
+    seccomp filter only covers a fixed list of dangerous syscalls; and there is no
+    memory or CPU ceiling the way a microVM's ``mem_size_mib`` was (use cgroups —
+    ``systemd-run --scope -p MemoryMax=…`` — for that). Anything the host user can
+    read is readable inside the sandbox unless you mask it with
+    ``$SLOP_CHURNER_BWRAP_TMPFS``.
 
-Prerequisites for ``firecracker`` mode (checked by ``prerequisites`` /
-``require_firecracker``, reported by ``detect``):
+Configuration (every variable is optional, read at call time)
+    ==========================================================  ==============================================================
+    ``SLOP_CHURNER_BWRAP_BIN``                                path to ``bwrap`` (default: ``bwrap`` on PATH)
+    ``SLOP_CHURNER_BWRAP_NET``                                ``1``/``0`` — isolate (``--unshare-net``) or share the network (default: shared, so the agent can reach its provider)
+    ``SLOP_CHURNER_BWRAP_HOME``                               ``host`` (default) keeps ``$HOME`` writable; ``sandbox`` gives the sandbox a private HOME under ``<worktrees_dir>/sandbox-home``
+    ``SLOP_CHURNER_BWRAP_GIT``                                ``1``/``0`` — also bind the repo's git dir read-write so ``git`` works in a linked worktree (default: on)
+    ``SLOP_CHURNER_BWRAP_TMPFS``                              whitespace-separated dirs to mask with an empty tmpfs, e.g. ``/home/me/.ssh /home/me/.pi``
+    ``SLOP_CHURNER_BWRAP_RO_BINDS``                           whitespace-separated extra read-only binds (``src[:dest]`` each)
+    ``SLOP_CHURNER_BWRAP_RW_BINDS``                           whitespace-separated extra read-write binds (same form)
+    ``SLOP_CHURNER_BWRAP_ARGS``                               extra raw ``bwrap`` flags, shell-split (e.g. ``--cap-drop ALL``)
+    ==========================================================  ==============================================================
 
-* a ``firecracker`` binary on ``PATH`` (override with
-  ``$SLOP_CHURNER_FIRECRACKER_BIN``) — firecracker v1.18 or newer, and host
-  access to ``/dev/kvm`` (use firecracker's ``jailer`` if KVM/permissions
-  require it);
-* an uncompressed Linux kernel (``vmlinux``/ELF) at
-  ``$SLOP_CHURNER_FIRECRACKER_KERNEL``, else
-  ``<worktrees_dir>/firecracker/vmlinux``;
-* a writable ext4 rootfs at ``$SLOP_CHURNER_FIRECRACKER_ROOTFS``, else
-  ``<worktrees_dir>/firecracker/rootfs.ext4``, containing a root shell on
-  ``ttyS0`` plus ``sh``, ``tar``, ``gzip`` (or a busybox tar) and ``base64``;
-* the kernel must mount that drive by itself — ``virtio_blk`` and ``ext4``
-  built in (``=y``), since there is no initrd and no module loading step.
+Prerequisites for ``bubblewrap`` mode (checked by ``prerequisites`` /
+``require_bubblewrap``, reported by ``detect``):
 
-Nothing here is ever called without an explicit ``--isolation firecracker``;
+* a ``bwrap`` binary on PATH (override with ``$SLOP_CHURNER_BWRAP_BIN``);
+* unprivileged user namespaces, verified the only way that matters — by starting
+  a throwaway sandbox. Nothing else about the host is trusted: no images, no KVM,
+  no daemon, no root;
+* every path named by ``$SLOP_CHURNER_BWRAP_RO_BINDS`` /
+  ``$SLOP_CHURNER_BWRAP_RW_BINDS`` must exist.
+
+Nothing here is ever called without an explicit ``--isolation bubblewrap``;
 ``detect()`` is the only thing that inspects the host, and it never raises.
 """
 from __future__ import annotations
 
-import base64
-import io
-import json
 import os
 import re
 import shlex
 import shutil
 import signal
 import subprocess
-import tarfile
-import tempfile
 import threading
 import time
-import uuid
 from dataclasses import dataclass
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from typing import Callable, Sequence
 
 from .config import ISOLATION_MODES, Config
@@ -95,22 +95,32 @@ from .errors import SlopChurnerError
 # Re-exported so callers can validate against the same tuple the CLI/web use.
 MODES: tuple[str, ...] = ISOLATION_MODES
 
-FIRECRACKER_BIN_ENV = "SLOP_CHURNER_FIRECRACKER_BIN"
-KERNEL_ENV = "SLOP_CHURNER_FIRECRACKER_KERNEL"
-ROOTFS_ENV = "SLOP_CHURNER_FIRECRACKER_ROOTFS"
-VCPU_ENV = "SLOP_CHURNER_FC_VCPU"
-MEM_MB_ENV = "SLOP_CHURNER_FC_MEM_MB"
+BWRAP_BIN_ENV = "SLOP_CHURNER_BWRAP_BIN"
+NET_ENV = "SLOP_CHURNER_BWRAP_NET"
+HOME_ENV = "SLOP_CHURNER_BWRAP_HOME"
+GIT_ENV = "SLOP_CHURNER_BWRAP_GIT"
+TMPFS_ENV = "SLOP_CHURNER_BWRAP_TMPFS"
+RO_BINDS_ENV = "SLOP_CHURNER_BWRAP_RO_BINDS"
+RW_BINDS_ENV = "SLOP_CHURNER_BWRAP_RW_BINDS"
+EXTRA_ARGS_ENV = "SLOP_CHURNER_BWRAP_ARGS"
 
-DEFAULT_VCPU = 1
-DEFAULT_MEM_MB = 1024
-VERSION_TIMEOUT = 10  # seconds for `firecracker --version`
+BWRAP_MODE = "bubblewrap"
 
-# Firecracker 1.18 takes the whole microVM definition in one JSON document
-# (kebab-case resource names) via `--config-file`.
-BOOT_ARGS = "console=ttyS0 reboot=k panic=1 pci=off random.trust_cpu=on"
+# Every sandbox needs a scratch dir: the host's are read-only by construction.
+DEFAULT_TMPFS: tuple[str, ...] = ("/tmp", "/var/tmp")
+# The namespaces bubblewrap always gets its own copy of. Net is the configurable
+# one (NET_ENV) because the agent stage has to reach its provider API.
+BASE_UNSHARE: tuple[str, ...] = ("--unshare-user", "--unshare-ipc", "--unshare-pid",
+                                 "--unshare-uts", "--unshare-cgroup")
 
-GUEST_ROOT = "/slop-churner"
-GUEST_WORK = "/slop-churner/work"
+VERSION_TIMEOUT = 10   # seconds for `bwrap --version`
+PROBE_TIMEOUT = 30     # seconds for the throwaway sandbox that proves this host works
+# `sh` is the one path both a glibc and a NixOS host guarantees (/bin/true is not a
+# thing everywhere), and it is also what the sandboxed test commands run under.
+TRUE_ARGV: tuple[str, ...] = ("/bin/sh", "-c", "exit 0")
+
+# What the sandbox sets so a command can tell it is inside one.
+MARKER_ENV: tuple[str, str] = ("SLOP_CHURNER_ISOLATED", "1")
 
 
 @dataclass
@@ -127,13 +137,13 @@ class IsolatedResult:
 # Host-side discovery
 # ---------------------------------------------------------------------------
 
-def firecracker_binary() -> str | None:
-    """Resolved firecracker executable, or None. Honours $SLOP_CHURNER_FIRECRACKER_BIN."""
-    return shutil.which(os.environ.get(FIRECRACKER_BIN_ENV) or "firecracker")
+def bwrap_binary() -> str | None:
+    """Resolved bubblewrap executable, or None. Honours $SLOP_CHURNER_BWRAP_BIN."""
+    return shutil.which(os.environ.get(BWRAP_BIN_ENV) or "bwrap")
 
 
 def _run_version(binary: str) -> str | None:
-    """`firecracker --version` output trimmed to a version string; None on failure."""
+    """`bwrap --version` output trimmed to a version string; None on failure."""
     try:
         proc = subprocess.run(
             [binary, "--version"],
@@ -144,35 +154,157 @@ def _run_version(binary: str) -> str | None:
     except Exception:
         return None
     text = (proc.stdout or "") + "\n" + (proc.stderr or "")
-    m = re.search(r"[Ff]irecracker\s+v?([0-9]+(?:\.[0-9]+)*)", text)
+    m = re.search(r"[Bb]ubblewrap\s+v?([0-9]+(?:\.[0-9]+)*)", text)
     if not m:
         m = re.search(r"v?(\d+\.\d+(?:\.\d+)?)", text)
     return m.group(1) if m else None
 
 
+_TRUE_FLAGS = {"1", "yes", "true", "on", "isolate", "unshare"}
+_FALSE_FLAGS = {"0", "no", "false", "off", "share"}
+
+
+def _env_flag(env: str, default: bool) -> bool:
+    value = (os.environ.get(env) or "").strip().lower()
+    if value in _TRUE_FLAGS:
+        return True
+    if value in _FALSE_FLAGS:
+        return False
+    return default
+
+
+def net_isolated() -> bool:
+    """Whether the sandbox gets its own (empty) network namespace."""
+    return _env_flag(NET_ENV, False)
+
+
+def git_bind_enabled() -> bool:
+    """Whether the repo's git dir is bound read-write (so `git` works in a worktree)."""
+    return _env_flag(GIT_ENV, True)
+
+
+def home_mode() -> str:
+    """`host` (default): $HOME stays writable as it is. `sandbox`: a private HOME."""
+    value = (os.environ.get(HOME_ENV) or "").strip().lower()
+    return "sandbox" if value.startswith("sand") else "host"
+
+
+def _env_pairs(env: str) -> list[tuple[Path, Path]]:
+    """Whitespace-separated `src[:dest]` entries from an environment variable."""
+    pairs: list[tuple[Path, Path]] = []
+    for item in shlex.split(os.environ.get(env) or ""):
+        src, _, dest = item.partition(":")
+        if not src.strip():
+            continue
+        src_path = Path(src.strip()).expanduser()
+        dest_path = Path(dest.strip()).expanduser() if dest.strip() else src_path
+        pairs.append((src_path, dest_path))
+    return pairs
+
+
+def default_tmpfs() -> list[Path]:
+    """Scratch dirs every sandbox gets as an empty tmpfs (the host's are read-only)."""
+    return [Path(p) for p in DEFAULT_TMPFS]
+
+
+def masked_dirs() -> list[Path]:
+    """Dirs from $SLOP_CHURNER_BWRAP_TMPFS, masked with an empty tmpfs.
+
+    These are mounted last so a mask cannot be shadowed by a bind mounted over
+    its parent (e.g. masking `~/.ssh` while `$HOME` itself is bound).
+    """
+    return [Path(item).expanduser() for item in shlex.split(os.environ.get(TMPFS_ENV) or "")]
+
+
+def extra_args() -> list[str]:
+    """Raw extra `bwrap` flags from $SLOP_CHURNER_BWRAP_ARGS (shell-split)."""
+    return shlex.split(os.environ.get(EXTRA_ARGS_ENV) or "")
+
+
+def sandbox_home(cfg: Config) -> Path:
+    """The private HOME used by ``$SLOP_CHURNER_BWRAP_HOME=sandbox``."""
+    return cfg.worktrees_dir / "sandbox-home"
+
+
+def git_common_dir(cwd: Path) -> Path | None:
+    """The git dir a linked worktree writes through (its repository's `.git`).
+
+    A worktree's own gitdir lives under the repository's `.git`, so binding the
+    common dir read-write is what lets `git status`/`commit` work inside the
+    sandbox. None when `cwd` is not inside a work tree (or git is unavailable).
+    """
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(cwd), "rev-parse", "--git-common-dir"],
+            capture_output=True, text=True, timeout=30,
+        )
+    except Exception:
+        return None
+    raw = (proc.stdout or "").strip()
+    if proc.returncode != 0 or not raw:
+        return None
+    path = Path(raw)
+    return path if path.is_absolute() else (Path(cwd) / path).resolve()
+
+
+def _probe_sandbox(binary: str) -> tuple[bool, str]:
+    """Start one throwaway sandbox: the only honest test of this host's bwrap.
+
+    Returns ``(usable, detail)`` and never raises; ``detail`` is bwrap's own
+    complaint, with a fix hint for the usual user-namespaces refusal.
+    """
+    argv = [binary, "--die-with-parent", *BASE_UNSHARE,
+            "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc",
+            "--tmpfs", "/tmp", "--", *TRUE_ARGV]
+    try:
+        proc = subprocess.run(argv, capture_output=True, text=True, timeout=PROBE_TIMEOUT)
+    except Exception as exc:
+        return False, f"could not run {binary}: {exc}"
+    if proc.returncode == 0:
+        return True, ""
+    complaint = (proc.stderr or "").strip() or (proc.stdout or "").strip() or f"exit {proc.returncode}"
+    lowered = complaint.lower()
+    if "userns" in lowered or "user namespace" in lowered or "operation not permitted" in lowered:
+        complaint += (" (bubblewrap needs unprivileged user namespaces: enable them "
+                      "(kernel.unprivileged_userns_clone=1, no AppArmor userns "
+                      "restriction) or run slop-churner as root)")
+    elif "no such file" in lowered or "command not found" in lowered:
+        complaint += " (the sandbox could not start its command)"
+    return False, complaint
+
+
+_PROBE_CACHE: dict[tuple[str, tuple[str, ...]], tuple[bool, str]] = {}
+
+
+def _probe(binary: str) -> tuple[bool, str]:
+    """Cached ``_probe_sandbox``: one throwaway sandbox per host, not per command."""
+    key = (binary, os.environ.get(TMPFS_ENV, ""), tuple(extra_args()), str(net_isolated()))
+    hit = _PROBE_CACHE.get(key)
+    if hit is None:
+        hit = _probe_sandbox(binary)
+        _PROBE_CACHE[key] = hit
+    return hit
+
+
 def detect() -> dict:
-    """Inspect the host for a usable firecracker. Never raises."""
-    info = {
+    """Inspect the host for a usable bubblewrap. Never raises."""
+    info: dict = {
         "available": False,
         "binary": None,
         "version": None,
-        "kernel": None,
-        "rootfs": None,
+        "sandbox": None,
+        "net": "isolated" if net_isolated() else "shared",
+        "home": home_mode(),
         "detail": "",
     }
     try:
-        binary = firecracker_binary()
-        for key, env in (("kernel", KERNEL_ENV), ("rootfs", ROOTFS_ENV)):
-            value = os.environ.get(env)
-            if value and Path(value).is_file():
-                info[key] = str(Path(value).expanduser())
+        binary = bwrap_binary()
         if not binary:
             info["detail"] = (
-                f"no firecracker binary found on PATH; install firecracker "
-                f"(v1.18+) or set {FIRECRACKER_BIN_ENV} to its path"
+                "no bubblewrap (`bwrap`) found on PATH; install bubblewrap "
+                f"or set {BWRAP_BIN_ENV} to its path"
             )
             return info
-        info["available"] = True
         info["binary"] = binary
         version = _run_version(binary)
         if version is None:
@@ -182,286 +314,164 @@ def detect() -> dict:
             )
             return info
         info["version"] = version
-        info["detail"] = f"firecracker v{version} at {binary}"
-        if not info["kernel"] or not info["rootfs"]:
-            info["detail"] += (
-                f"; kernel/rootfs not set via {KERNEL_ENV} / {ROOTFS_ENV} "
-                f"(see prerequisites() for the default locations)"
-            )
+        usable, complaint = _probe(binary)
+        info["sandbox"] = usable
+        if not usable:
+            info["detail"] = (f"bubblewrap v{version} at {binary} cannot start a "
+                              f"sandbox: {complaint}")
+            return info
+        info["available"] = True
+        info["detail"] = (
+            f"bubblewrap v{version} at {binary}; host read-only, worktree "
+            f"read-write, network {info['net']}, HOME {info['home']}"
+        )
     except Exception as exc:  # detection must never break a run
         info["available"] = False
-        info["detail"] = f"firecracker detection failed: {exc}"
+        info["detail"] = f"bubblewrap detection failed: {exc}"
     return info
 
 
-def _env_path(env: str) -> Path | None:
-    value = os.environ.get(env)
-    if not value or not value.strip():
-        return None
-    return Path(value).expanduser()
-
-
-def kernel_path(cfg: Config) -> Path:
-    """Kernel image to boot: $SLOP_CHURNER_FIRECRACKER_KERNEL or the default location."""
-    return _env_path(KERNEL_ENV) or (cfg.worktrees_dir / "firecracker" / "vmlinux")
-
-
-def rootfs_path(cfg: Config) -> Path:
-    """Root filesystem image: $SLOP_CHURNER_FIRECRACKER_ROOTFS or the default location."""
-    return _env_path(ROOTFS_ENV) or (cfg.worktrees_dir / "firecracker" / "rootfs.ext4")
-
-
 def prerequisites(cfg: Config) -> tuple[bool, list[str]]:
-    """Every firecracker prerequisite that is missing, with a fix hint for each."""
+    """Every bubblewrap prerequisite that is missing, with a fix hint for each."""
     missing: list[str] = []
-    binary = firecracker_binary()
+    binary = bwrap_binary()
     if not binary:
         missing.append(
-            f"missing firecracker binary: install firecracker (v1.18+) or set "
-            f"{FIRECRACKER_BIN_ENV} to its path"
+            "missing bubblewrap: install bubblewrap (`bwrap`) or set "
+            f"{BWRAP_BIN_ENV} to its path"
         )
-    kernel = kernel_path(cfg)
-    if not kernel.is_file():
-        missing.append(
-            f"missing kernel: {kernel} (put an uncompressed vmlinux there or set "
-            f"{KERNEL_ENV})"
-        )
-    rootfs = rootfs_path(cfg)
-    if not rootfs.is_file():
-        missing.append(
-            f"missing rootfs: {rootfs} (put a writable ext4 image with a root shell "
-            f"on ttyS0 there or set {ROOTFS_ENV})"
-        )
+    else:
+        usable, complaint = _probe(binary)
+        if not usable:
+            missing.append(
+                f"bubblewrap cannot start a sandbox on this host: {complaint} "
+                f"(or point {BWRAP_BIN_ENV} at a working bwrap)"
+            )
+    for env, pairs in ((RO_BINDS_ENV, _env_pairs(RO_BINDS_ENV)),
+                       (RW_BINDS_ENV, _env_pairs(RW_BINDS_ENV))):
+        for src, _dest in pairs:
+            if not src.exists():
+                missing.append(f"configured bind does not exist: {src} (from {env})")
     return (not missing, missing)
 
 
-def require_firecracker(cfg: Config) -> None:
-    """Raise SlopChurnerError unless `--isolation firecracker` can actually work."""
+def require_bubblewrap(cfg: Config) -> None:
+    """Raise SlopChurnerError unless `--isolation bubblewrap` can actually work."""
     det = detect()
-    if not det["available"]:
-        raise SlopChurnerError(
-            f"isolation=firecracker requires firecracker: {det['detail']}"
-        )
+    if det["binary"] is None:
+        raise SlopChurnerError(f"isolation=bubblewrap requires bubblewrap: {det['detail']}")
     ok, missing = prerequisites(cfg)
     if not ok:
         raise SlopChurnerError(
-            "isolation=firecracker is not usable on this host:\n  - "
+            "isolation=bubblewrap is not usable on this host:\n  - "
             + "\n  - ".join(missing)
-            + f"\n(overrides: {KERNEL_ENV}, {ROOTFS_ENV}, {FIRECRACKER_BIN_ENV})"
+            + f"\n(overrides: {BWRAP_BIN_ENV}, {NET_ENV}, {HOME_ENV}, {GIT_ENV}, "
+              f"{TMPFS_ENV}, {RO_BINDS_ENV}, {RW_BINDS_ENV}, {EXTRA_ARGS_ENV})"
         )
 
 
-def _int_env(env: str, default: int) -> int:
-    try:
-        value = int(str(os.environ.get(env, "")).strip())
-    except (TypeError, ValueError):
-        return default
-    return value if value > 0 else default
-
-
-def vcpu_count() -> int:
-    return _int_env(VCPU_ENV, DEFAULT_VCPU)
-
-
-def mem_mb() -> int:
-    return _int_env(MEM_MB_ENV, DEFAULT_MEM_MB)
-
-
 # ---------------------------------------------------------------------------
-# Firecracker invocation
+# Sandbox construction
 # ---------------------------------------------------------------------------
 
-def vm_config(cfg: Config, kernel: Path, rootfs: Path, log_path: Path | None = None) -> dict:
-    """The `--config-file` document: boot source, one read-write root drive, machine.
+def _binds(pairs: Sequence[tuple[Path, Path]], *, read_write: bool) -> list[str]:
+    """`--bind`/`--ro-bind` flags for a list of (source, destination) pairs."""
+    flag = "--bind" if read_write else "--ro-bind"
+    argv: list[str] = []
+    for src, dest in pairs:
+        argv += [flag, str(src), str(dest)]
+    return argv
 
-    Deliberately contains no `network-interfaces` block: the guest gets no NIC.
-    `serial.serial_timestamp = false` keeps the console byte-stream clean enough
-    for the marker protocol in ``guest_script`` to be parseable.
+
+def _tmpfs_dirs(paths: Sequence[Path]) -> list[str]:
+    argv: list[str] = []
+    for path in paths:
+        argv += ["--tmpfs", str(path)]
+    return argv
+
+
+def command_argv(argv, *, shell: bool) -> list[str]:
+    """The command as the sandbox runs it: verbatim, or through /bin/sh.
+
+    A shell string arrives for test commands (`shell=True` upstream), which may
+    carry `VAR=value cmd` prefixes; in the sandbox that is `/bin/sh -c <string>`.
     """
-    conf: dict = {
-        "boot-source": {
-            "kernel_image_path": str(kernel),
-            "boot_args": BOOT_ARGS,
-        },
-        "drives": [{
-            "drive_id": "rootfs",
-            "path_on_host": str(rootfs),
-            "is_root_device": True,
-            "is_read_only": False,
-        }],
-        "machine-config": {
-            "vcpu_count": vcpu_count(),
-            "mem_size_mib": mem_mb(),
-            "smt": False,
-        },
-        "serial": {"serial_console": True, "serial_timestamp": False},
-    }
-    if log_path is not None:
-        conf["logger"] = {"log_path": str(log_path), "level": "Error"}
-    return conf
+    if isinstance(argv, str):
+        command = argv
+    else:
+        parts = [str(a) for a in argv]
+        if not parts:
+            raise SlopChurnerError("isolation: nothing to run (empty command)")
+        command = " ".join(shlex.quote(p) for p in parts)
+    if shell:
+        return ["/bin/sh", "-c", command]
+    if isinstance(argv, str):
+        return shlex.split(argv)
+    return [str(a) for a in argv]
 
 
-def build_invocation(binary: str, api_sock: Path, config_path: Path) -> list[str]:
-    """The firecracker argv: the config file boots the VM, the socket stays
-    available so a run can be paused/cancelled through the API."""
-    return [binary, "--api-sock", str(api_sock), "--config-file", str(config_path)]
+def sandbox_argv(cfg: Config, argv, cwd: Path, *, shell: bool = False,
+                 ro_binds: Sequence[Path] = (),
+                 rw_binds: Sequence[Path] = ()) -> list[str]:
+    """The `bwrap` invocation that runs `argv` jailed to `cwd`.
 
+    Order matters to bubblewrap: the host goes read-only first, then each
+    exception to that rule is mounted on top of it — private /dev and /proc,
+    tmpfs scratch dirs, the worktree, the git dir, whatever the environment asks
+    for. `--` separates bwrap's flags from the command, which is passed through
+    untouched.
 
-def _tag(nonce: str, name: str) -> str:
-    return f"SLOPCHURNER-{name}-{nonce}"
-
-
-def _split_tag(nonce: str, name: str) -> str:
-    """Typed form of a marker; the tty echoes this, the shell prints the tag.
-
-    ``echo SLOP"CHURNER"-NAME-nonce`` prints ``SLOPCHURNER-NAME-nonce``, while
-    the echoed keystrokes contain quotes, so an echoed line can never be
-    mistaken for a produced marker line.
+    `ro_binds` are host paths a caller needs readable at their own absolute path
+    (the sandbox mounts the host 1:1, so a path stays the same path inside it —
+    except under ``/tmp``, which is a fresh tmpfs). `rw_binds` are the same but
+    writable: host paths the command must be able to *write* at their own
+    absolute path (pi records `trust.json` inside its `--agent-dir`).
     """
-    return f'SLOP"CHURNER"-{name}-{nonce}'
+    binary = bwrap_binary() or "bwrap"
+    cwd = Path(cwd).expanduser()
 
+    sandbox: list[str] = [binary, "--die-with-parent", *BASE_UNSHARE]
+    if net_isolated():
+        sandbox.append("--unshare-net")
 
-def guest_script(argv: Sequence[str], payload_b64: str, nonce: str) -> str:
-    """The shell script typed into the guest's serial console.
+    # The host as the sandbox sees it: all of it, read-only.
+    sandbox += ["--ro-bind", "/", "/"]
+    # …with a private device tree (no host block devices, no /dev/kvm) and procfs…
+    sandbox += ["--dev", "/dev", "--proc", "/proc"]
+    # …writable scratch dirs (the host's are read-only by now)…
+    sandbox += _tmpfs_dirs(default_tmpfs())
+    # …and the one project path the agent is allowed to edit.
+    sandbox += _binds([(cwd, cwd)], read_write=True)
 
-    Carries the work dir as a base64 tar (here-doc), extracts it to
-    ``/slop-churner/work``, runs ``argv`` there, then reports the exit status
-    and a base64 tar of the (possibly edited) work dir. Each marker is preceded
-    by a bare ``echo`` so a command that ends without a newline still leaves
-    the marker on a line of its own.
-    """
-    cmd = " ".join(shlex.quote(str(a)) for a in argv)
-    payload_tag = _tag(nonce, "PAYLOAD")
-    lines = [
-        # The console is a tty, so typed input is echoed back at us; switch that
-        # off so the transcript we read is only what the guest *produced*. (The
-        # split marker tags below are the fallback for guests without stty.)
-        "stty -echo 2>/dev/null || true",
-        "mkdir -p " + GUEST_ROOT,
-        f"cat > {GUEST_ROOT}/payload.b64 <<'{payload_tag}'",
-        payload_b64,
-        payload_tag,
-        "rm -rf " + GUEST_WORK,
-        f"base64 -d {GUEST_ROOT}/payload.b64 | tar -xz -C {GUEST_ROOT}",
-        "cd " + GUEST_WORK,
-        # Everything before this line is boot/banner noise.
-        "echo; echo " + _split_tag(nonce, "OUT"),
-        f"{cmd} < /dev/null",
-        # Capture $? before the bare echo, or $? would be the echo's own status.
-        "rc=$?",
-        "echo; echo " + _split_tag(nonce, "RC") + "-$rc",
-        # The work dir, as seen by the guest, comes back out the same channel.
-        "echo; echo " + _split_tag(nonce, "RET"),
-        f"tar -czf - -C {GUEST_ROOT} work | base64",
-        "echo; echo " + _split_tag(nonce, "DONE"),
-    ]
-    return "\n".join(lines) + "\n"
+    home = Path(os.environ.get("HOME") or "").expanduser() if os.environ.get("HOME") else None
+    if home_mode() == "host":
+        # $HOME was read-only with the rest of the host; keep the agent's own
+        # state (its session logs, tool caches) writable where it already lives.
+        if home is not None:
+            sandbox += _binds([(home, home)], read_write=True)
+    else:
+        private = sandbox_home(cfg)
+        private.mkdir(parents=True, exist_ok=True)
+        sandbox += _binds([(private, private)], read_write=True)
+        sandbox += ["--setenv", "HOME", str(private)]
 
+    if git_bind_enabled():
+        git_dir = git_common_dir(cwd)
+        if git_dir is not None:
+            sandbox += _binds([(git_dir, git_dir)], read_write=True)
 
-class _GuestStream:
-    """Line state machine over the guest's serial output."""
+    sandbox += _binds(_env_pairs(RO_BINDS_ENV), read_write=False)
+    sandbox += _binds([(Path(p), Path(p)) for p in ro_binds], read_write=False)
+    sandbox += _binds([(Path(p), Path(p)) for p in rw_binds], read_write=True)
+    sandbox += _binds(_env_pairs(RW_BINDS_ENV), read_write=True)
+    # Masks come last: whatever the environment names is invisible even if a bind
+    # mounted its parent read-write.
+    sandbox += _tmpfs_dirs(masked_dirs())
 
-    def __init__(self, nonce: str) -> None:
-        self.nonce = nonce
-        self.out_tag = _tag(nonce, "OUT")
-        self.ret_tag = _tag(nonce, "RET")
-        self.done_tag = _tag(nonce, "DONE")
-        self.rc_re = re.compile(rf"^SLOPCHURNER-RC-{re.escape(nonce)}-(-?\d+)$")
-        self.phase = "boot"
-        self.output: list[str] = []
-        self.prelude: list[str] = []
-        self.return_b64: list[str] = []
-        self.returncode: int | None = None
-        self.done = threading.Event()
-
-    def feed(self, line: str) -> bool:
-        """Consume one console line. Returns True if it was command output."""
-        raw = line.rstrip("\r\n")
-        probe = raw.strip()
-        if probe == self.out_tag:
-            self.phase = "output"
-            return False
-        if probe == self.ret_tag:
-            self.phase = "ret"
-            return False
-        if probe == self.done_tag:
-            self.phase = "done"
-            self.done.set()
-            return False
-        m = self.rc_re.match(probe)
-        if m:
-            try:
-                self.returncode = int(m.group(1))
-            except ValueError:
-                pass
-            self.phase = "ret"
-            return False
-        if self.phase == "output":
-            self.output.append(raw + "\n")
-            return True
-        if self.phase == "ret":
-            if probe:
-                self.return_b64.append(probe)
-        elif self.phase == "boot":
-            self.prelude.append(raw + "\n")
-        return False
-
-
-# ---------------------------------------------------------------------------
-# Work dir transfer
-# ---------------------------------------------------------------------------
-
-def pack_workdir(cwd: Path) -> bytes:
-    """tar.gz of the task directory, rooted at `work/` (base64 for the console)."""
-    buf = io.BytesIO()
-    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
-        tf.add(str(cwd), arcname="work", recursive=True)
-    return base64.b64encode(buf.getvalue()).decode("ascii")
-
-
-def unpack_workdir(payload_b64: str, dest: Path) -> bool:
-    """Extract the guest's work dir back over `dest` (files added/updated).
-
-    Guarded: absolute paths, `..` escapes and anything that is not a regular
-    file or directory are skipped, because the payload comes back from a VM.
-    Deleted files are not mirrored back.
-    """
-    try:
-        data = base64.b64decode("".join(payload_b64.split()), validate=False)
-    except Exception:
-        return False
-    if not data:
-        return False
-    try:
-        with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tf:
-            for member in tf.getmembers():
-                name = member.name
-                if not name or name == ".":
-                    continue
-                parts = PurePosixPath(name).parts
-                if parts[0] == "work":
-                    parts = parts[1:]
-                if not parts or ".." in parts or PurePosixPath(name).is_absolute():
-                    continue
-                target = dest.joinpath(*parts)
-                if member.isdir():
-                    target.mkdir(parents=True, exist_ok=True)
-                elif member.isfile():
-                    handle = tf.extractfile(member)
-                    if handle is None:
-                        continue
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    with open(target, "wb") as out:
-                        out.write(handle.read())
-                    mode = member.mode & 0o777
-                    if mode:
-                        try:
-                            target.chmod(mode)
-                        except OSError:
-                            pass
-    except (tarfile.TarError, OSError, EOFError):
-        return False
-    return True
+    sandbox += ["--chdir", str(cwd), "--setenv", *MARKER_ENV]
+    sandbox += extra_args()
+    sandbox += ["--", *command_argv(argv, shell=shell)]
+    return sandbox
 
 
 # ---------------------------------------------------------------------------
@@ -470,8 +480,7 @@ def unpack_workdir(payload_b64: str, dest: Path) -> bool:
 
 def _kill(proc, *, group: bool = False) -> None:
     """Kill the child, never raising. ``group=True`` also kills what it spawned
-    (the firecracker path starts a new session so the guest script's children,
-    which hold the console pipes open, die with the VM)."""
+    (the sandbox starts a new session so everything inside it dies together)."""
     try:
         if proc.poll() is not None:
             return
@@ -488,22 +497,34 @@ def _kill(proc, *, group: bool = False) -> None:
         pass
 
 
-def _run_local(cfg: Config, argv, cwd: Path, *, timeout: int | None,
-               shell: bool = False, capture: bool = True,
-               on_output: Callable[[str], None] | None = None) -> IsolatedResult:
-    """`isolation=none`: the command runs locally, as it always has."""
+def _run_process(command, cwd: Path, *, timeout: int | None, shell: bool = False,
+                 capture: bool = True, new_session: bool = False,
+                 on_output: Callable[[str], None] | None = None,
+                 env: dict[str, str] | None = None,
+                 label: str | None = None) -> IsolatedResult:
+    """Run `command`, stream its stdout, keep stderr apart, honour the timeout.
+
+    Shared by both modes: only the way the command is built (and, for the
+    sandbox, the private process session that a timeout has to kill whole)
+    differs.
+    """
     cwd = Path(cwd)
     cwd.mkdir(parents=True, exist_ok=True)
     t0 = time.time()
-    label = argv if isinstance(argv, str) else " ".join(str(a) for a in argv)
+    if label is None:
+        label = command if isinstance(command, str) else " ".join(str(a) for a in command)
     try:
         proc = subprocess.Popen(
-            argv,
+            command,
             cwd=str(cwd),
             shell=shell,
+            env=env,
+            stdin=subprocess.DEVNULL if new_session else None,
             stdout=subprocess.PIPE if capture else None,
             stderr=subprocess.PIPE,
             text=True,
+            bufsize=1,
+            start_new_session=new_session,
         )
     except FileNotFoundError:
         return IsolatedResult(
@@ -527,7 +548,7 @@ def _run_local(cfg: Config, argv, cwd: Path, *, timeout: int | None,
         if timed_out.wait(timeout):
             return
         timed_out.set()
-        _kill(proc)
+        _kill(proc, group=new_session)
 
     stderr_chunks: list[str] = []
 
@@ -557,8 +578,11 @@ def _run_local(cfg: Config, argv, cwd: Path, *, timeout: int | None,
     finally:
         err.join()
         if proc.poll() is None:
-            proc.kill()
-            proc.wait()
+            _kill(proc, group=new_session)
+            try:
+                proc.wait(timeout=10)
+            except Exception:
+                pass
         wd.join(timeout=0)
 
     duration = time.time() - t0
@@ -583,207 +607,50 @@ def _run_local(cfg: Config, argv, cwd: Path, *, timeout: int | None,
     )
 
 
-def run_isolated(cfg: Config, argv: list[str], cwd: Path, *, timeout: int,
+def _run_local(cfg: Config, argv, cwd: Path, *, timeout: int | None,
+               shell: bool = False, capture: bool = True,
+               on_output: Callable[[str], None] | None = None) -> IsolatedResult:
+    """`isolation=none`: the command runs locally, as it always has."""
+    return _run_process(argv, cwd, timeout=timeout, shell=shell, capture=capture,
+                        on_output=on_output)
+
+
+def run_isolated(cfg: Config, argv, cwd: Path, *, timeout: int, shell: bool = False,
+                 env: dict[str, str] | None = None,
+                 ro_binds: Sequence[Path] = (),
+                 rw_binds: Sequence[Path] = (),
                  on_output: Callable[[str], None] | None = None) -> IsolatedResult:
-    """Run `argv` inside a firecracker microVM whose root is a copy of `cwd`.
+    """Run `argv` in a bubblewrap sandbox whose writable project path is `cwd`.
 
-    See the module docstring for the transfer mechanism. Returns an
-    ``IsolatedResult``; a timeout kills the VM and yields
-    ``ok=False, returncode=-1`` with the timeout in ``output``.
+    See the module docstring for the jail's shape and the knobs that tune it.
+    `ro_binds` are host paths the command must be able to read; `env` replaces
+    the environment the sandbox inherits (bubblewrap hands its own environment
+    to the command it runs). A timeout kills the sandbox session (``ok=False``,
+    ``returncode=-1``, the timeout in ``output``); the command's own exit status
+    is reported as-is.
     """
-    require_firecracker(cfg)
-    if isinstance(argv, str):
-        argv = shlex.split(argv)
-    argv = [str(a) for a in argv]
-    if not argv:
-        raise SlopChurnerError("isolation: nothing to run (empty command)")
-
-    det = detect()
-    binary = det["binary"] or firecracker_binary() or "firecracker"
-    kernel, rootfs = kernel_path(cfg), rootfs_path(cfg)
-    cwd = Path(cwd)
-    cwd.mkdir(parents=True, exist_ok=True)
-    t0 = time.time()
-    nonce = uuid.uuid4().hex[:12]
-
-    with tempfile.TemporaryDirectory(prefix="slop-churner-fc-") as tmpdir:
-        tmp = Path(tmpdir)
-        api_sock = tmp / "api.sock"
-        config_path = tmp / "firecracker.json"
-        log_path = tmp / "firecracker.log"
-        config_path.write_text(json.dumps(vm_config(cfg, kernel, rootfs, log_path), indent=2))
-        fc_cmd = build_invocation(binary, api_sock, config_path)
-
-        try:
-            payload = pack_workdir(cwd)
-        except OSError as exc:
-            return IsolatedResult(
-                ok=False, output=f"could not package {cwd}: {exc}",
-                returncode=-1, duration=time.time() - t0, error=str(exc),
-            )
-
-        try:
-            proc = subprocess.Popen(
-                fc_cmd,
-                cwd=str(tmp),
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                bufsize=1,
-                start_new_session=True,
-            )
-        except FileNotFoundError:
-            return IsolatedResult(
-                ok=False,
-                output=f"firecracker command not found: {binary}",
-                returncode=127,
-                duration=time.time() - t0,
-                error="firecracker not found",
-            )
-        except (OSError, ValueError) as exc:
-            return IsolatedResult(
-                ok=False, output=f"could not start firecracker: {exc}",
-                returncode=-1, duration=time.time() - t0, error=str(exc),
-            )
-
-        stream = _GuestStream(nonce)
-
-        def _read_stream() -> None:
-            if proc.stdout is None:
-                return
-            for line in proc.stdout:
-                is_output = stream.feed(line)
-                if stream.done.is_set():
-                    return
-                # Only the command's own stdout is streamed; boot noise and the
-                # returned work-dir tar stay out of the caller's log.
-                if is_output and on_output is not None:
-                    try:
-                        on_output(line)
-                    except Exception:
-                        pass
-
-        def _read_stderr() -> None:
-            if proc.stderr is None:
-                return
-            for line in proc.stderr:
-                stream.prelude.append(line)
-
-        timed_out = threading.Event()
-
-        def _watchdog() -> None:
-            remaining = None if timeout is None else timeout - (time.time() - t0)
-            if remaining is None:
-                return
-            if timed_out.wait(max(remaining, 0.0)):
-                return
-            timed_out.set()
-            _kill(proc, group=True)
-
-        reader = threading.Thread(target=_read_stream, daemon=True)
-        err = threading.Thread(target=_read_stderr, daemon=True)
-        wd = threading.Thread(target=_watchdog, daemon=True)
-
-        def _await_exit() -> None:
-            """Wake the waiter as soon as the VM is gone (boot failure, guest
-            panic) instead of sitting out the whole timeout."""
-            try:
-                proc.wait()
-            except Exception:
-                pass
-            reader.join(timeout=2)  # drain the console before giving up on it
-            stream.done.set()
-
-        exit_watcher = threading.Thread(target=_await_exit, daemon=True)
-        reader.start()
-        err.start()
-        wd.start()
-        exit_watcher.start()
-
-        try:
-            if proc.stdin is not None:
-                proc.stdin.write(guest_script(argv, payload, nonce))
-                proc.stdin.flush()
-        except (OSError, ValueError):
-            # VM already died; the reader/watchdog will produce the result.
-            pass
-
-        # The guest signals completion with the DONE marker; otherwise wait for
-        # the VM to die on its own or for the timeout to kill it.
-        remaining = None if timeout is None else max(timeout - (time.time() - t0), 0.0)
-        stream.done.wait(remaining)
-        if not stream.done.is_set():
-            timed_out.set()
-        _kill(proc, group=True)
-        try:
-            proc.wait(timeout=10)
-        except Exception:
-            pass
-        reader.join(timeout=2)
-        err.join(timeout=2)
-        exit_watcher.join(timeout=2)
-        wd.join(timeout=0)
-
-        duration = time.time() - t0
-        exit_code = proc.returncode
-        guest_out = "".join(stream.output)
-        fc_log = ""
-        if log_path.exists():
-            try:
-                fc_log = log_path.read_text()
-            except OSError:
-                fc_log = ""
-        if fc_log:
-            stream.prelude.append(fc_log)
-
-        if stream.returncode is not None:
-            if stream.return_b64:
-                unpack_workdir("".join(stream.return_b64), cwd)
-            return IsolatedResult(
-                ok=stream.returncode == 0,
-                output=guest_out.strip(),
-                returncode=stream.returncode,
-                duration=duration,
-            )
-
-        # No exit status ever arrived: boot failure, missing /dev/kvm, timeout.
-        noise = "".join(stream.prelude).strip()
-        if timed_out.is_set():
-            body = f"firecracker run timed out after {timeout}s"
-        elif exit_code is not None:
-            body = (f"firecracker exited with code {exit_code} before the guest "
-                    f"reported a command status")
-        else:
-            body = "firecracker run did not complete (no exit status from the guest)"
-        detail = guest_out.strip() or noise or (fc_cmd[0] + " produced no output")
-        return IsolatedResult(
-            ok=False,
-            output=f"{body}\n{detail}".strip(),
-            returncode=-1,
-            duration=duration,
-            error=body,
-        )
+    require_bubblewrap(cfg)
+    command = sandbox_argv(cfg, argv, cwd, shell=shell, ro_binds=ro_binds,
+                           rw_binds=rw_binds)
+    return _run_process(command, cwd, timeout=timeout, new_session=True, env=env,
+                        on_output=on_output,
+                        label=f"bubblewrap sandbox: {' '.join(str(a) for a in command_argv(argv, shell=shell))}")
 
 
 def run(cfg: Config, argv, cwd: Path, *, timeout: int, shell: bool = False,
         capture: bool = True,
+        env: dict[str, str] | None = None,
+        ro_binds: Sequence[Path] = (),
+        rw_binds: Sequence[Path] = (),
         on_output: Callable[[str], None] | None = None) -> IsolatedResult:
-    """Dispatch on ``cfg.isolation``: plain subprocess, or a firecracker microVM."""
+    """Dispatch on ``cfg.isolation``: plain subprocess, or a bubblewrap sandbox."""
     mode = (cfg.isolation or "none").strip().lower()
     if mode not in MODES:
         raise SlopChurnerError(
             f"isolation must be one of: {', '.join(MODES)} (got {cfg.isolation})"
         )
-    if mode == "firecracker":
-        require_firecracker(cfg)
-        guest_argv: Sequence[str] = argv
-        if shell:
-            command = (argv if isinstance(guest_argv, str)
-                       else " ".join(shlex.quote(str(a)) for a in guest_argv))
-            guest_argv = ["/bin/sh", "-c", command]
-        elif isinstance(guest_argv, str):
-            guest_argv = shlex.split(guest_argv)
-        return run_isolated(cfg, list(guest_argv), cwd, timeout=timeout, on_output=on_output)
+    if mode == BWRAP_MODE:
+        return run_isolated(cfg, argv, cwd, timeout=timeout, shell=shell, env=env,
+                            ro_binds=ro_binds, rw_binds=rw_binds, on_output=on_output)
     return _run_local(cfg, argv, cwd, timeout=timeout, shell=shell,
                       capture=capture, on_output=on_output)

@@ -4,7 +4,6 @@ import contextlib
 import json
 import os
 import re
-import shutil
 import subprocess
 import threading
 import time
@@ -130,15 +129,15 @@ def list_models(agent_cmd: str = "pi") -> list[str]:
     return _models_from_catalog() or _models_from_cli(agent_cmd)
 
 
-# ``isolation.run`` ships exactly one directory into the sandbox: ``cwd``, the
-# task worktree. A per-invocation ``--agent-dir`` (the provider temp catalog
-# ``run_agent`` builds) lives outside it, so in an isolated run the catalog is
-# copied into the work dir under this path and ``--agent-dir`` is rewritten to
-# it. It is relative because the guest runs with the packed work dir as its
-# cwd, it sits under ``.slop-churner/`` (already git-ignored by
-# ``gitutil.ensure_excluded``, in every worktree of the repo) and it is deleted
-# from the worktree again as soon as the agent call returns.
-GUEST_AGENT_DIR = ".slop-churner/agent-env"
+# ``isolation.run`` jails a command to ``cwd``, the task worktree: everything else
+# on the host is either read-only or absent. A per-invocation ``--agent-dir`` (the
+# provider temp catalog ``run_agent`` builds) lives outside the worktree, so an
+# isolated run is handed its *host* path as an extra read-only bind (see
+# ``isolation.run``'s ``ro_binds``) instead of being copied into the work dir.
+# Nothing ever has to cross into the sandbox that way: the sandbox mounts the real
+# worktree, not a copy of it, and it inherits the caller's environment (which is
+# where ``$SLOP_CHURNER_PROVIDER_KEY`` lives), so no secret is ever written into a
+# tree that git is watching.
 
 
 def _is_timed_out(res: isolation.IsolatedResult) -> bool:
@@ -223,6 +222,42 @@ def _consume_json_stream(proc, on_output: Callable[[str], None]):
     return _consume_json_lines(proc.stdout, on_output)
 
 
+def _event_display(ev: dict) -> list[str]:
+    """The live-progress lines one ``pi --mode json`` record contributes.
+
+    A raw record says nothing to a human: ``message_update`` arrives once per
+    streamed token — each carrying its own (usually zeroed) ``usage`` snapshot —
+    so only what is inside it is shown: the thinking/response markers, the
+    deltas, stream errors, tool starts. ``message_end`` and ``agent_settled``
+    carry state the reconstruction needs but add nothing to the view.
+    """
+    out: list[str] = []
+    etype = ev.get("type")
+    if etype == "message_update":
+        a = ev.get("assistantMessageEvent") or {}
+        at = a.get("type")
+        if at == "thinking_start":
+            out.append("\n\u273b thinking\u2026\n")
+        elif at == "thinking_delta":
+            d = a.get("delta", "")
+            if d:
+                out.append(d)
+        elif at == "text_start":
+            out.append("\n\u270e response\n")
+        elif at == "text_delta":
+            d = a.get("delta", "")
+            if d:
+                out.append(d)
+        elif at == "error":
+            out.append(f"\n\u2717 {a.get('error') or 'agent stream error'}\n")
+    elif etype == "tool_execution_start":
+        name = ev.get("toolName", "tool")
+        args = ev.get("args") or {}
+        hint = args.get("command") or args.get("path") or args.get("file_path") or ""
+        out.append(f"\n$ {name}" + (f" {hint}" if hint else "") + "\n")
+    return out
+
+
 def _consume_json_lines(lines, on_output: Callable[[str], None]):
     """Reconstruct a ``pi --mode json`` JSONL transcript.
 
@@ -251,29 +286,11 @@ def _consume_json_lines(lines, on_output: Callable[[str], None]):
         except json.JSONDecodeError:
             continue
         etype = ev.get("type")
+        for piece in _event_display(ev):
+            on_output(piece)
         if etype == "message_update":
-            a = ev.get("assistantMessageEvent") or {}
-            at = a.get("type")
-            if at == "thinking_start":
-                on_output("\n\u273b thinking\u2026\n")
-            elif at == "thinking_delta":
-                d = a.get("delta", "")
-                if d:
-                    on_output(d)
-            elif at == "text_start":
-                on_output("\n\u270e response\n")
-            elif at == "text_delta":
-                d = a.get("delta", "")
-                if d:
-                    on_output(d)
-            elif at == "error":
+            if (ev.get("assistantMessageEvent") or {}).get("type") == "error":
                 saw_error = True
-                on_output(f"\n\u2717 {a.get('error') or 'agent stream error'}\n")
-        elif etype == "tool_execution_start":
-            name = ev.get("toolName", "tool")
-            args = ev.get("args") or {}
-            hint = args.get("command") or args.get("path") or args.get("file_path") or ""
-            on_output(f"\n$ {name}" + (f" {hint}" if hint else "") + "\n")
         elif etype == "message_end":
             m = ev.get("message") or {}
             if m.get("role") == "assistant":
@@ -319,30 +336,31 @@ def _json_result(returncode: int, duration: float, final_text: str | None,
     )
 
 
-def _stage_agent_dir(cfg: Config, host_dir: Path, guest_dir: Path) -> None:
-    """Copy a ``--agent-dir`` catalog where the isolated guest can reach it.
+def _isolated_live_sink(json_mode: bool,
+                        on_output: Callable[[str], None] | None,
+                        ) -> Callable[[str], None] | None:
+    """Format the raw stdout lines an isolated agent prints, as they arrive.
 
-    Only ``cwd`` travels into the sandbox, so the temp catalog ``run_agent``
-    created is copied into the packed work dir (see ``GUEST_AGENT_DIR``). The
-    guest also gets a bare shell environment — no host env vars cross the VM
-    boundary — so the copy embeds the provider key literally instead of the
-    ``$SLOP_CHURNER_PROVIDER_KEY`` reference the host copy uses.
+    ``isolation.run`` streams every line the sandboxed command writes — for a
+    ``pi --mode json`` run that is the raw JSONL transcript, one record per
+    streamed token. The local path parses with ``_consume_json_stream`` before
+    anything reaches ``on_output``; the isolated path must apply the same
+    ``_event_display`` rules to the pushed lines, or the console/UI drowns in
+    ``{"type":"message_update",...}`` records instead of progress.
     """
-    key = cfg.provider_api_key or "local"
-    guest_dir.mkdir(parents=True, exist_ok=True)
-    for src in sorted(Path(host_dir).rglob("*")):
-        rel = src.relative_to(host_dir)
-        dst = guest_dir / rel
-        if src.is_dir():
-            dst.mkdir(parents=True, exist_ok=True)
-            continue
-        dst.parent.mkdir(parents=True, exist_ok=True)
+    if on_output is None or not json_mode:
+        return on_output
+
+    def feed(line: str) -> None:
         try:
-            text = src.read_text()
-        except (OSError, UnicodeDecodeError):
-            shutil.copyfile(src, dst)
-            continue
-        dst.write_text(text.replace("$SLOP_CHURNER_PROVIDER_KEY", key))
+            ev = json.loads(line)
+        except json.JSONDecodeError:
+            return
+        if isinstance(ev, dict):
+            for piece in _event_display(ev):
+                on_output(piece)
+
+    return feed
 
 
 def _run_agent_isolated(cfg: Config, cmd: list[str], cwd: Path, *, timeout: int,
@@ -351,24 +369,37 @@ def _run_agent_isolated(cfg: Config, cmd: list[str], cwd: Path, *, timeout: int,
                         agent_dir: str | None) -> AgentResult:
     """Run one agent invocation through the isolation layer (see isolation.py).
 
-    Same contract as the local path: the argv ``_build_cmd`` produced is run
-    with ``cwd`` as its working directory, ``on_output`` receives the output
-    lines as they arrive, and a ``pi --mode json`` transcript is rebuilt into
-    the final answer plus the failure diagnostics. The timeout and exit status
-    come from the ``IsolatedResult`` instead of a locally watched process.
+    Same contract as the local path: the argv ``_build_cmd`` produced is run with
+    ``cwd`` as its working directory, ``on_output`` receives live progress in the
+    same formatted shape the local path shows (``_isolated_live_sink`` applies the
+    ``_event_display`` rules to the raw JSONL as it streams), and a ``pi --mode
+    json`` transcript is rebuilt into the final
+    answer plus the failure diagnostics. The timeout and exit status come from the
+    ``IsolatedResult`` instead of a locally watched process.
+
+    The provider catalog stays where ``run_agent`` created it — the sandbox is
+    given *writable* access to it (``rw_binds``), because pi records its
+    ``trust.json`` (and the lock file for it) inside the ``--agent-dir`` itself:
+    mounted read-only, pi dies at startup with ``EROFS`` before printing a single
+    transcript line. The provider key crosses as an environment variable,
+    exactly as it does on the local path.
     """
-    staged = cwd / GUEST_AGENT_DIR
+    env = _env()
+    rw_binds: list[Path] = []
     if agent_dir:
-        _stage_agent_dir(cfg, Path(agent_dir), staged)
-        cmd = cmd + ["--agent-dir", GUEST_AGENT_DIR, "--provider", "slop-churner"]
+        cmd = cmd + ["--agent-dir", agent_dir, "--provider", "slop-churner"]
+        env["SLOP_CHURNER_PROVIDER_KEY"] = cfg.provider_api_key or "local"
+        rw_binds.append(Path(agent_dir))
     try:
         with heartbeat(label, enabled=not quiet):
-            res = isolation.run(cfg, cmd, cwd, timeout=timeout, on_output=on_output)
-    finally:
-        if agent_dir:
-            # The guest sends its copy of the work dir back; drop the staged catalog
-            # so it never reaches the worktree (or a commit).
-            shutil.rmtree(staged, ignore_errors=True)
+            res = isolation.run(cfg, cmd, cwd, timeout=timeout, env=env,
+                                rw_binds=rw_binds,
+                                on_output=_isolated_live_sink(json_mode, on_output))
+    except SlopChurnerError as exc:
+        return AgentResult(
+            ok=False, output=f"{exc}".strip(), returncode=-1, duration=0.0,
+            error=str(exc),
+        )
 
     out = res.output or ""
     if _is_timed_out(res):
@@ -386,17 +417,27 @@ def _run_agent_isolated(cfg: Config, cmd: list[str], cwd: Path, *, timeout: int,
         )
 
     if json_mode:
+        # isolation.run folds the command's stderr into `output` under the same
+        # `[stderr]` marker the local path uses. A pi transcript is JSON lines,
+        # so split the stderr aside before parsing: when pi dies before printing
+        # any transcript (a refused write, a bad flag), that text is the whole
+        # diagnosis, and `_json_result` is the one place that keeps it visible.
+        stderr_text = ""
+        marker = "\n[stderr]\n"
+        if marker in out:
+            out, _, stderr_text = out.partition(marker)
         # isolation.run already streamed every line; parse the transcript again
         # with a silent sink so the answer/diagnostics match the local path.
         final_text, aborted, saw_error, final_stop = _consume_json_lines(
             out.splitlines(keepends=True), _silent)
         result = _json_result(res.returncode, res.duration, final_text, aborted,
-                              saw_error, final_stop)
+                              saw_error, final_stop, stderr_text)
         if not result.ok and res.error:
             result.error = f"{result.error}; {res.error}" if result.error else res.error
         return result
 
-    # Non-pi agents: the isolated output already merges stdout and stderr.
+    # Non-pi agents: the isolated result already carries stdout, with stderr
+    # appended under the same `[stderr]` marker the local path uses.
     return AgentResult(
         ok=res.ok, output=out.strip(), returncode=res.returncode,
         duration=res.duration, error=res.error if not res.ok else None,

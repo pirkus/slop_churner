@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import threading
 import urllib.error
 import urllib.request
@@ -11,9 +12,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
-from slop_churner import agent, web
-from slop_churner.config import Config
-from slop_churner.errors import SlopChurnerError
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from slop_churner import agent, web  # noqa: E402
+from slop_churner.config import Config  # noqa: E402
+from slop_churner.errors import SlopChurnerError  # noqa: E402
 
 
 @pytest.fixture
@@ -168,3 +171,9 @@ def test_no_models_does_not_invoke_agent(provider, tmp_path, monkeypatch):
     monkeypatch.setattr(agent, "_run_agent", forbidden)
     with pytest.raises(SlopChurnerError, match="No models"):
         agent.run_agent(cfg, "test", cwd=tmp_path)
+
+
+if __name__ == "__main__":
+    # pytest-native (fixtures like `provider`/`dashboard`, `monkeypatch`): see
+    # tests/isolation_test.py for why running this file hands it to pytest.
+    raise SystemExit(pytest.main([__file__, "-q"]))

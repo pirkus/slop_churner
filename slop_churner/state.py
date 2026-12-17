@@ -15,6 +15,11 @@ class Status(str, Enum):
     PR = "pr"
     FIXING = "fixing"
     REVIEW = "review"
+    # The status a stage the shipped pipeline has no status for carries: a stage a
+    # run added to its own graph (`store.add_stage`) has a key of its own, so no
+    # per-key status map can name it. Not a terminal status, so a task sitting in
+    # one is still resumable.
+    WORKING = "working"
     DONE = "done"
     FAILED = "failed"
 
@@ -33,6 +38,15 @@ class Task:
     description: str
     status: Status = Status.PENDING
     iterations: int = 0
+    # Which stage of the run's pipeline this task is standing on, written by the runner at the
+    # start of every stage alongside `status` (see `runner.run_task`). A status cannot answer
+    # this on its own: `WORKING` exists precisely because a stage a run added to its own graph
+    # has a key no status map can name, and the shipped statuses name stages a run may have
+    # removed. This is one of the *run's* stage keys, so it says where a task is in the pipeline
+    # it is actually running — in `state.json` (which is how a resumed run reads its history, and
+    # what a killed one leaves behind) as well as in every `task_updated` event. None before the
+    # walk starts and once the terminal stage is reached: the task is not on a stage any more.
+    current_stage: str | None = None
     branch: str | None = None
     worktree: str | None = None
     # Commit the task's worktree was branched from: the reviewer's diff baseline.
@@ -44,6 +58,21 @@ class Task:
 
     def mark(self, status: Status) -> None:
         self.status = status
+        self.updated_at = _now()
+
+    def queued_again(self) -> None:
+        """Put this task back in the queue: `pending`, and standing on no stage.
+
+        Every way of re-running a task ends here — `retry`, `retry-failed`, a run cancelled
+        mid-walk (which leaves the task resumable for a later run) and the web API's retry —
+        and all of them have to clear ``current_stage`` alongside the status. That field says
+        where a task in a walk is standing; a queued task is not in a walk yet, and the canvas
+        lights whatever stage a task names, so the key a finished or cancelled walk left behind
+        would draw a queued task as if the run were on that stage. The other fields a retry
+        resets (`iterations`, `last_error`) are each caller's business; this one is not.
+        """
+        self.status = Status.PENDING
+        self.current_stage = None
         self.updated_at = _now()
 
     def to_dict(self) -> dict[str, Any]:

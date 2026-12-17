@@ -9,6 +9,7 @@ Run:  python3 tests/retry_test.py
 """
 from __future__ import annotations
 
+import inspect
 import json
 import subprocess
 import sys
@@ -17,7 +18,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from slop_churner import engine, planner, runner  # noqa: E402
+from slop_churner import cli, engine, planner, runner  # noqa: E402
 from slop_churner.config import Config  # noqa: E402
 from slop_churner.state import State, Status, Task  # noqa: E402
 from slop_churner.agent import AgentResult  # noqa: E402
@@ -82,9 +83,9 @@ class StubAgent:
         return AgentResult(True, "implemented subtract", 0, 0.1)
 
 
-def check(name: str, cond: bool) -> None:
+def check(name: str, cond: bool, detail=None) -> None:
     if not cond:
-        raise AssertionError(name)
+        raise AssertionError(f"{name}: {detail}")
     print(f"ok - {name}")
 
 
@@ -184,13 +185,15 @@ def test_retry_failed_reset_logic(tmp: Path) -> None:
         test_cmd="true",
         tasks=[
             Task(id=1, title="Task A", description="first task",
-                 status=Status.FAILED, iterations=2, last_error="some error"),
+                 status=Status.FAILED, iterations=2, last_error="some error",
+                 current_stage="triage"),
             Task(id=2, title="Task B", description="second task",
                  status=Status.DONE, iterations=1),
             Task(id=3, title="Task C", description="third task",
                  status=Status.PENDING, iterations=0),
             Task(id=4, title="Task D", description="fourth task",
-                 status=Status.FAILED, iterations=3, last_error="another error"),
+                 status=Status.FAILED, iterations=3, last_error="another error",
+                 current_stage="test"),
         ],
     )
     cfg = Config(repo=repo, base_branch="main", agent_cmd="pi",
@@ -205,12 +208,11 @@ def test_retry_failed_reset_logic(tmp: Path) -> None:
     check("state.failed() has 2 tasks", len(loaded.failed()) == 2)
     check("state.done() has 1 task", len(loaded.done()) == 1)
 
-    # Simulate the retry-failed reset logic (as in cli.cmd_retry_failed):
-    # failed tasks become PENDING, iterations reset to 0, last_error cleared.
+    # The retry-failed reset itself, done the way `cli.cmd_retry_failed` does it.
     failed = loaded.failed()
     check("2 failed tasks found", len(failed) == 2)
     for task in failed:
-        task.status = Status.PENDING
+        task.queued_again()
         task.iterations = 0
         task.last_error = None
     loaded.save(cfg.state_path)
@@ -234,6 +236,29 @@ def test_retry_failed_reset_logic(tmp: Path) -> None:
     check("task 1 last_error cleared", task1 is not None and task1.last_error is None)
     check("task 4 last_error cleared", task4 is not None and task4.last_error is None)
 
+    # ... and the stage each failed walk was standing on. `current_stage` is what the canvas
+    # lights, so a retried task keeping 'triage'/'test' from its last walk would draw it as
+    # running a stage it is not running: `Task.queued_again` clears the stage with the status.
+    check("task 1 is no longer standing on the stage it died on",
+          task1 is not None and task1.current_stage is None,
+          task1.to_dict() if task1 else None)
+    check("task 4 likewise", task4 is not None and task4.current_stage is None,
+          task4.to_dict() if task4 else None)
+    check("the cleared stage is what was written, not just what was held in memory",
+          json.loads(cfg.state_path.read_text())["tasks"][0]["current_stage"] is None,
+          json.loads(cfg.state_path.read_text())["tasks"][0])
+
+    # The reset above is the one the commands actually run: `retry`, `retry-failed` and a run
+    # cancelled mid-walk all re-queue through `Task.queued_again`, rather than each writing
+    # `status = PENDING` and forgetting the stage alongside it.
+    for name, fn in (("cli.cmd_retry", cli.cmd_retry),
+                     ("cli.cmd_retry_failed", cli.cmd_retry_failed),
+                     ("engine._run_inner", engine._run_inner)):
+        src = inspect.getsource(fn)
+        check(f"{name} re-queues through Task.queued_again", "queued_again()" in src, src)
+        check(f"{name} does not reset the status by hand instead",
+              "task.status = Status.PENDING" not in src, src)
+
     # The pending task (id=3) is still PENDING.
     task3 = after.by_id(3)
     check("task 3 still PENDING", task3 is not None and task3.status == Status.PENDING)
@@ -243,11 +268,57 @@ def test_retry_failed_reset_logic(tmp: Path) -> None:
 # Main
 # ---------------------------------------------------------------------------
 
+def test_a_cancelled_run_leaves_no_stage_behind(tmp: Path) -> None:
+    """A run cancelled mid-walk leaves its task resumable — and standing on no stage.
+
+    Cancelling is the other way a task ends up back in the queue: the engine marks it PENDING
+    "resumable for a later run" and stops. The task's record still says which stage the walk was
+    in when it stopped, and that record is what the canvas lights — so a cancelled run left a
+    queued task drawn as standing on `lint` until some much later run started it again.
+    """
+    repo = tmp / "proj"
+    repo.mkdir()
+    make_repo(repo)
+
+    cfg = Config(repo=repo, base_branch="main", agent_cmd="pi",
+                 max_iterations=2, test_cmd="true", auto_stash=False)
+    state = State(
+        prompt="add a subtract function",
+        base_branch="main",
+        test_cmd="true",
+        tasks=[Task(id=1, title="Task A", description="first task",
+                    status=Status.WORKING, iterations=1, current_stage="lint"),
+               Task(id=2, title="Task B", description="second task",
+                    status=Status.PENDING, iterations=0)],
+    )
+    state.save(cfg.state_path)
+
+    engine.run(cfg, "add a subtract function", dry_run=True,
+               is_cancelled=lambda: True)
+
+    after = State.load(cfg.state_path)
+    check("state reloaded after the cancel", after is not None)
+    assert after is not None
+    task1 = after.by_id(1)
+    check("the interrupted task is left resumable",
+          task1 is not None and task1.status == Status.PENDING,
+          task1.to_dict() if task1 else None)
+    check("and it is not left claiming a stage it is not running",
+          task1 is not None and task1.current_stage is None,
+          task1.to_dict() if task1 else None)
+    task2 = after.by_id(2)
+    check("the task that never started is untouched",
+          task2 is not None and task2.status == Status.PENDING
+          and task2.current_stage is None,
+          task2.to_dict() if task2 else None)
+
+
 def main() -> int:
     tests = [
         ("dirty base fails gracefully", test_dirty_base_fails_gracefully),
         ("auto_stash stashes and restores", test_auto_stash_stashes_and_restores),
         ("retry-failed reset logic", test_retry_failed_reset_logic),
+        ("a cancelled run leaves no stage behind", test_a_cancelled_run_leaves_no_stage_behind),
     ]
     for name, fn in tests:
         with tempfile.TemporaryDirectory(prefix="slop-churner-retry-") as d:

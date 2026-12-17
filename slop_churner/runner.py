@@ -13,12 +13,29 @@ gate routed back to ``fix``.
 
 What a walk is made of:
 
-* ``HANDLERS`` — the registry from stage key to the block that runs it. It lives
-  with the run (built inside ``run_task``) because every handler works on *this*
-  task's context: its worktree, its event sink, the iteration it is on, and what
-  earlier stages left behind (the last failed stage and its log for ``fix``, the
-  test output for ``review``). A stage the registry does not know is a broken
-  graph, and the task fails naming it rather than crashing the run.
+* ``handler_for`` — which block runs one stage, chosen from what the stage *says*
+  rather than from what it is called: its ``handler`` kind (``workflow.HANDLER_KINDS``
+  — ``run_agent``, ``run_tests``, ``run_command``, ``open_pr``, ``''``) and, for an
+  agent stage, its prompt contract (``Stage.template_key``, falling back to its key).
+  The contracts that open an iteration — ``implement`` and ``fix`` — keep the blocks
+  that own the retry (they commit what they produced and let the test stage judge
+  it), the shipped ``review`` stage keeps its advisory block (a reviewer that cannot
+  run must not block a run), and every other agent stage is one generic gate judged
+  by its own ``gate`` field. That is what lets a stage a run added — ``lint``,
+  ``security``, whatever — run without this file knowing it exists: a stage is data.
+  A stage naming a kind this runner does not implement is a broken graph, and the
+  task fails naming it rather than crashing the run — the same question
+  ``Workflow.validate()`` already asks before a graph is ever stored.
+  The blocks live with the run (built inside ``run_task``) because every one of them
+  works on *this* task's context: its worktree, its event sink, the iteration it is
+  on, and what earlier stages left behind (the last failed stage and its log for
+  ``fix``, the test output for every gate that judges the change).
+* Every agent block sends the *stage's own* instruction body: ``Stage.prompt`` —
+  what ``workflow_stages.prompt_body`` holds for this run, which is what the web
+  API edits — when the run saved one, and the shipped body of the stage's prompt
+  contract otherwise (``prompts.stage_body``). One rule for a shipped stage and for
+  a gate a run spliced in, so editing a stage's prompt changes what that stage tells
+  its agent whichever block ends up running it.
 * An *attempt* is one implement-or-fix run — the stages an iteration starts from
   (``Workflow.iteration_starts``). ``cfg.max_iterations`` caps attempts exactly
   as before, and it is the number the engine's budget adds up.
@@ -31,7 +48,10 @@ What a walk is made of:
 * ``STAGE_STATUS`` maps a stage key to the status the task is marked with when
   that stage starts, so the statuses, the ``step``/``agent_output`` events (same
   ``stage`` names, same payloads), the per-stage logs and the console lines are
-  the ones the UI, the transcripts and the existing tests already read.
+  the ones the UI, the transcripts and the existing tests already read. A stage the
+  map does not name — one a run added to its own graph — is marked
+  ``Status.WORKING``, which is not a terminal status, so the task is still resumable
+  and its history still says which stage it was on by the ``stage`` on each step.
 
 The optional self-review stage is skipped when the graph leaves it out or marks
 it ``enabled=False``; ``cfg.self_review`` stays the single CLI-side switch that
@@ -50,7 +70,9 @@ from .agent import AgentResult, run_agent
 from .config import Config
 from .errors import SlopChurnerError
 from .state import State, Status, Task
-from .workflow import FAIL, FIX, PASS, Stage, Workflow, default_workflow
+from .workflow import (FAIL, FIX, GATE_NONE, HANDLER_KINDS, IMPLEMENT, NOOP,
+                       OPEN_PR, PASS, PR, REVIEW, RUN_AGENT, RUN_COMMAND, RUN_TESTS,
+                       TEST, Stage, Workflow, default_workflow)
 
 
 @dataclass
@@ -67,7 +89,9 @@ LAST_ERROR_LIMIT = 4000
 REVIEW_OUTPUT_SEP = "--- reviewer output ---"
 
 #: The status a task carries while a stage runs, keyed by stage key. A stage the
-#: workflow names (`slop_churner/workflow.py`) is a status the UI can draw.
+#: workflow names (`slop_churner/workflow.py`) is a status the UI can draw; a stage
+#: a run added has no entry here and is marked ``Status.WORKING` instead (see
+#: `run_task`'s walk).
 STAGE_STATUS: dict[str, Status] = {
     "implement": Status.IMPLEMENTING,
     "fix": Status.FIXING,
@@ -111,8 +135,8 @@ def _workflow_for(cfg: Config, state: State) -> Workflow:
 def run_tests(cfg: Config, wt: Path, test_cmd: str | None) -> StageResult:
     """Run the task's test command in its worktree, through the isolation layer.
 
-    ``isolation=none`` runs it in a local shell exactly as before; ``firecracker``
-    runs the same command inside the microVM (see ``slop_churner/isolation.py``).
+    ``isolation=none`` runs it in a local shell exactly as before; ``bubblewrap``
+    runs the same command inside a bubblewrap sandbox (see ``slop_churner/isolation.py``).
     Either way the stage reports the command's exit status, its output, and the
     same timeout wording.
     """
@@ -217,10 +241,18 @@ def run_task(
     # last review that ran (the exhausted-loop report parses the verdict out of
     # them instead of quoting prose), the newest test output (the reviewer's
     # evidence), and the newest implement/fix summary (the task's summary).
+    #
+    # The stage names here are the graph's, never the shipped pipeline's: these
+    # handler blocks are selected by *kind*, so a run that keyed its own gate
+    # `smoke` or `triage` must not have the fix prompt told `PROBLEM: test` or the
+    # final report told `stage=implement`. `last_review_stage` is the key of whichever
+    # stage last wrote review prose, which is what lets the report at the end ask
+    # whether the failure it is reporting is that stage's own.
     committed_any = False
     last_error = ""
-    last_stage = "implement"
+    last_stage = workflow.entry
     last_review_output = ""
+    last_review_stage = ""
     test_output = ""
     implement_output = ""
     attempt = 0
@@ -244,11 +276,19 @@ def run_task(
     # after). `StageResult.ok` is the *outcome the graph routes on*; a stage that
     # failed decides its own `last_error`/`last_stage`, because only it knows what
     # the next stage has to be told.
+    #
+    # What every agent block *sends* is the stage's own instruction body: the
+    # `Stage.prompt` this run saved (`workflow_stages.prompt_body`, edited through the
+    # web API) when it saved one, the shipped body of the stage's prompt contract
+    # otherwise — `prompts.stage_body`, the same choice `prompt_for` makes for a gate
+    # the run added. Editing a shipped stage's prompt therefore changes what that
+    # stage tells its agent, exactly as editing a stage the run spliced in does.
 
     def implement_stage(stage: Stage) -> StageResult:
         nonlocal committed_any, implement_output, last_error, last_stage
         print(f"    [{attempt}/{cfg.max_iterations}] implement…", flush=True)
-        agent = agent_stage(stage.key, "implement", prompts.implement_prompt(task))
+        agent = agent_stage(stage.key, "implement",
+                            prompts.implement_prompt(task, stage.prompt))
         emit("step", {
             "task_id": task.id, "iteration": attempt, "stage": stage.key,
             "ok": agent.ok, "output": agent.output,
@@ -257,7 +297,7 @@ def run_task(
         if not agent.ok and agent.returncode in (127, -1):
             # Hard infra failure (missing binary / timeout) - not fixable in loop.
             last_error = agent.output
-            last_stage = "implement"
+            last_stage = stage.key
             return StageResult(False, agent.output, agent.returncode)
         implement_output = agent.output
         # A stage that merely ran badly is still a stage that ran: the graph hands
@@ -272,7 +312,8 @@ def run_task(
         label = f"fix (after {last_stage} failure)"
         print(f"    [{attempt}/{cfg.max_iterations}] {label}…", flush=True)
         agent = agent_stage(stage.key, label,
-                            prompts.fix_prompt(task, last_stage, last_error))
+                            prompts.fix_prompt(task, last_stage, last_error,
+                                               stage.prompt))
         emit("step", {
             "task_id": task.id, "iteration": attempt, "stage": stage.key,
             "ok": agent.ok, "output": agent.output,
@@ -280,7 +321,7 @@ def run_task(
         })
         if not agent.ok and agent.returncode in (127, -1):
             last_error = agent.output
-            last_stage = "fix"
+            last_stage = stage.key
             return StageResult(False, agent.output, agent.returncode)
         implement_output = agent.output
         committed_any = committed_any or gitutil.commit_all(
@@ -303,18 +344,19 @@ def run_task(
         test_output = tests.output
         if not tests.ok:
             last_error = tests.output
-            last_stage = "test"
+            last_stage = stage.key
         return tests
 
     def review_stage(stage: Stage) -> StageResult:
-        nonlocal stopped, last_error, last_stage, last_review_output
+        nonlocal stopped, last_error, last_stage, last_review_output, last_review_stage
         if dry_run:
             print(f"    [dry-run] would run self-review")
             stopped = True
             return StageResult(True, "", 0)
         print(f"    review: self-review…", flush=True)
         agent = agent_stage(stage.key, "self-review",
-                            prompts.review_prompt(task, task.base_commit, test_output))
+                            prompts.review_prompt(task, task.base_commit, test_output,
+                                                  stage.prompt))
 
         def emit_review_step(ok: bool, verdict: str, reason: str,
                              issues: list[str]) -> None:
@@ -349,6 +391,7 @@ def run_task(
         # reviewers bury APPROVE/REJECT under prose, bullets and markdown wrappers
         # (slop_churner/review.py).
         last_review_output = agent.output
+        last_review_stage = stage.key
         verdict = review.parse_verdict(agent.output)
         if not verdict.verdict_found:
             # Fail closed: a review that states no verdict is not an approval, so
@@ -359,16 +402,16 @@ def run_task(
             emit_review_step(False, "reject",
                              "reviewer emitted no APPROVE/REJECT verdict line",
                              verdict.issues)
-            last_error = ("review rejected: reviewer emitted no "
+            last_error = (f"{stage.key} rejected: reviewer emitted no "
                           "APPROVE/REJECT verdict line\n\n"
                           f"{agent.output}")
-            last_stage = "review"
+            last_stage = stage.key
             return StageResult(False, last_error, agent.returncode)
         if not verdict.approved:
             print(f"    review: REJECTED — {verdict.reason}", flush=True)
             emit_review_step(False, "reject", verdict.reason, verdict.issues)
             last_error = agent.output
-            last_stage = "review"
+            last_stage = stage.key
             return StageResult(False, last_error, agent.returncode)
         noted = (f" ({len(verdict.issues)} issue(s) noted)"
                  if verdict.issues else "")
@@ -392,13 +435,159 @@ def run_task(
         })
         if not pr.ok:
             last_error = pr.output
-            last_stage = "pr"
+            last_stage = stage.key
         return pr
 
-    def done_stage(stage: Stage) -> StageResult:
+    def prompt_for(stage: Stage) -> str | None:
+        """The instruction one gate stage sends its agent, or ``None`` if it has none.
+
+        ``prompts.stage_body`` picks the body — the stage's own when its run saved
+        one (`Stage.prompt`, i.e. ``workflow_stages.prompt_body``), the shipped body
+        of its contract otherwise — which is the same choice the shipped
+        ``implement``/``fix``/``review`` blocks make, so a gate a run spliced into its
+        pipeline and a stage every pipeline ships are told what to do by one rule.
+        ``contract`` is the key ``prompts.render_template`` checks that body against,
+        so a stage borrows a contract's placeholder rules along with its shipped text.
+
+        ``None`` is the answer for the one case a graph can describe but cannot
+        run: a stage that runs an agent with a contract nothing ships a body for.
+        `Store.add_stage` refuses that when the stage is created; a graph hand-built
+        into ``state.json`` can still say it, and the caller turns the ``None`` into
+        a failed stage rather than an exception — a stage with nothing to send is a
+        stage that failed, not a run that crashed.
+        """
+        contract = stage.template_key or stage.key
+        body = prompts.stage_body(contract, stage.prompt)
+        if body is None:
+            return None
+        return prompts.render_template(
+            contract, body, prompts.gate_values(task, task.base_commit, test_output))
+
+    def no_prompt_error(stage: Stage) -> str:
+        """Why a stage that runs an agent had nothing to send it."""
+        contract = stage.template_key or stage.key
+        return (f"stage '{stage.key}' runs an agent but has no prompt body: neither "
+                f"this run saved one for it nor does template '{contract}' ship one "
+                f"(shipped prompts: "
+                f"{', '.join(sorted(k for k, v in prompts.DEFAULT_TEMPLATES.items() if v))})")
+
+    def command_stage(stage: Stage) -> StageResult:
+        """A gate that runs a command of its own: its exit code is the outcome.
+
+        The same block the test stage uses — same isolation layer, same timeout
+        wording, same captured output — on ``Stage.command`` instead of the run's
+        test command, because a stage a run added is judged by the check it carries
+        ('ruff check .', 'npm audit'), not by the plan's test_cmd.
+        """
+        nonlocal last_error, last_stage
+        cmd = (stage.command or "").strip()
+        print(f"    {stage.key}: {cmd}\u2026", flush=True)
+        t0 = time.time()
+        res = run_tests(cfg, wt, cmd)
+        _log(cfg, task, stage.key, res.output)
+        print(f"    {stage.key}: {'PASS' if res.ok else 'FAIL'}", flush=True)
+        emit("step", {
+            "task_id": task.id, "iteration": attempt, "stage": stage.key,
+            "ok": res.ok, "output": res.output,
+            "duration": time.time() - t0,
+        })
+        if not res.ok:
+            last_error = res.output
+            last_stage = stage.key
+        return res
+
+    def agent_gate_stage(stage: Stage) -> StageResult:
+        """A gate that is an agent call, judged by the stage's own ``gate`` field.
+
+        The block a stage a run added runs (``lint``, ``security``, a docs check):
+        its prompt is its own (`prompt_for`), and what makes it pass is
+        ``Stage.gate`` — ``none`` meaning "the agent ran, so it passed", for a stage
+        that adds information without deciding anything, and ``verdict`` meaning an
+        ``APPROVE`` line, parsed the same way ``review.parse_verdict`` parses a
+        reviewer's (a gate whose agent named no verdict is not an approval).
+
+        Unlike the shipped self-review stage this one is not advisory: a gate whose
+        agent could not run has not checked anything, so it fails and the graph
+        routes the failure like any other failed gate. Being advisory is the
+        reviewer's property, not a property of every agent stage.
+        """
+        nonlocal last_error, last_stage, last_review_output, last_review_stage
+        label = stage.label or stage.key
+        prompt = prompt_for(stage)
+        if prompt is None:
+            # Nothing to send the agent: this gate checked nothing, which is a
+            # failed gate rather than a crash, so the graph routes it like any other
+            # failure and the fix stage is told why.
+            message = no_prompt_error(stage)
+            print(f"    {stage.key}: FAILED - no prompt to send", flush=True)
+            emit("step", {
+                "task_id": task.id, "iteration": attempt, "stage": stage.key,
+                "ok": False, "output": message, "duration": 0.0,
+                "verdict": "unavailable", "reason": "no prompt body", "issues": [],
+            })
+            _log(cfg, task, stage.key, message)
+            last_error = message
+            last_stage = stage.key
+            return StageResult(False, message, -1)
+        print(f"    {stage.key}: {label}\u2026", flush=True)
+        agent = agent_stage(stage.key, label, prompt)
+
+        def emit_gate(ok: bool, verdict: str, reason: str, issues: list[str]) -> None:
+            emit("step", {
+                "task_id": task.id, "iteration": attempt, "stage": stage.key,
+                "ok": ok, "output": agent.output, "duration": agent.duration,
+                "verdict": verdict, "reason": reason, "issues": list(issues),
+            })
+
+        if not agent.ok and agent.returncode in (127, -1):
+            note = (agent.output.splitlines()[0] if agent.output
+                    else "agent unavailable")
+            print(f"    {stage.key}: FAILED — agent could not run ({note})", flush=True)
+            emit_gate(False, "unavailable", f"agent could not run: {note}", [])
+            last_error = agent.output or f"stage '{stage.key}' could not run its agent"
+            last_stage = stage.key
+            return StageResult(False, last_error, agent.returncode)
+
+        if stage.gate == GATE_NONE:
+            print(f"    {stage.key}: ran (gate '{GATE_NONE}') \u2192 proceeding", flush=True)
+            emit_gate(True, "ran", "stage ran", [])
+            return StageResult(True, agent.output, agent.returncode)
+
+        verdict = review.parse_verdict(agent.output)
+        if not verdict.verdict_found:
+            reason = ("agent emitted no APPROVE/REJECT verdict line"
+                      if agent.output.strip() else "agent produced no output")
+            print(f"    {stage.key}: NO VERDICT — {reason}; failing the gate", flush=True)
+            emit_gate(False, "reject", reason, verdict.issues)
+            last_error = f"{stage.key} rejected: {reason}\n\n{agent.output}"
+            last_stage = stage.key
+            return StageResult(False, last_error, agent.returncode)
+        if not verdict.approved:
+            print(f"    {stage.key}: REJECTED — {verdict.reason}", flush=True)
+            emit_gate(False, "reject", verdict.reason, verdict.issues)
+            last_error = agent.output
+            last_stage = stage.key
+            # So the exhausted-loop report can quote the findings, as it does for
+            # a review gate that never relented — whoever wrote them, whatever this
+            # stage is called.
+            last_review_output = agent.output
+            last_review_stage = stage.key
+            return StageResult(False, last_error, agent.returncode)
+        noted = (f" ({len(verdict.issues)} issue(s) noted)"
+                 if verdict.issues else "")
+        print(f"    {stage.key}: APPROVE{noted} \u2192 proceeding", flush=True)
+        emit_gate(True, "approve", verdict.reason, verdict.issues)
+        return StageResult(True, agent.output, agent.returncode)
+
+    def noop_stage(stage: Stage) -> StageResult:
+        """A junction: a stage that runs nothing and passes on whatever reaches it."""
+        return StageResult(True, f"(stage '{stage.key}' runs nothing)", 0)
+
+    def terminal_stage(stage: Stage) -> StageResult:
         """The terminal stage: the task is done, so its worktree is cleaned up."""
         nonlocal stopped
         task.status = Status.DONE
+        task.current_stage = None    # the walk is over: the task is standing on no stage
         task.last_error = None
         # Keep the implement/fix summary (the review agent may have answered with
         # an APPROVE/REJECT verdict instead).
@@ -409,16 +598,36 @@ def run_task(
         stopped = True
         return StageResult(True, "", 0)
 
-    # Stage key -> handler. A stage the graph names that this registry does not
-    # know is a graph this runner cannot execute (below, as a failed task).
-    HANDLERS: dict[str, Callable] = {
-        "implement": implement_stage,
-        "fix": fix_stage,
-        "test": test_stage,
-        "review": review_stage,
-        "pr": pr_stage,
-        "done": done_stage,
-    }
+    # --- Which block runs one stage -----------------------------------------
+    # Chosen from the stage's own `handler` kind and, for an agent stage, its prompt
+    # contract: what a stage *is*, not what it is called. A stage a run added to its
+    # graph is therefore runnable without a change to this function — see the module
+    # docstring — and the one thing that cannot be run is a stage naming a kind no
+    # handler implements (below, as a failed task).
+    def handler_for(stage: Stage) -> Callable[[Stage], StageResult] | None:
+        if stage.key == workflow.terminal:
+            # The terminal ends the walk rather than doing a job, whatever its row
+            # says about handlers: `Workflow.set_terminal` refuses a terminal that
+            # still leads on, and the shipped one names no handler at all.
+            return terminal_stage
+        if stage.handler == RUN_TESTS:
+            return test_stage
+        if stage.handler == RUN_COMMAND:
+            return command_stage
+        if stage.handler == OPEN_PR:
+            return pr_stage
+        if stage.handler == RUN_AGENT:
+            contract = stage.template_key or stage.key
+            if contract == IMPLEMENT or stage.key == IMPLEMENT:
+                return implement_stage
+            if contract == FIX or stage.key == FIX:
+                return fix_stage
+            if stage.key == REVIEW and contract == REVIEW:
+                return review_stage  # the shipped, advisory self-review block
+            return agent_gate_stage
+        if stage.handler == NOOP:
+            return noop_stage
+        return None
 
     # --- The walk -----------------------------------------------------------
     starts = workflow.iteration_starts()
@@ -433,20 +642,34 @@ def run_task(
                 break  # out of attempts: the exhausted-loop report follows
             task.iterations = attempt
 
-        handler = HANDLERS.get(stage.key)
+        handler = handler_for(stage)
         if handler is None:
-            last_error = (f"the workflow's stage '{stage.key}' has no runner "
-                          f"handler (this runner implements: {', '.join(HANDLERS)})")
+            last_error = (f"the workflow's stage '{stage.key}' names handler "
+                          f"'{stage.handler}', which this runner does not implement "
+                          f"(handlers: "
+                          f"{', '.join(kind or '(no-op)' for kind in HANDLER_KINDS)})")
             last_stage = stage.key
             break
 
         if stage.enabled:
-            task.mark(STAGE_STATUS[stage.key])
+            # Where the task is, alongside what it is doing. `status` can only say a task is
+            # mid-run (`WORKING`) or name one of the stages the shipped pipeline had; this names
+            # the stage of *this run's* pipeline the walk is standing on, at the moment it starts
+            # it — which is what the canvas flags a live task with, and what `state.json` says
+            # about a run that was killed part-way.
+            task.current_stage = stage.key
+            task.mark(STAGE_STATUS.get(stage.key, Status.WORKING))
             _save(state, cfg)
             emit_task()
             if dry_run and stage.key in starts:
-                kind = 'fix' if stage.key == 'fix' else 'implement'
-                print(f"    [dry-run] would run agent ({kind}) for task {task.id}")
+                # The preview names the stage as this graph describes it. The shipped pipeline's
+                # iteration starts at an agent stage, and its dry run has always said "would run
+                # agent (implement)"; a run that put a command gate, or a stage that runs nothing,
+                # at the front of its pipeline is not about to run an agent named implement.
+                preview = (f"agent ({'fix' if stage.key == FIX else 'implement'})"
+                           if stage.handler == RUN_AGENT and stage.key in (IMPLEMENT, FIX)
+                           else f"stage '{stage.key}' ({stage.handler or 'no-op'})")
+                print(f"    [dry-run] would run {preview} for task {task.id}")
                 return
             result = handler(stage)
             if stopped:
@@ -478,12 +701,17 @@ def run_task(
 
     # Out of attempts (or out of graph).
     task.status = Status.FAILED
-    if last_stage == "review" and last_review_output.strip():
+    if last_stage == last_review_stage and last_review_output.strip():
         # A review gate that never relented: `stage=review` plus the tail of a
         # 4000-char review output left the run report quoting an arbitrary final
         # line of prose, so nothing told the user *what the reviewer found
-        # missing*. Lead with the verdict and the reviewer's own bullets.
-        task.last_error = _review_rejection_error(cfg, task, last_review_output)
+        # missing*. Lead with the verdict and the reviewer's own bullets. The two
+        # names have to match for that to be true: review prose counts as the
+        # failure's own only if the stage that wrote it is the stage that failed
+        # last, which is what `last_review_stage` is for now that a verdict gate can
+        # be a stage a run added under its own key.
+        task.last_error = _review_rejection_error(cfg, task, last_review_output,
+                                                  stage=last_review_stage)
     else:
         task.last_error = f"stage={last_stage}\n{last_error}"[-LAST_ERROR_LIMIT:]
     if not committed_any:
@@ -493,7 +721,8 @@ def run_task(
     emit_task()
 
 
-def _review_rejection_error(cfg: Config, task: Task, review_output: str) -> str:
+def _review_rejection_error(cfg: Config, task: Task, review_output: str,
+                            *, stage: str = REVIEW) -> str:
     """Failed-task report for a review gate that rejected on the last iteration.
 
     Header first (`review rejected (iteration i/N): <reason>`), then the
@@ -501,11 +730,18 @@ def _review_rejection_error(cfg: Config, task: Task, review_output: str) -> str:
     loop — then the full review output under ``REVIEW_OUTPUT_SEP``. The cap keeps
     the header and findings and trims the quoted output, so a rejection is
     readable in `state.json`, the run report and `slop-churner tasks`.
+
+    ``stage`` is the key of the gate that wrote the prose. The header keeps the
+    words "review rejected" in front (that prefix is what `engine`/`cli` spot a
+    review rejection by, in the run report and in `state.json`) and says whose
+    verdict it was after them, so a run whose verdict gate is called `triage` is
+    still recognisable as one gate's decision rather than the shipped reviewer's.
     """
     verdict = review.parse_verdict(review_output)
     reason = (verdict.reason if verdict.verdict_found
               else "reviewer emitted no APPROVE/REJECT verdict line")
-    header = (f"review rejected (iteration {task.iterations}/{cfg.max_iterations}): "
+    whose = "" if stage == REVIEW else f" by stage '{stage}'"
+    header = (f"review rejected{whose} (iteration {task.iterations}/{cfg.max_iterations}): "
               f"{reason}")
     head = "\n".join([header, *[f"- {issue}" for issue in verdict.issues],
                       REVIEW_OUTPUT_SEP])

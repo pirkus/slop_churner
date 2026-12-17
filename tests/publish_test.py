@@ -1,14 +1,18 @@
 """Acceptance publishes a review branch and never changes either base ref."""
 import subprocess
+import sys
+from pathlib import Path
 from unittest.mock import Mock, patch
 
 import pytest
 
-from slop_churner import engine, forge, gitutil, planner, runner
-from slop_churner.config import Config
-from slop_churner.errors import SlopChurnerError
-from slop_churner.state import State
-from tests.smoke import StubAgent, make_repo
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from slop_churner import engine, forge, gitutil, planner, runner  # noqa: E402
+from slop_churner.config import Config  # noqa: E402
+from slop_churner.errors import SlopChurnerError  # noqa: E402
+from slop_churner.state import State  # noqa: E402
+from tests.smoke import StubAgent, make_repo  # noqa: E402
 
 
 def git(repo, *args):
@@ -200,3 +204,9 @@ def test_web_accept_can_retry_without_pr(staged, tmp_path):
         assert git(repo, 'rev-parse', 'main') == git(remote, 'rev-parse', 'main') == initial
     finally:
         ctx.store.close()
+
+
+if __name__ == "__main__":
+    # pytest-native (fixtures like `provider`/`staged`, `monkeypatch`): see
+    # tests/isolation_test.py for why running this file hands it to pytest.
+    raise SystemExit(pytest.main([__file__, "-q"]))

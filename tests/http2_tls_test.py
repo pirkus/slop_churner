@@ -8,16 +8,20 @@ import json
 import socket
 import ssl
 import subprocess
+import sys
 import threading
 import time
 from collections import defaultdict
+from pathlib import Path
 
 import h2.events
 import h2.settings
 import pytest
 
-from slop_churner import web
-from http2_smoke import H2Client, _open_sse_stream
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from slop_churner import web  # noqa: E402
+from http2_smoke import H2Client, _open_sse_stream  # noqa: E402
 
 
 def _wait_until(predicate, seconds=5):
@@ -215,3 +219,9 @@ def test_tls_reset_and_disconnect_wake_blocked_streams(tls_server, capsys):
         assert "SSE stream" not in capsys.readouterr().err
     finally:
         cl.sock.close()
+
+
+if __name__ == "__main__":
+    # pytest-native (fixtures like `tls_server`/`capsys`, `pytest.raises`): see
+    # tests/isolation_test.py for why running this file hands it to pytest.
+    raise SystemExit(pytest.main([__file__, "-q"]))

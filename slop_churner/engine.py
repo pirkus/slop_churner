@@ -82,12 +82,12 @@ def run(
     cancelled = is_cancelled or (lambda: False)
     t0 = time.time()
 
-    # Fail fast when the host cannot honour `--isolation firecracker`: one clear
+    # Fail fast when the host cannot honour `--isolation bubblewrap`: one clear
     # message here beats the same missing-prerequisite error repeating inside the
     # planner and inside every task's fix loop. Nothing is executed on a dry
     # run, so nothing needs validating.
-    if cfg.isolation == "firecracker" and not dry_run:
-        isolation.require_firecracker(cfg)
+    if cfg.isolation == isolation.BWRAP_MODE and not dry_run:
+        isolation.require_bubblewrap(cfg)
 
     gitutil.ensure_excluded(cfg.repo)
 
@@ -180,7 +180,11 @@ def _run_inner(
 
     for task in pending:
         if cancelled():
-            task.status = Status.PENDING  # leave resumable for a later run
+            # Resumable for a later run — and off the stage this walk stopped on. A task the
+            # canvas follows lights whatever stage its record names, so a cancelled run that
+            # left `current_stage` set would keep drawing the task as standing mid-pipeline
+            # until some later run started it again (see `Task.queued_again`).
+            task.queued_again()
             state.save(cfg.state_path)
             emit("task_updated", task.to_dict())
             break
@@ -329,15 +333,14 @@ def _run_one(cfg: Config, state: State, task: Task, *, dry_run: bool, emit: even
     try:
         runner.run_task(cfg, state, task, dry_run=dry_run, sink=emit)
     except (SlopChurnerError, gitutil.GitError) as exc:
-        # Base-prep / checkout failures are per-task: fail this task with a
-        # remediation hint, keep the state saved, and let the run continue.
+        # Base-prep / checkout failures do not reach here: `runner.run_task` prepares the
+        # base itself and answers that fault per-task, marking the task failed with the
+        # commit/stash hint. What does reach here is the walk failing on its own terms — a
+        # pipeline with a stage no runner can walk, or git going wrong inside a stage — and
+        # prefixing that with "base preparation failed" sent readers to a dirty working tree
+        # they never touched.
         task.status = Status.FAILED
-        task.last_error = (
-            f"base preparation failed: {exc}\n"
-            f"remediation: commit or stash the changes in {cfg.repo} "
-            f"(or rerun with --auto-stash), then retry with "
-            f"`slop-churner retry {task.id}`"
-        )
+        task.last_error = _walk_failure_error(cfg, task, exc)
         state.save(cfg.state_path)
         emit("task_updated", task.to_dict())
         print(f"    ✗ failed — {task.last_error.splitlines()[-1]}", flush=True)
@@ -350,6 +353,29 @@ def _run_one(cfg: Config, state: State, task: Task, *, dry_run: bool, emit: even
         return
     suffix = "  (see .slop-churner/logs)" if task.status == Status.FAILED else ""
     print(f"    {icon} {task.status.value}{suffix}")
+
+
+def _walk_failure_error(cfg: Config, task: Task, exc: Exception) -> str:
+    """Report for a task the walk itself could not carry out.
+
+    Two faults reach `_run_one` and they need different advice. A `GitError` is git going
+    wrong under a stage: the working tree is the thing to put right, and the task is worth
+    retrying once it is. A `SlopChurnerError` is the runner refusing the run's own pipeline —
+    a stage whose handler no runner implements, a gate with no failure edge, a graph
+    `state.json` does not agree with — and `retry` walks that same pipeline, so the advice has
+    to be about the stages. Base preparation is not among the faults here at all:
+    `runner.run_task` prepares the base and reports that failure itself
+    (`runner._base_prep_error`), which is why this message no longer mentions base branches.
+    """
+    if isinstance(exc, gitutil.GitError):
+        return (f"git work for task {task.id} failed: {exc}\n"
+                f"remediation: commit or stash the changes in {cfg.repo} "
+                f"(or rerun with --auto-stash), then retry with "
+                f"`slop-churner retry {task.id}`")
+    return (f"this run's pipeline could not be walked: {exc}\n"
+            f"remediation: change the run's stages — the pipeline panel of `slop-churner "
+            f"web`, or Store.add_stage / remove_stage / set_stage_edge — because retrying "
+            f"walks the same pipeline and fails the same way")
 
 
 def _print_plan(state: State, dry_run: bool) -> None:

@@ -87,7 +87,8 @@ code) and must answer `APPROVE` or `REJECT: <reason>`. It is handed real
      iteration budget runs out fails the task with a report that leads with
      `review rejected (iteration i/N): <reason>` plus the reviewer's own bullets,
      so the run report says *what was missing* instead of quoting the tail of the
-     review's prose. If the reviewer agent is unavailable, or it
+     review's prose (a verdict gate the run added is named for what it is —
+     `review rejected by stage 'triage' (iteration i/N): …`). If the reviewer agent is unavailable, or it
      ran but produced nothing at all, the stage is skipped rather than blocking
      the run (disable it for every run with `self_review = False` in
      `slop_churner/config.py`, or for one run in the web UI by switching its
@@ -173,9 +174,9 @@ Features:
   branch, agent, model, max iterations, max tasks, budget, test command,
   timeouts).
 - **Isolation select** — in the form's `parameters` block, choose how the agent
-  and test commands run: `none` (run on this host) or `firecracker`
-  (microVM), the two modes of `--isolation`. The form asks `GET /api/isolation`
-  and warns when firecracker is unusable on the server, falling back to `none`;
+  and test commands run: `none` (run on this host) or `bubblewrap`
+  (a `bwrap` sandbox), the two modes of `--isolation`. The form asks `GET /api/isolation`
+  and warns when bubblewrap is unusable on the server, falling back to `none`;
   each run's detail row shows the mode it was started with.
 - **Live progress** — runs execute in the background; task statuses and step
   logs update in real time over Server-Sent Events (no page refresh).
@@ -188,24 +189,94 @@ Features:
   (per-file +/− stats, expandable patches, commit list) with **Accept**
   (publish the run branch and create a PR) or **Reject** (discard the staging branch).
   The base branch stays unchanged; the PR is merged in the forge.
-- **Workflow canvas** — every run detail draws that run's own stage graph: a
-  node per stage in `position` order (left→right, rows wrapping), an arrow per
-  edge labelled `pass` or `fail` (green/red), and a line under the canvas
-  spelling every transition out (`test → fix`). The node the selected task is on
+- **Workflow canvas** — every run detail draws that run's own stage graph,
+  laid out the way the runner walks it (**flow**): the `pass` chain from the entry
+  is drawn as one row — the *spine* — and a stage the graph can only reach by
+  *failing* (`fix`, or a stage a run spliced into a fail transition) is placed in a
+  lane under the column of the gate that hands work to it. Arrows that run against
+  the flow (the loop's return leg, `fix —pass→ test`) travel in a channel below
+  every lane, each in its own strip, so a loop never cuts back through the nodes it
+  loops to; arrows that leave one node, or arrive at one node from several gates,
+  fan out along that side instead of stacking on one point. Each arrow is labelled
+  `pass` or `fail` (green/red) on a small plate so the word stays readable where
+  arrows cross, the spine is drawn heaviest, and the return legs are dashed. A
+  **flow / order** switch keeps the old drawing available — stages in `position`
+  order, wrapped into rows — and **fit**, **1:1**, **+** and **−** scale a graph
+  wider than the panel into it (the canvas arrives fitted) or give the prompt
+  editors their full size back. A line under the canvas spells every transition out
+  (`test → fix`). The node the selected task is on
   is highlighted — `implementing` / `testing` / `fixing` / `review` / `pr` /
-  `done` map to the stage doing it, and a task that failed keeps the stage it
-  stopped on flagged `.failed`, read off the run's own records (its transcript
-  step keys `<task_id>:<stage>`, or its `steps` rows where an agent streamed
-  nothing) so a page loaded onto an already-failed run flags what someone
-  watching it fail saw. `task_updated` re-flags the canvas even for the update
-  that fails a task, which names no stage itself — so the panel answers "where
-  is this run?", live or reloaded. Each agent stage carries its own prompt
+  `done` map to the stage doing it, and `working` — the status a stage the shipped
+  pipeline has no status of its own for carries, i.e. one this run added — is followed
+  the same way. What names the stage is the task's own record first: the runner writes
+  `current_stage` on the task at the start of every stage and clears it at the terminal
+  one, so it travels on `task_updated` and in `state.json`, and it names a stage of *this
+  run's* pipeline where a status names either none (`working`) or a shipped stage this run
+  may not have. It is honoured while a walk is holding it — live, or failed, which is the
+  stage it stopped on — and nowhere else: `retry`, `retry-failed` and a run cancelled mid-walk
+  all put a task back in the queue through `Task.queued_again`, which clears the stage alongside
+  the status, and the canvas ignores a stage key on a queued or finished task anyway, because a
+  node lit for a task nothing is running is a lie. A stage key the drawn pipeline does not have is
+  ignored — a task row outlives the pipeline it was written into. The run's other records are the fallback for
+  payloads that carry no such field: the `stage` on each streamed line and on each `step`,
+  and on a reloaded page the transcript step keys `<task_id>:<stage>` or the task's `steps`
+  rows. A task that failed keeps the stage it
+  stopped on flagged `.failed`, read the same way, so a page loaded onto an
+  already-failed run flags what someone watching it fail saw. `task_updated` re-flags
+  the canvas even for the update that fails a task, which names no stage itself, and a
+  `working` task is re-flagged when its *stage* moves and not only when its status
+  does, so a run walking through two added gates in a row moves the highlight with it.
+  So
+  the panel answers "where is this run?", live or reloaded. Those same records say *how the task got
+  there*: the transitions the flagged task actually walked are drawn heavier with a
+  `x3` count on the arrow (and in the transition list), the stages it ran carry a
+  dot, and hovering a stage holds its arrows lit while the rest of the graph falls
+  back — click the stage's key to pin that neighbourhood open, and the pin is put back
+  on the canvas each time a save, an edit or a stage change redraws it (dropped when the
+  stage it was pinned on is no longer in the graph, which would otherwise dim everything
+  with nothing lit). Each agent stage carries its own prompt
   editor on the node it belongs to (**Save**, **Reset to default**), so an edit
   is saved one stage at a time through `PUT /api/runs/<id>/workflow` and the
   panel is rebuilt from the workflow the server answers with (and from the
   `workflow_updated` event). Like the plan itself, the editors are open only
-  while the run is `awaiting_approval` and read-only afterwards; stage order and
-  edges are drawn, not editable.
+  while the run is `awaiting_approval` and read-only afterwards.
+- **The graph itself is editable** — the same PUT carries one graph operation at
+  a time. Each arrow on the canvas has a **+** on it: clicking it opens a form for
+  *that transition* (`insert a stage on test —pass→ review`) where the new stage is
+  named, given a kind (ask an agent to check it, whose `APPROVE`/`REJECT` decides;
+  ask an agent to do something, which passes once it ran; or run a shell command,
+  whose exit code decides) and given its own instructions or command. Each node has a
+  **+ before** button for inserting a stage *in front of that stage* — the way a
+  pipeline gets a new first stage, since there is no transition to split at the front.
+  The outcome word on an arrow (`pass`, `fail`) is a control too: clicking it opens
+  *move this transition*, which re-aims that one outcome at another stage of the run.
+  A stage's name is editable on its node; its key beside it is not, because the key is
+  what the run's step rows and stage logs are already filed under. A stage the
+  run added carries a **Remove** button on its node (two clicks, since its
+  instructions go with it; the confirmation for it is drawn under the transition list,
+  because it is the one edit whose own node is gone by the time the answer arrives). The
+  shipped stages carry no Remove on their nodes — the canvas turns `review` off with the switch on
+  its node — while the server's own rule is `optional`, not `is_default`: `Store.remove_stage`
+  refuses a stage a pipeline cannot do without (`implement`, `test`, `fix`, `pr`, `done`) and does
+  take out `review`, which is the shipped stage that is optional, so `PUT {"remove_stage":
+  "review"}` gives the run the `test --pass→ pr` pipeline a `self_review = False` run always had. The
+  server validates the graph each operation produces before storing anything — a
+  stage that leaves `test` with no way onward, a handler the runner does not
+  implement, a command stage with no command, a duplicate key, a prompt missing its
+  contract's placeholders — and a refusal answers 400 with the rule it broke while
+  the run keeps the pipeline it had. A stage spliced into a transition keeps the
+  link it split and gets its own `fail` edge back to `fix`, because a stage inside
+  the fix loop has to be able to fail. See the workflow endpoints below.
+
+  What a stage's *command* is worth knowing before editing it: it is stored as part of the run and
+  the runner hands it to a shell in that task's worktree, with the privileges the slop-churner
+  server itself already uses for the run's `--test-cmd`. `isolation=bubblewrap` is what puts a
+  sandbox between a command and the host; with the default `isolation=none`, a stage command is the
+  server running a command. The same applies to the other commands a run carries: the `test` stage runs the
+  run's `--test-cmd` (or the `test_cmd` a plan edit stored on the run), and a stage with the
+  `run_tests` handler runs that same command — every command a pipeline holds arrives through an edit
+  or a flag a caller already had the privileges to make, which is why editing a run's graph is a
+  privileged thing to hand out rather than a form to put in front of strangers.
 - **Optional stages are switchable** — a stage the graph marks `optional` (today:
   self-review) carries an **enabled** checkbox on its node, PUTting
   `{"stages": [{"stage_key": "review", "enabled": false}]}`. Turning it off redraws
@@ -247,7 +318,7 @@ POST /api/runs/<id>/discard           # discard the staged run (branch + worktre
 GET  /api/runs/<id>/plan              # the run's plan: tasks + test_cmd
 PUT  /api/runs/<id>/plan              # edit it while the run awaits approval
 GET  /api/runs/<id>/workflow          # the run's stage graph + its own prompt bodies
-PUT  /api/runs/<id>/workflow          # edit prompts / turn the optional stage off
+PUT  /api/runs/<id>/workflow          # edit stage fields, or one graph operation
 POST /api/runs/<id>/workflow/reset    # one stage back to its built-in prompt
 ```
 
@@ -255,19 +326,74 @@ Note: only one active run per repo is allowed (the state file and git repo
 are shared), enforced by the server.
 
 `GET /api/runs/<id>/workflow` answers for any run — it reports `entry`,
-`terminal`, the `edges`, and every stage with its `position`, `optional` and
-`enabled` flags, its current `prompt` and the `default_prompt` a reset would
-restore. `PUT` takes `{"stages": [{"stage_key": …, "prompt": …, "enabled": …}]}`
-and `POST …/workflow/reset` `{"stage_key": …}`, both only while the run is
-`awaiting_approval` (409 afterwards, like a plan edit), both publishing a
-`workflow_updated` event on `/api/runs/<id>/events`. A prompt must keep its
-stage's `prompts.REQUIRED_PLACEHOLDERS` (400 naming the ones that are missing),
-`enabled` is refused for a stage that is not `optional` — today only the
-self-review stage is — and a request that tries to reshape the graph (`edges`,
-`entry`, `terminal`, `add_stage`, `remove_stage`) is refused with 400 by
-*both* endpoints, a reset being an edit like any other rather than an edit that
-accepts the keys it cannot apply and drops them: stage order and edges are not
-editable through the API yet.
+`terminal`, the `edges`, and every stage with its `position`, `optional`,
+`is_default`, `enabled`, `handler`, `gate` and `command`, its current `prompt` and
+the `default_prompt` a reset would restore (`optional` says a stage may be switched
+off or taken out; `is_default` says it is one of the stages every pipeline ships —
+`review` is both, which is why a UI needs the pair).
+
+`PUT` takes either field edits — `{"stages": [{"stage_key": …, "prompt": …,
+"enabled": …, "label": …}]}` — or **one** graph operation, never both in one
+request, because a graph edit is stored all-or-nothing while field edits are stored
+stage by stage:
+
+```jsonc
+{"add_stage":    {"stage_key": "lint", "source": "test", "outcome": "pass",
+                  "label": "Lint gate", "handler": "run_command", "command": "ruff check ."}}
+{"add_stage":    {"stage_key": "security", "source": "review", "outcome": "pass",
+                  "handler": "run_agent", "prompt": "…{task_id}…{test_output}…"}}
+{"add_stage":    {"stage_key": "notes", "source": "test", "handler": "run_agent",
+                  "gate": "none", "prompt": "…"}}      // runs, decides nothing
+{"add_stage":    {"stage_key": "triage", "before": "implement",
+                  "handler": "run_agent"}}             // the pipeline starts here now
+{"remove_stage": "lint"}
+{"set_edge":     {"source": "review", "outcome": "fail", "target": "fix"}}
+{"remove_edge":  {"source": "review", "outcome": "pass"}}
+{"stages":       [{"stage_key": "review", "label": "Security pass"}]}
+```
+
+`source`/`outcome` name the transition a new stage is spliced into; the store gives
+it the `pass` edge on to whatever the transition led to and a `fail` edge back to
+`fix`. `before` names the stage to land in front of instead, taking over every
+transition that led to it — and in front of the first stage it is the only way to add
+one at the front: the new stage becomes the stage an iteration starts at, and the
+stage it preceded gets the `fail` edge its retry used to be (`implement —fail→ fix`,
+which is where the runner already sent a hard failure). Either way one operation
+names one place for the new stage; `handler` is `run_agent` (default), `run_command`,
+`run_tests`, `open_pr` or `''` (the terminal no-op); an agent stage's `template_key`
+names the prompt contract it sends (default `review`) and its own `prompt` is
+validated against that contract's placeholders. Every operation is checked by
+`Workflow.validate()` and the store's own rules before anything is written — a stage
+left with no `pass` way onward, a gate with no `fail` edge, a handler the runner does
+not implement, a command stage with no command, a duplicate or malformed stage key, a
+prompt missing `{task_id}`/`{test_output}`/…, or removing a stage a pipeline cannot
+do without — and a refusal answers 400 with the rule it broke while the run keeps the
+pipeline it had. Two edits of one pipeline cannot interleave: `Store.edit_workflow`
+holds its lock from reading the graph to writing the new stage and edge rows, so
+reshapes a run receives apply one after the other — each one against the graph the
+previous left — rather than each rewriting the same starting state and one of them
+winning. `remove_stage` applies to a stage the run added, and to `review` (the
+shipped `optional` one); taking out the stage at the front hands the start to the stage
+it led to. `label` renames a stage's node — of a stage's two names the label is
+presentation and `stage_key` is the `stage` column of every `steps` row, the `stage`
+field of every `step` event and the name in each stage's log file, so the key is not
+editable.
+`POST …/workflow/reset` `{"stage_key": …}`
+puts one prompt back and refuses the graph keys outright rather than resetting the
+stage it understood and dropping the rest. Both endpoints work only while the run is
+`awaiting_approval` (409 afterwards, like a plan edit) and both publish a
+`workflow_updated` event on `/api/runs/<id>/events`; a prompt edit must keep its
+stage's `prompts.REQUIRED_PLACEHOLDERS` (400 naming the ones that are missing — the
+same check `Store.set_stage_prompt` applies, which also refuses a body for a stage whose
+handler sends no prompt). An
+`edges` key — a bulk replacement of the edge set — is refused too: this API changes
+one validated transition at a time. So are `entry` and `terminal`, which are not
+per-run settings: the stage an iteration starts at has no stage leading into it, and
+the stage a task is finished at is where the walk ends, so re-declaring either one
+strands stages this run may not delete (`Workflow`/`Store` still expose
+`set_entry`/`set_terminal` for a relink held in one `Workflow.batch`; per run, the
+ends of the pipeline move by inserting a stage in front of the first one or taking it
+back out).
 
 What is stored here is the run's own, in both halves. The stage graph lives in
 `workflow_stages` / `workflow_edges`, seeded when the run is created: turning one
@@ -290,13 +416,13 @@ saves are exposed and edited through these endpoints, and stored per run for the
 stage that reads them; rendering each agent stage from the run's saved body,
 instead of from `prompts.DEFAULT_TEMPLATES`, is the next step.
 
-`POST /api/runs` also accepts `isolation` (`none` or `firecracker`, default
+`POST /api/runs` also accepts `isolation` (`none` or `bubblewrap`, default
 `none`), validated exactly like the CLI's `--isolation`: an unknown mode is
 refused before the run is created. The mode is saved with the run and used by
 planning, approval and retries. `GET /api/isolation` answers what the form needs
-to offer — the supported modes and whether firecracker is usable on this server
-(`available`, binary, version, kernel/rootfs), mirroring how `GET /api/forge`
-reports `gh`/`glab`.
+to offer — the supported modes and whether bubblewrap is usable on this server
+(`available`, binary, version, `sandbox` (can it start one at all), `net`, `home`),
+mirroring how `GET /api/forge` reports `gh`/`glab`.
 
 ### Common flags (all subcommands)
 
@@ -314,10 +440,51 @@ reports `gh`/`glab`.
 | `--test-timeout` | `900` | seconds per test run |
 | `--auto-stash` | on | stash dirty working tree before run, pop after |
 | `--no-auto-stash` | off | fail on dirty base repo instead of auto-stashing |
-| `--isolation` | `none` | run agent and test commands inside a firecracker microVM (`none` or `firecracker`) |
+| `--isolation` | `none` | run agent and test commands in a bubblewrap sandbox (`none` or `bubblewrap`) |
 | `--dry-run` | off | plan + print only |
 
 You can also set `SLOP_CHURNER_AGENT` instead of passing `--agent`.
+
+## Isolation (`--isolation`)
+
+`isolation.py` decides how every agent and test command is executed. Two modes:
+
+- **`none`** (default) — a plain `subprocess` in the task worktree, with the
+  privileges the slop-churner server already has.
+- **`bubblewrap`** — the command runs inside a `bwrap` sandbox: the whole host
+  tree is mounted read-only, the task worktree (and the repository's git dir, so
+  `git` works in a linked worktree) is rebound read-write, `/dev` and `/proc` are
+  private, `/tmp` and `/var/tmp` are fresh tmpfs, and the user/PID/IPC/UTS/cgroup
+  namespaces are unshared. The sandbox mounts the *real* worktree, so an agent's
+  edits land in the worktree directly — no packing, no copy to reconcile.
+
+What it is not: a VM. The sandbox shares the host kernel (a kernel bug is an
+escape), `bwrap`'s seccomp filter covers only its fixed deny list, and there is
+no memory or CPU ceiling — bound those with cgroups, e.g.
+`systemd-run --scope -p MemoryMax=2G slop-churner run …`.
+
+Prerequisites, reported by `GET /api/isolation` and named by the error a refused
+run raises: a `bwrap` binary, and unprivileged user namespaces (verified by
+starting one throwaway sandbox). Nothing else is needed — no kernel image, no
+rootfs image, no KVM, no root.
+
+| env var | default | meaning |
+| --- | --- | --- |
+| `SLOP_CHURNER_BWRAP_BIN` | `bwrap` on PATH | the bubblewrap executable to use |
+| `SLOP_CHURNER_BWRAP_NET` | shared | `1` unshares the network namespace (no network at all in the sandbox). Left shared by default because the agent stage has to reach its provider API |
+| `SLOP_CHURNER_BWRAP_HOME` | `host` | `sandbox` gives the sandbox a private `$HOME` under `<worktrees_dir>/sandbox-home` instead of keeping the real one writable |
+| `SLOP_CHURNER_BWRAP_GIT` | on | bind the repository's git dir read-write; turn it off and `git` inside a linked worktree cannot write anything |
+| `SLOP_CHURNER_BWRAP_TMPFS` | — | whitespace-separated dirs to mask with an empty tmpfs (`~/.ssh ~/.pi`), mounted after every bind so nothing can re-expose them |
+| `SLOP_CHURNER_BWRAP_RO_BINDS` | — | extra read-only binds, each `src[:dest]` (whitespace-separated) |
+| `SLOP_CHURNER_BWRAP_RW_BINDS` | — | extra read-write binds, same form — e.g. a fixture dir a test command reads and writes |
+| `SLOP_CHURNER_BWRAP_ARGS` | — | extra raw `bwrap` flags, e.g. `--cap-drop ALL` |
+
+A run's test command keeps working as-is in a sandbox, because the sandbox sees
+the same host toolchain (`/run/current-system`, the Nix store) read-only. Paths
+*outside* the worktree that a command needs — a fixture directory, a host temp
+catalog — arrive through `SLOP_CHURNER_BWRAP_RO_BINDS`/`RW_BINDS` or the
+`ro_binds` argument of `isolation.run`; `/tmp` is the sandbox's own, so a host
+temp path is not visible without one of those.
 
 ## State & artifacts
 
@@ -405,28 +572,60 @@ acceptance; they do not affect local task execution.
 - **The pipeline is data, and the runner walks it.** `slop_churner/workflow.py`
   writes the per-task pipeline down as a stage graph, and `runner.run_task`
   executes that graph: it starts at the graph's entry stage, runs the handler its
-  `HANDLERS` registry maps that stage key to (`implement`, `fix`, `test`,
-  `review`, `pr`, `done`), and asks `Workflow.next_stage(key, 'pass'|'fail')`
-  what to run next. The graph is the run's own — `state.workflow`, so a resume or
-  a retry walks the pipeline it was planned with — falling back to
-  `default_workflow(self_review=cfg.self_review)` when a state carries none, which
-  is the loop the runner used to hardcode. One implement-or-fix run is one
-  attempt, and `--max-iterations` bounds attempts exactly as it bounded loop
-  iterations before; the stage names, step events, logs and statuses are the
-  graph's stage keys, so a UI reading the step history cannot tell the two apart.
-  The optional self-review stage is skipped when the graph leaves it out or marks
-  it disabled, and `cfg.self_review` stays the single switch that seeds the
-  default graph rather than a second flag the runner also honours — which is why
-  the web worker builds its Config from the run's stored graph too
+  stage *kind* selects (`run_agent`, `run_tests`, `run_command`, `open_pr`, and the
+  terminal no-op — `runner.handler_for(stage)`, not a registry keyed by stage name),
+  and asks `Workflow.next_stage(key, 'pass'|'fail')` what to run next. The graph is
+  the run's own — `state.workflow`, so a resume or a retry walks the pipeline it was
+  planned with — falling back to `default_workflow(self_review=cfg.self_review)` when
+  a state carries none, which is the loop the runner used to hardcode. One
+  implement-or-fix run is one attempt, and `--max-iterations` bounds attempts exactly
+  as it bounded loop iterations before; the stage names, step events, logs and
+  statuses are the graph's stage keys, so a UI reading the step history cannot tell
+  the two apart — except that a stage no shipped pipeline has gets `Status.WORKING`
+  while it runs, rather than another stage's status borrowed. The optional
+  self-review stage is skipped when the graph leaves it out or marks it disabled,
+  and `cfg.self_review` stays the single switch that seeds the default graph rather
+  than a second flag the runner also honours — which is why the web worker builds
+  its Config from the run's stored graph too
   (`_build_cfg(params, store.get_workflow(run_id))` reads `self_review` off the
-  review stage's `enabled`): a run switched off in the canvas and a run started
-  with `self_review = False` describe the same pipeline, and neither a plan edit
-  nor an approval re-derives the stage the user removed.
+  review stage's `enabled`): a run switched off in the canvas, a run whose graph had
+  the review stage removed, and a run started with `self_review = False` describe the
+  same pipeline, and neither a plan edit nor an approval re-derives the stage the
+  user removed.
   What each agent stage *says* is data too, stored per run next to the graph
-  (`workflow_stages.prompt_body`, edited through `PUT /api/runs/{id}/workflow`):
-  `GET`/`reset` already read and restore that run's own body, and having the
-  runner render a stage from it instead of from `prompts.DEFAULT_TEMPLATES` is
-  the step that follows.
+  (`workflow_stages.prompt_body`, edited through `PUT /api/runs/{id}/workflow`), and
+  `runner.run_task` renders **every** agent stage from that body — the shipped
+  `implement`, `fix` and `review` included, not only a stage the run added — through
+  `prompts.stage_body`, which takes the run's saved body when it saved one and the
+  shipped body of the stage's `template_key` contract when it saved none. That is what
+  makes a prompt edit belong to a run instead of to the install, and what lets a stage
+  a run added say something the shipped pipeline never imagined. A stage whose contract
+  nothing ships a body for fails with a message saying so instead of sending nothing.
+- **A graph edit is one validated operation.** `Workflow`'s reshaping calls
+  (`add_stage`, `insert_before`, `remove_stage`, `set_edge`, `remove_edge`, `set_entry`,
+  `set_terminal`) each mutate and then `validate()`, and `Workflow._reshaping` puts
+  the graph back if the result cannot be run — so a splice refused for, say, a
+  handler the runner does not implement does not leave behind half a pipeline. The
+  two ways to place a new stage are the two ways a caller can point at a graph: split
+  one transition (`add_stage`), or land on a stage and take over every transition that
+  led to it (`insert_before`) — the second is also how a pipeline gets a new first
+  stage, since the entry has no way in, and the stage pushed off the front is given
+  the `fail` edge its retry used to be. A moved entry or terminal reports the stages it
+  strands as *the move*, not as `validate()`'s "stage(s) unreachable": from
+  `set_entry`/`set_terminal` themselves when a caller reshapes one call at a time, and from
+  `validate()` when the move happened inside a `Workflow.batch` — which is how every stored
+  graph edit is applied — where `Workflow.fixed_moves` says which move it was. Same wording
+  either way, because the move is the fault and the stranded stages are the symptom, and
+  because "unreachable" on its own hides that `insert_before` was the operation wanted. The
+  store applies the same rule in SQLite: `Store.edit_workflow` validates the graph
+  the operation produced and rewrites the run's stage and edge rows in one
+  transaction, rolling back rather than leaving a run with the new stage but no edge
+  reaching it. `Workflow.batch` is where a *sequence* is validated once at the end,
+  because relinking legitimately passes through intermediate graphs that do not
+  validate on their own (moving the terminal means one stage gains a way onward
+  exactly as another stops leading on). HTTP carries one operation per request for
+  the same reason: a body mixing `add_stage` with `stages` field edits is refused,
+  because field edits are stored stage-by-stage and a graph edit is not.
 - **The fix loop is the inner loop.** `test`, `self-review` and `PR` are
   gates; failing any of them routes back to the `fix` agent with the
   captured failure log, up to `--max-iterations`. `self-review` is advisory
@@ -438,9 +637,13 @@ acceptance; they do not affect local task execution.
   is treated as a rejection. The decision itself is part of the step record
   (`ok` is the gate's verdict, `verdict` names it), not just the console line.
 - **Failures are inspectable, not destructive.** A failed task's worktree is
-  left in place and its last error is recorded in `state.json`. When the failure
-  is a review gate that never relented, that last error leads with
-  `review rejected (iteration i/N): <reason>`, the reviewer's findings, and the
+  left in place and its last error is recorded in `state.json`, leading with
+  `stage=<the stage that failed>` — the stage's *key*, whatever it is called, since
+  the runner's handler blocks are selected by kind and name the stage they were
+  handed rather than themselves. When the failure
+  is a review gate that never relented, that last error leads instead with
+  `review rejected (iteration i/N): <reason>` — `review rejected by stage 'x' …`
+  when the gate that refused is one the run added — the reviewer's findings, and the
   full review output under a `--- reviewer output ---` separator (capped at
   4000 chars) — which is what the run report prints (`✗ … — review rejected`
   with up to three findings under it) and what `slop-churner status` shows for
@@ -455,18 +658,30 @@ acceptance; they do not affect local task execution.
 - No cost/token budgeting yet (only wall-clock timeouts and iteration caps).
 - The planner is a single agent call; a critic/refine pass could improve task
   quality.
-- The workflow API and the canvas both edit what a stage says and whether the
-  optional stage runs, not the graph's *shape*: `edges`, `entry`, `terminal`,
-  `add_stage` and `remove_stage` are refused with 400 by
-  `PUT /api/runs/<id>/workflow` and `POST /api/runs/<id>/workflow/reset` alike,
-  and the canvas offers no control that the API refuses — it draws the nodes and
-  arrows, edits each stage's prompt and carries the optional stage's **enabled**
-  checkbox (on the node and in the plan review area), but nothing adds a stage,
-  reorders them or moves an edge. So turning self-review off is a flag on the
-  stage row, never a deletion from the graph. Every body they do save is the
-  run's own (see the workflow endpoints above); what is not done yet is having
-  the runner send those saved bodies instead of `prompts.DEFAULT_TEMPLATES`, and
-  making the stage set itself editable.
+- The workflow API and the canvas edit the graph's shape one validated operation
+  at a time (`add_stage` — split a transition with `source`/`outcome` or land on a
+  stage with `before` — `remove_stage`, `set_edge`, `remove_edge`, and `label` on a
+  stage entry), so turning self-review off is a flag on the stage row while taking it
+  out of the pipeline is a graph edit — both are stored, both are the run's own, and
+  every one of them has a control on the canvas. What is not done yet:
+  `remove_edge` is accepted by the API and nearly always refused by validation (a
+  stage left with no way onward, a gate with no way to fail), so the canvas draws no
+  button for it. The two ends of the pipeline are not per-run settings — `entry` and
+  `terminal` are refused with the reason they cannot be honoured — and what is not removable is
+  what a pipeline cannot do without: `implement`, `test`, `fix`, `pr` and `done` are refused by
+  `remove_stage` (which takes out any stage marked `optional`, `review` among them, so "no
+  self-review in this pipeline" is a graph edit a run may ask for while "run without tests" or
+  "never merge" is not). Turning `review` off and taking it out are different edits — the first is
+  a flag on its row, the second deletes the stage and the prompt saved on it
+  (`Workflow`/`Store` still expose `set_entry`/`set_terminal` for a relink held in one
+  `Workflow.batch`). Node positions come from the order the walk takes
+  them: they are neither draggable nor stored, deliberately — the graph is what is
+  edited here, not its geometry, and a node dragged somewhere the graph does not say
+  it belongs would be a lie on the canvas. A stage's *key* is not editable either, only
+  its label (see `Store.set_stage_label`): keys are what this run's step rows, stage
+  logs and `state.json` are already written against. And graph editing is a web-API and
+  canvas feature — the CLI has the `self_review` flag and no way to reshape its run's
+  graph, and `slop_churner/forge.py` is PR/MR creation, not a workflow surface.
 
 ## Development
 
@@ -481,4 +696,40 @@ python3 tests/workflow_db_test.py  # per-run stage graph + per-run prompt bodies
 python3 tests/workflow_state_test.py  # the stage graph in state.json: build/save/load/resume
 python3 tests/workflow_runner_test.py  # the runner walking the stage graph: order, fix routing, review on/off, attempt cap
 python3 tests/workflow_api_test.py  # the /workflow endpoints: read, edit prompts, per-run isolation, toggle review, reset, refusals
+
+python3 -m pytest tests/     # the whole suite: the files with test_* functions, plus — through
+                             # tests/standalone_suites_test.py — every script above (run as a
+                             # subprocess) and every `node` suite below
 ```
+
+The five UI suites drive `slop_churner/ui.html` through a fake DOM in `node`:
+
+```bash
+node tests/workflow_canvas_test.js      # the workflow canvas: layout, prompt editors, insert /
+                                        # move / remove, what the canvas flags while a run moves
+node tests/forge_form_test.js           # the forge form
+node tests/model_form_test.js           # the provider/model form
+node tests/isolation_form_test.js       # the isolation form
+node tests/review_verdict_step_test.js  # the review verdict step card
+```
+
+And the canvas has a text view, for seeing what the browser draws without a browser:
+
+```bash
+node tools/render_ascii.js            # node boxes, arrows and label plates as ASCII, for the
+                                      # shipped pipeline or a graph given as JSON: node
+                                      # tools/render_ascii.js "$(cat myrun_workflow.json)"
+                                      # WF_MODE=order renders the `position` layout instead
+```
+
+It evaluates the same slice of `slop_churner/ui.html` the canvas test does — between the
+`// ---- workflow canvas` and `// ---- live streaming inside a task row` marks — and exits with a
+complaint rather than a picture when those marks have moved, which is the same thing
+`tests/workflow_canvas_test.js` asserts.
+
+Scripts in this tree come in two shapes: files with `test_*` functions, which pytest collects, and
+self-checking scripts that check themselves in `main()` and print a final `… TEST PASSED`, which
+pytest has nothing to collect. `tests/standalone_suites_test.py` runs the second shape and the
+`node` suites as subprocesses so `pytest tests/` covers all of it, and it refuses to let a new
+self-checking script or a new `tests/*.js` file arrive without being named there — the shape of
+mistake that once left a UI test asserting a string the page no longer contained, green.

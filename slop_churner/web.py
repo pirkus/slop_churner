@@ -213,14 +213,36 @@ def _isolation_mode(params: dict[str, Any]) -> str:
 #: Body keys that would reshape the graph itself. The workflow endpoints —
 #: `PUT /api/runs/{id}/workflow` and `POST /api/runs/{id}/workflow/reset` alike —
 #: edit what a stage *says* (and whether an optional stage runs), not which stages
-#: exist or in which order they run; a request that asks for the latter is refused
-#: outright rather than half-applied, so nobody loses the half they did get without
-#: noticing the other half was dropped. Checked for both endpoints because a reset
-#: is an edit too, and accepting the key while dropping it is exactly the
-#: half-applied answer this rule exists to avoid.
+#: The keys a workflow request uses to ask for a *graph* edit: a stage added, a
+#: stage taken out, a transition re-aimed, a transition unlinked. One such key per
+#: request, and never alongside `stages` field edits: a graph edit is applied by
+#: `Store.edit_workflow` as one all-or-nothing step (see `Workflow.batch`), so
+#: splitting it across a request that also carries other edits is how half a relink
+#: gets stored while the other half is refused.
+#: Checked for both endpoints because a reset is an edit too, and accepting the key
+#: while dropping it is exactly the half-applied answer this rule exists to avoid.
 _GRAPH_EDIT_KEYS: tuple[str, ...] = (
-    "edges", "entry", "terminal", "add_stage", "remove_stage",
+    "add_stage", "remove_stage", "set_edge", "remove_edge",
 )
+
+#: The two ends of the pipeline, which this API refuses to take as per-run settings.
+#: `Workflow` and `Store` can move them (`set_entry`, `set_terminal`,
+#: `set_entry_terminal`) because a programmatic relink can hold the whole reshape in
+#: one `Workflow.batch`; a single per-run edit cannot, because the entry has no way
+#: in and the terminal is where the walk ends — re-declaring either strands stages
+#: the run is not allowed to delete. What a caller actually wants is here instead:
+#: `add_stage` with `before` puts a stage in front of the first stage (and becomes
+#: the stage the iteration starts at), `remove_stage` on that stage hands the start
+#: back, and `set_edge` re-aims the transition that reaches the terminal.
+_FIXED_POINT_KEYS: tuple[str, ...] = ("entry", "terminal")
+
+#: A body that asks to replace the whole edge set at once, which nothing applies.
+#: A graph here changes one validated operation at a time — `set_edge` re-aims one
+#: transition, `add_stage`/`remove_stage` splice a stage in or out — and a bulk
+#: `edges` list is the shape a caller would use to smuggle in a dozen changes,
+#: half of which `validate()` would refuse. Refusing it names the calls that do
+#: exist instead of applying the half that happens to pass.
+_REFUSED_BODY_KEYS: tuple[str, ...] = ("edges",)
 
 
 def _api_workflow(wf: dict[str, Any]) -> dict[str, Any]:
@@ -234,6 +256,11 @@ def _api_workflow(wf: dict[str, Any]) -> dict[str, Any]:
     shipped text ``POST /api/runs/{id}/workflow/reset`` puts back. A stage with no
     template at all (``done`` runs nothing) answers ``None`` for both instead of
     being left out, so a UI renders every stage it was handed.
+
+    ``is_default`` separates the two ways a stage can be editable: ``optional``
+    means a switch may be flipped or the stage taken out, ``is_default`` means it
+    is a stage every pipeline ships. ``review`` is both; a stage the run added is
+    only the first, which is what a canvas needs before offering to delete one.
     """
     return {
         "entry": wf["entry"],
@@ -241,6 +268,7 @@ def _api_workflow(wf: dict[str, Any]) -> dict[str, Any]:
         "stages": [
             {
                 **stage,
+                "is_default": stage["stage_key"] in workflow.SHIPPED_STAGE_KEYS,
                 "prompt": wf["prompts"].get(stage["stage_key"]),
                 "default_prompt": prompts.DEFAULT_TEMPLATES.get(
                     stage["template_key"] or stage["stage_key"]),
@@ -275,6 +303,15 @@ def _workflow_graph(wf: dict[str, Any] | None) -> dict[str, Any] | None:
                 "template_key": s["template_key"],
                 "optional": bool(s["optional"]),
                 "enabled": bool(s["enabled"]),
+                # The three fields that say *what* a stage is rather than where it
+                # sits: its gate, its own command, and the instruction body this run
+                # saved for it (NULL while it saved none). `runner.run_task` picks a
+                # stage's handler from the first two and renders its prompt from the
+                # third, so a stored graph has to carry them or a run walks a
+                # different pipeline than the record of it claims.
+                "gate": s["gate"],
+                "command": s["command"],
+                "prompt": s["prompt"],
             }
             for s in wf["stages"]
         },
@@ -599,19 +636,19 @@ class Handler(BaseHTTPRequestHandler):
             return False
 
     def _isolation(self) -> None:
-        """The sandbox modes plus this host's firecracker status.
+        """The sandbox modes plus this host's bubblewrap status.
 
         Same shape as GET /api/forge: the run form can ask whether
-        `isolation: "firecracker"` is actually usable on this server. Detection
+        `isolation: "bubblewrap"` is actually usable on this server. Detection
         never fails a request.
         """
         try:
             det = isolation.detect()
         except Exception as exc:  # a broken host probe must not 500 the API
             det = {"available": False, "binary": None, "version": None,
-                   "kernel": None, "rootfs": None,
-                   "detail": f"firecracker detection failed: {exc}"}
-        self._json(200, {"modes": list(isolation.MODES), "firecracker": det})
+                   "sandbox": None, "net": "shared", "home": "host",
+                   "detail": f"bubblewrap detection failed: {exc}"}
+        self._json(200, {"modes": list(isolation.MODES), "bubblewrap": det})
 
     def _create_run(self) -> None:
         b = self._body()
@@ -780,42 +817,159 @@ class Handler(BaseHTTPRequestHandler):
         self._json(200, {"ok": True, "workflow": wf})
 
     def _refuse_graph_edit(self, body: dict[str, Any]) -> bool:
-        """Refuse a workflow request that asks to reshape the graph; True if refused.
+        """Refuse a *reset* that asks to reshape the graph; True if refused.
 
-        Called by both `PUT /api/runs/{id}/workflow` and
-        `POST /api/runs/{id}/workflow/reset`: the keys are named, and what *is*
-        editable is spelled out. Answering 200 while silently ignoring them would
-        tell the caller their pipeline changed when it did not.
+        `POST /api/runs/{id}/workflow/reset` puts one stage's prompt back; the graph
+        keys belong to `PUT /api/runs/{id}/workflow`, where they are applied (see
+        `_graph_edit`). Answering 200 while silently ignoring them would tell the
+        caller their pipeline changed when it did not.
         """
-        reshaping = [key for key in _GRAPH_EDIT_KEYS if key in body]
+        reshaping = [key for key in _GRAPH_EDIT_KEYS + _REFUSED_BODY_KEYS
+                     + _FIXED_POINT_KEYS if key in body]
         if not reshaping:
             return False
-        self._json(400, {"error": f"{', '.join(reshaping)} not supported: stage "
-                                 "order/edges are not editable yet (a workflow "
-                                 "request can change a stage's 'prompt' and, for "
-                                 "an optional stage, its 'enabled' switch)"})
+        self._json(400, {"error": f"{', '.join(reshaping)} not supported here: a reset "
+                                 "puts one stage's prompt back; a workflow request "
+                                 "(PUT /api/runs/{id}/workflow) is what adds, removes "
+                                 "or re-aims a stage"})
+        return True
+
+    def _graph_edit(self, run_id: int, wf: dict[str, Any], body: dict[str, Any]) -> bool:
+        """Apply one graph edit to this run; True if the body asked for one.
+
+        The store does the reshaping (`Store.edit_workflow` and the calls built on
+        it): it validates the graph the operation produced — including its own rule
+        that a stage this run did not add is the only kind it will delete — and
+        writes the result as one transaction, so a refused edit leaves the run's
+        pipeline exactly as it was. This layer only translates: the request's shape
+        into the store's arguments, a `SlopChurnerError` into a 400 whose text says
+        which rule the graph broke, and an applied edit into the `workflow_updated`
+        answer every open UI redraws from.
+        """
+        ops = [key for key in _GRAPH_EDIT_KEYS if key in body]
+        if not ops:
+            return False
+        if len(ops) > 1 or "stages" in body:
+            self._json(400, {"error": f"a workflow request carries one edit: "
+                                      f"{', '.join(ops)} cannot be combined with each "
+                                      "other or with a 'stages' field edit (a graph "
+                                      "edit is applied all-or-nothing)"})
+            return True
+        op = ops[0]
+        value = body[op]
+        stages = ", ".join(s["stage_key"] for s in wf["stages"])
+        try:
+            if op == "add_stage":
+                if not isinstance(value, dict):
+                    raise SlopChurnerError(
+                        "'add_stage' must name the stage to add and where it goes: "
+                        "'source' (the stage whose transition to split, with "
+                        "'outcome') or 'before' (the stage to land in front of) "
+                        f"(this run's stages: {stages})")
+                extra = sorted(set(value) - {
+                    "stage_key", "source", "outcome", "before", "label", "handler",
+                    "template_key", "gate", "command", "prompt"})
+                if extra:
+                    raise SlopChurnerError(
+                        f"'add_stage' carries unsupported field(s): {', '.join(extra)} "
+                        "(a stage to add names stage_key, source or before, outcome, "
+                        "label, handler, template_key, gate, command, prompt)")
+                if bool(value.get("source")) == bool(value.get("before")):
+                    raise SlopChurnerError(
+                        "'add_stage' needs exactly one of 'source' (the stage whose "
+                        f"transition to split — this run's stages: {stages}) or 'before' "
+                        "(the stage to land in front of, which is how a stage goes at "
+                        "the front of the pipeline)")
+                self.ctx.store.add_stage(
+                    run_id,
+                    stage_key=value.get("stage_key") or "",
+                    source=value.get("source"),
+                    outcome=value.get("outcome") or workflow.PASS,
+                    before=value.get("before"),
+                    label=value.get("label") or "",
+                    handler=value.get("handler"),
+                    template_key=value.get("template_key"),
+                    gate=value.get("gate"),
+                    command=value.get("command"),
+                    prompt=value.get("prompt"),
+                )
+            elif op == "remove_stage":
+                if not isinstance(value, str) or not value.strip():
+                    raise SlopChurnerError(
+                        f"'remove_stage' must name a stage of this run to take out "
+                        f"(its stages: {stages})")
+                self.ctx.store.remove_stage(run_id, value.strip())
+            elif op == "set_edge":
+                if not isinstance(value, dict) or not value.get("source") \
+                        or not value.get("target"):
+                    raise SlopChurnerError(
+                        "'set_edge' needs 'source', the 'outcome' it is the way out "
+                        f"of, and the 'target' to point it at (stages: {stages})")
+                self.ctx.store.set_stage_edge(
+                    run_id, str(value["source"]), str(value.get("outcome") or workflow.PASS),
+                    str(value["target"]))
+            elif op == "remove_edge":
+                if not isinstance(value, dict) or not value.get("source"):
+                    raise SlopChurnerError(
+                        f"'remove_edge' needs the 'source' stage and the 'outcome' "
+                        f"to unlink (stages: {stages})")
+                self.ctx.store.remove_stage_edge(
+                    run_id, str(value["source"]), str(value.get("outcome") or workflow.PASS))
+        except SlopChurnerError as exc:
+            # The store's own words: which stage, which edge, which rule. The graph
+            # the run had is still what `GET /api/runs/{id}/workflow` reports.
+            self._json(400, {"error": str(exc)})
+            return True
+        self._workflow_updated(run_id)
         return True
 
     def _update_workflow(self, run_id: int) -> None:
-        """Edit this run's stage prompts (and the optional stage's switch).
+        """Edit one run's pipeline: its stages' prompts and switches, or its graph.
 
         Body: ``{'stages': [{'stage_key': 'review', 'prompt': '…', 'enabled':
-        true}, …]}`` — one entry per stage to change, in any order. Two things
-        are checked before anything is stored, so a request whose third stage is
-        malformed cannot leave the first two edited:
+        true, 'label': '…'}, …]}`` — one entry per stage to change, in any order —
+        or one graph operation (`add_stage`, `remove_stage`, `set_edge`,
+        `remove_edge`; see `_graph_edit`). Two things are checked before anything is
+        stored, so a request whose third stage is malformed cannot leave the first
+        two edited:
 
-        * the body must not ask to reshape the graph (see `_GRAPH_EDIT_KEYS`);
+        * the body carries either field edits or one graph edit, never both (a
+          graph edit is stored all-or-nothing, field edits are stored stage by
+          stage); nor does it carry `edges`, `entry` or `terminal`, which this API
+          refuses outright (see `_REFUSED_BODY_KEYS`, `_FIXED_POINT_KEYS`);
         * each `prompt` must be text carrying that stage's
           `prompts.REQUIRED_PLACEHOLDERS` (the contract `prompts.render_template`
           enforces when the prompt is built — checked here so a run is never
-          approved with a prompt that would blow up mid-flight), and each
-          `enabled` change must name a stage the graph marks `optional`.
+          approved with a prompt that would blow up mid-flight), each `enabled`
+          change must name a stage the graph marks `optional`, and each `label`
+          must be a name rather than blanks — of a stage's two names, the key is
+          the one history is already filed under and does not change.
         """
         wf = self._workflow_edit_gate(run_id)
         if wf is None:
             return
         b = self._body()
-        if self._refuse_graph_edit(b):
+        bulk = [key for key in _REFUSED_BODY_KEYS if key in b]
+        if bulk:
+            self._json(400, {"error": f"{', '.join(bulk)} is not how this API changes a "
+                                      "graph: use 'set_edge' to re-aim one transition, "
+                                      "'remove_edge' to unlink one, and 'add_stage' / "
+                                      "'remove_stage' to splice a stage in or out"})
+            return
+        fixed = [key for key in _FIXED_POINT_KEYS if key in b]
+        if fixed:
+            self._json(400, {"error": f"{', '.join(fixed)} are not per-run settings: the "
+                                      "stage an iteration starts at has no stage leading "
+                                      "into it, and the stage a task is finished at ends "
+                                      "the walk, so re-declaring either strands stages "
+                                      "this run may not delete. Add a stage in front of "
+                                      "the first one with 'add_stage' and its 'before' "
+                                      "field (that stage becomes the start), take it away "
+                                      "again with 'remove_stage', or re-aim the "
+                                      "transition that reaches the terminal with "
+                                      "'set_edge'"})
+            return
+        if self._graph_edit(run_id, wf, b):
             return
         raw = b.get("stages")
         if not isinstance(raw, list) or not raw:
@@ -847,12 +1001,29 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(400, {"error": f"stage '{stage_key}' is edited twice"})
                 return
             seen.add(stage_key)
-            extra = sorted(set(item) - {"stage_key", "prompt", "enabled"})
+            extra = sorted(set(item) - {"stage_key", "prompt", "enabled", "label"})
             if extra:
                 self._json(400, {"error": f"stage '{stage_key}' carries unsupported "
                                          f"field(s): {', '.join(extra)}"})
                 return
             edit: dict[str, Any] = {"stage_key": stage_key}
+
+            if "label" in item:
+                # The name on the node, not the key it is filed under: `stage_key` is the
+                # `stage` column of every `steps` row, the `stage` field of every `step`
+                # event, and the name in each stage's log file, so renaming it would
+                # silently re-point history that is already written.
+                if not isinstance(item["label"], str):
+                    self._json(400, {"error": f"stage '{stage_key}' 'label' must "
+                                             "be a string"})
+                    return
+                if not item["label"].strip():
+                    self._json(400, {"error": f"stage '{stage_key}' cannot be renamed to "
+                                             "nothing: the label is the name the pipeline "
+                                             "canvas shows (its key is what history is "
+                                             "filed under, and that does not change)"})
+                    return
+                edit["label"] = item["label"]
 
             if "prompt" in item:
                 text = item["prompt"]
@@ -894,17 +1065,28 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 edit["enabled"] = enabled
 
-            if "prompt" not in edit and "enabled" not in edit:
-                self._json(400, {"error": f"stage '{stage_key}' must carry a 'prompt' "
-                                         "or an 'enabled' change"})
+            if not any(key in edit for key in ("prompt", "enabled", "label")):
+                self._json(400, {"error": f"stage '{stage_key}' must carry a 'prompt', "
+                                         "an 'enabled' or a 'label' change"})
                 return
             edits.append(edit)
 
         for e in edits:
-            if "prompt" in e:
-                self.ctx.store.set_stage_prompt(run_id, e["stage_key"], e["prompt"])
-            if "enabled" in e:
-                self.ctx.store.set_stage_enabled(run_id, e["stage_key"], e["enabled"])
+            # Everything these calls can refuse was checked above, so a store refusal
+            # here means the two layers disagree about the same request: answering 400
+            # with the store's own words beats a connection error, and the calls run in
+            # one loop after validation rather than saving as they are validated so a
+            # request cannot half-apply.
+            try:
+                if "label" in e:
+                    self.ctx.store.set_stage_label(run_id, e["stage_key"], e["label"])
+                if "prompt" in e:
+                    self.ctx.store.set_stage_prompt(run_id, e["stage_key"], e["prompt"])
+                if "enabled" in e:
+                    self.ctx.store.set_stage_enabled(run_id, e["stage_key"], e["enabled"])
+            except SlopChurnerError as exc:
+                self._json(400, {"error": str(exc)})
+                return
         self._workflow_updated(run_id)
 
     def _reset_workflow(self, run_id: int) -> None:
@@ -1224,8 +1406,11 @@ class Handler(BaseHTTPRequestHandler):
             self._json(409, {"error": f"repo already in use by run {conflict}"})
             return
         self.ctx.store.set_run_status(run_id, "running")
-        # Reset the task row so progress shows fresh.
-        self.ctx.store.upsert_task(run_id, {**task, "status": "pending", "iterations": 0})
+        # Reset the task row so progress shows fresh — which includes the stage it is standing
+        # on: a task put back in the queue is standing on none, and the row the retry starts from
+        # is the failed run's last one, stage key and all.
+        self.ctx.store.upsert_task(run_id, {**task, "status": "pending", "iterations": 0,
+                                            "current_stage": None})
         t = threading.Thread(target=_worker, args=(self.ctx, run_id, params, task_id),
                              name=f"slop-churner-retry-{run_id}-{task_id}", daemon=True)
         t.start()

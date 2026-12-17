@@ -210,6 +210,23 @@ def test_state_save_load_round_trips_the_workflow(tmp: Path) -> None:
           [t.to_dict() for t in loaded.tasks] == [t.to_dict() for t in state.tasks],
           [t.to_dict() for t in loaded.tasks])
 
+    # `current_stage` is the one task field that changes *during* a walk, so it is worth seeing
+    # on the way through: `state.json` is where a run that was killed leaves the stage it was on,
+    # and where a resumed run reads that back.
+    state.tasks[0].current_stage = "triage"
+    state.tasks[0].status = Status.WORKING
+    state.save(cfg.state_path)
+    raw = json.loads(cfg.state_path.read_text())
+    check("a task records the stage it is standing on",
+          raw["tasks"][0]["current_stage"] == "triage", raw["tasks"][0])
+    resumed = State.load(cfg.state_path)
+    check("and reads it back, with the status that goes with it",
+          resumed.tasks[0].current_stage == "triage"
+          and resumed.tasks[0].status == Status.WORKING,
+          resumed.tasks[0].to_dict())
+    check("a stage a run added is a stage it can record",
+          "triage" not in stage_keys(raw["workflow"]), sorted(stage_keys(raw["workflow"])))
+
     # A state with no graph stays without one: the key is written as null, and
     # loading it does not invent a graph.
     empty = State(prompt=PROMPT, base_branch="main", test_cmd="true")
@@ -259,6 +276,8 @@ def test_old_state_loads_without_a_workflow(tmp: Path) -> None:
     check("and everything else it had", state.prompt == PROMPT and state.base_branch == "main"
           and state.test_cmd == "true" and len(state.tasks) == 1
           and state.tasks[0].status == Status.PENDING, state.tasks)
+    check("a task row written before the runner recorded stages loads with none",
+          state.tasks[0].current_stage is None, state.tasks[0].to_dict())
 
     report, printed = silent(lambda: engine.run(cfg, PROMPT, dry_run=True))
     check("the resumed run keeps the old task list", report.planned == 1 and

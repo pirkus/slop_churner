@@ -181,7 +181,9 @@ def main() -> int:
         # workflow canvas: stage graph, labelled edges, per-stage prompt editors
         "workflowPanel", "wfnode", "wfarc", "wfedge", "wfprompt", "wferr",
         "Save", "Reset to default", "/workflow", 'name === "workflow_updated"',
-        "Stage order and edges are fixed",
+        # the graph itself is editable now: a + on a transition opens the insert form
+        # and Remove takes a stage the run added back out (see workflow_canvas_test.js)
+        "wfaddform", "Insert stage", "wfremove",
         # the stage a task stopped on is read off the run's own records, and the
         # canvas re-flags on every task_updated (see workflow_canvas_test.js)
         "wfNoteTranscript", "wfNoteFailedStage", "wfFollowTask", "wfFlagTask",
@@ -653,32 +655,32 @@ def main() -> int:
     wait_for(f"{base}/api/runs/{rid4}", "status", {"awaiting_approval", "error"})
     api_call("POST", f"{base}/api/runs/{rid4}/reject")
 
-    # -- run 5: isolation=firecracker through the web API ----------------------
+    # -- run 5: isolation=bubblewrap through the web API ----------------------
     # GET /api/isolation reports the modes plus what this host can actually do,
     # the same way /api/forge reports gh/glab.
     iso = api_call("GET", f"{base}/api/isolation")
-    assert set(iso) == {"modes", "firecracker"}, iso
-    assert sorted(iso["modes"]) == ["firecracker", "none"], iso
-    assert isinstance(iso["firecracker"]["available"], bool), iso
-    assert "detail" in iso["firecracker"], iso
+    assert set(iso) == {"modes", "bubblewrap"}, iso
+    assert sorted(iso["modes"]) == ["bubblewrap", "none"], iso
+    assert isinstance(iso["bubblewrap"]["available"], bool), iso
+    assert "detail" in iso["bubblewrap"], iso
 
-    # Stand in for the isolation layer: no VM, but the real code paths run.
+    # Stand in for the isolation layer: no sandbox, but the real code paths run.
     iso_state = {"checked": [], "runs": []}
-    real_require, real_isolation_run = (isolation.require_firecracker,
+    real_require, real_isolation_run = (isolation.require_bubblewrap,
                                         isolation.run)
 
-    def fake_require_firecracker(cfg):
+    def fake_require_bubblewrap(cfg):
         iso_state["checked"].append(cfg.isolation)
 
     def fake_isolation_run(cfg, argv, cwd, *, timeout, shell=False, capture=True,
-                           on_output=None):
+                           env=None, ro_binds=(), rw_binds=(), on_output=None):
         iso_state["runs"].append({"mode": cfg.isolation, "argv": argv,
                                   "shell": shell})
         if on_output is not None:
             on_output("isolated stub\n")
         return isolation.IsolatedResult(True, "2 passed in the sandbox", 0, 0.2)
 
-    isolation.require_firecracker = fake_require_firecracker
+    isolation.require_bubblewrap = fake_require_bubblewrap
     isolation.run = fake_isolation_run
     try:
         # An unusable mode is refused before a run row exists.
@@ -690,7 +692,7 @@ def main() -> int:
         except urllib.error.HTTPError as exc:
             assert exc.code == 400, exc.code
             detail = json.loads(exc.read().decode())
-            assert detail == {"error": "isolation must be one of: none, firecracker"}, detail
+            assert detail == {"error": "isolation must be one of: none, bubblewrap"}, detail
         assert len(ctx.store.list_runs(include_archived=True)) == rows_before, \
             "a rejected isolation mode must not create a run"
 
@@ -700,12 +702,12 @@ def main() -> int:
             "base": "main",
             "test_cmd": "true",
             "max_iterations": 2,
-            "isolation": "firecracker",
+            "isolation": "bubblewrap",
         })
         rid5 = r5["run_id"]
         run5 = wait_for(f"{base}/api/runs/{rid5}", "status", {"awaiting_approval", "error"})
         assert run5["status"] == "awaiting_approval", run5
-        assert run5["params"]["isolation"] == "firecracker", run5["params"]
+        assert run5["params"]["isolation"] == "bubblewrap", run5["params"]
         # Planning must not touch the sandbox layer.
         assert iso_state == {"checked": [], "runs": []}, iso_state
 
@@ -715,22 +717,22 @@ def main() -> int:
                        "description": "Add subtract(a, b) to app.py returning a - b."}],
             "test_cmd": "true"})
         run5 = api_call("GET", f"{base}/api/runs/{rid5}")
-        assert run5["params"]["isolation"] == "firecracker", run5["params"]
+        assert run5["params"]["isolation"] == "bubblewrap", run5["params"]
         # A run with no isolation field (older rows) means 'none'.
         assert api_call("GET", f"{base}/api/runs/{rid4}")["params"]["isolation"] == "none"
 
         # Real run_tests here (not the flaky stub) so the test stage genuinely
-        # travels through the isolation layer with cfg.isolation == firecracker.
+        # travels through the isolation layer with cfg.isolation == bubblewrap.
         runner.run_tests = real_run_tests
         api_call("POST", f"{base}/api/runs/{rid5}/approve")
         run5 = wait_for(f"{base}/api/runs/{rid5}", "status",
                         {"awaiting_acceptance", "error", "failed"})
         assert run5["status"] == "awaiting_acceptance", run5
         assert run5["tasks"][0]["status"] == "done", run5["tasks"]
-        assert run5["params"]["isolation"] == "firecracker", run5["params"]
-        assert iso_state["checked"] == ["firecracker"], iso_state
+        assert run5["params"]["isolation"] == "bubblewrap", run5["params"]
+        assert iso_state["checked"] == ["bubblewrap"], iso_state
         assert iso_state["runs"], "the test stage must run through the isolation layer"
-        assert all(r["mode"] == "firecracker" for r in iso_state["runs"]), iso_state
+        assert all(r["mode"] == "bubblewrap" for r in iso_state["runs"]), iso_state
         assert all(r["argv"] == "true" and r["shell"] is True for r in iso_state["runs"]), iso_state
         assert "def subtract" in subprocess.check_output(
             ["git", "-C", str(repo), "show", f"slop-churner/run-{rid5}:app.py"],
@@ -740,7 +742,7 @@ def main() -> int:
         api_call("POST", f"{base}/api/runs/{rid5}/discard")
         assert api_call("GET", f"{base}/api/runs/{rid5}")["status"] == "rejected"
     finally:
-        isolation.require_firecracker = real_require
+        isolation.require_bubblewrap = real_require
         isolation.run = real_isolation_run
         runner.run_tests = flaky_tests
 
